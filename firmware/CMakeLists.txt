@@ -1,4 +1,4 @@
-# Test firmware: plain FreeRTOS and Zephyr applications.
+# Test firmware: plain FreeRTOS, Zephyr and ThreadX applications, and bare metal.
 set(freertos_config ${CMAKE_CURRENT_SOURCE_DIR}/freertos_config)
 
 # The same application with two send periods: a 1-tick period exercises the
@@ -120,6 +120,8 @@ foreach(variant "" _app)
     CONFIG_DIR ${freertos_config}
     DEFINITIONS INCLUDE_xTaskDelayUntil=1 COSTAR_POLL_BLOCKS=10
     ${instrument})
+  # Unrolled (as Clang does), the work would be a few times fewer blocks.
+  target_compile_options(freertos_deadline${variant} PRIVATE -fno-unroll-loops)
 endforeach()
 
 # The same busy loop without INSTRUMENT: it never ends (the CLI's timeout test).
@@ -164,9 +166,32 @@ if(COSTAR_ZEPHYR_BASE)
     APP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/zephyr_data_model)
 endif()
 
-# An image without an RTOS: costar.h, a reset vector and an ISR.
+# An image on costar.h alone, without a port of costar's: its own reset vector and ISR.
 add_library(bare_probe MODULE bare_probe/main.c ${PROJECT_SOURCE_DIR}/ports/common/image_stub.c)
 target_include_directories(bare_probe PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_link_options(bare_probe PRIVATE -Wl,--version-script=${PROJECT_SOURCE_DIR}/ports/common/image.map)
-set_target_properties(bare_probe PROPERTIES PREFIX "" POSITION_INDEPENDENT_CODE ON)
+_costar_link_as_image(bare_probe)
+costar_optimize_by_default(bare_probe)
 costar_instrument(bare_probe)
+
+# ThreadX.
+costar_add_threadx_image(threadx_kernel_probe SOURCES threadx_kernel_probe/main.c)
+costar_add_threadx_image(threadx_stack_overflow SOURCES threadx_stack_overflow/main.c)
+
+# No RTOS: a loop in main(), and interrupt handlers.
+costar_add_bare_image(bare_superloop SOURCES bare_superloop/main.c)
+
+# The busy loops again with YIELD_ON_VOLATILE, where its compiler plugin can be built.
+costar_yield_plugin(yield_plugin)
+if(yield_plugin)
+  costar_add_bare_image(bare_flags SOURCES bare_flags/main.c YIELD_ON_VOLATILE)
+  costar_add_freertos_image(freertos_busy_loop_volatile
+    SOURCES freertos_busy_loop/main.c
+    CONFIG_DIR ${freertos_config}
+    YIELD_ON_VOLATILE)
+  # Zephyr's host toolchain is GCC, whatever compiler this build has.
+  if(COSTAR_ZEPHYR_BASE AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    costar_add_zephyr_image(zephyr_busy_loop_volatile
+      APP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/zephyr_busy_loop
+      YIELD_ON_VOLATILE)
+  endif()
+endif()

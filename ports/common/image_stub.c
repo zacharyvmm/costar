@@ -9,6 +9,11 @@
     #define _GNU_SOURCE /* the POSIX functions, whatever -std the image is built with */
 #endif
 
+#ifdef _WIN32
+    #define _CRTIMP /* image_libc.c defines what the headers would import from the C library's DLL */
+    #define _POSIX_THREAD_SAFE_FUNCTIONS    200112L /* gmtime_r(), asctime_r() */
+#endif
+
 #include "costar_host.h"
 
 static const struct costar_host *host;

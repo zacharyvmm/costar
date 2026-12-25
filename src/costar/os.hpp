@@ -1,0 +1,44 @@
+#pragma once
+
+#include <charconv>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+
+// What the engine asks of the operating system, beyond the C++ library and
+// what host_os.hpp (bridges, consoles) and terminal.hpp have.  Implemented in
+// os_windows.cpp, or in os_posix.cpp with os_linux.cpp or os_macos.cpp.
+namespace costar::os {
+
+// Shared libraries.  A library that can't be loaded throws the loader's reason.
+void* load_library(const std::filesystem::path& file);
+void* library_symbol(void* library, const char* name) noexcept;  // null: not exported
+void unload_library(void* library) noexcept;
+// Whether a library's file can be deleted while it is loaded.
+bool can_delete_loaded_library() noexcept;
+
+// Create and open (to write) a new file that only this user can read, named
+// `path` with other characters for its XXXXXX.  Returns its descriptor, or -1.
+int create_unique_file(std::string& path) noexcept;
+// Give it the permissions that a file the user creates normally has.
+bool allow_usual_access(int fd) noexcept;
+// Write all of `text`, waiting as needed.  False: it failed.
+bool write_all(int fd, std::string_view text) noexcept;
+bool close_file(int fd) noexcept;
+
+// Standard output takes bytes as they are written: '\n' stays one byte.
+void keep_newlines() noexcept;
+
+// std::from_chars for a double, which the C++ library of macOS has only since
+// macOS 26.
+std::from_chars_result read_number(const char* first, const char* last, double& value) noexcept;
+
+bool debugger_attached();
+// Stop in the debugger that is attached.
+void break_into_debugger();
+
+// The stack that this host thread runs on (AddressSanitizer needs to know).
+std::span<const char> thread_stack();
+
+}  // namespace costar::os

@@ -1,0 +1,10 @@
+# scenarios/zephyr/busy_loop.toml with YIELD_ON_VOLATILE.
+name = "zephyr-busy-loop-yield"
+duration_ms = 20
+
+[[machine]]
+name = "app"
+image = "zephyr_busy_loop_volatile.so"
+
+[expect]
+trace = "zephyr_busy_loop.trace"

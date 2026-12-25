@@ -13,12 +13,12 @@
 #include <string_view>
 #include <vector>
 
-#include <unistd.h>
-
 #include "costar/cli_process.hpp"
 #include "costar/cli_report.hpp"
 #include "costar/cli_run.hpp"
 #include "costar/debug.hpp"
+#include "costar/os.hpp"
+#include "costar/terminal.hpp"
 
 namespace costar::cli {
 
@@ -258,7 +258,7 @@ int run_command(const Options& options, const PlantFactories& plants) {
   Watchdog watchdog(options.timeout, [&](const std::string& name) {
     restore_terminal();
     // The message first: committing the output may block.
-    say(STDERR_FILENO, "costar: " + name + ": " + timeout_message(*options.timeout) + "\n");
+    say(kStandardError, "costar: " + name + ": " + timeout_message(*options.timeout) + "\n");
     outputs.try_commit();
   });
   watchdog.start(scenario.name);
@@ -417,7 +417,7 @@ struct CaseReport {
     CaseReport report{.problems = {fields.begin() + kFixed, fields.end()}, .headline = fields[0],
                       .timed_out = !fields[4].empty()};
     if (!fields[1].empty()) report.golden = fields[2];
-    std::from_chars(fields[3].data(), fields[3].data() + fields[3].size(), report.seconds);
+    os::read_number(fields[3].data(), fields[3].data() + fields[3].size(), report.seconds);
     return report;
   }
 };
@@ -542,6 +542,12 @@ bool update_golden(const TestCase& test, const std::string& golden, Result& resu
 int test_command(const Options& options, const PlantFactories& plants) {
   const auto begun = std::chrono::steady_clock::now();
   std::vector<TestCase> cases = test_cases(options);
+  if (const std::optional<size_t> given = ProcessPool::given_work()) {
+    const TestCase& test = cases.at(*given);
+    ProcessPool::do_given_work([&](const std::function<void(std::string_view)>& send) {
+      send(run_case(test, options, plants, /*isolated=*/true, send).pack());
+    });
+  }
   std::vector<WorkResult> works(cases.size());  // of finished cases, until reported
   std::vector<Result> results;
 
@@ -560,8 +566,8 @@ int test_command(const Options& options, const PlantFactories& plants) {
     TestCase& first = cases[results.size()];
     if (first.result) {  // done, and so is every case before it
       const WorkResult& work = works[results.size()];
-      say(STDOUT_FILENO, work.out);
-      say(STDERR_FILENO, work.err);
+      say(kStandardOutput, work.out);
+      say(kStandardError, work.err);
       const std::optional<CaseReport> report = CaseReport::unpack(work.report);
       const bool updated = report && report->golden && update_golden(first, *report->golden, *first.result);
       print_result(*first.result, updated);
@@ -601,6 +607,7 @@ int test_command(const Options& options, const PlantFactories& plants) {
 }  // namespace
 
 int main(int argc, char** argv, const PlantFactories& plants) {
+  os::keep_newlines();
   try {
     const Options options = parse_args(argc, argv);
     int status;

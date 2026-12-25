@@ -1,0 +1,4 @@
+; Firmware images on Windows export only their entry points (image.map's list, as a module definition).
+EXPORTS
+  costar_image_reset
+  costar_image_attach

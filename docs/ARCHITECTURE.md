@@ -1,7 +1,8 @@
 # costar architecture
 
-costar runs unmodified RTOS firmware (FreeRTOS, Zephyr) deterministically, in
-virtual time, on a single host thread. It can run many machines side by side.
+costar runs unmodified RTOS firmware (FreeRTOS, Zephyr, ThreadX) and firmware
+without an RTOS deterministically, in virtual time, on a single host thread. It
+can run many machines side by side.
 
 The previous implementation is at
 [zacharyvmm/costar_legacy](https://github.com/zacharyvmm/costar_legacy). §11
@@ -15,6 +16,8 @@ one.
 | Virtual CPU, firmware images, World loop | implemented |
 | FreeRTOS port | implemented |
 | Zephyr runner | implemented (twister runs ztest suites on costar: `native_sim/native/64/costar`) |
+| ThreadX port | implemented |
+| Bare-metal images | implemented |
 | Devices, wires, plants | implemented |
 | Device models (parts on a bus, answered on the host) | implemented (I2C registers, I2C EEPROM, SPI NOR flash) |
 | Scenarios, CLI, trace output (filters, JSON lines, Perfetto), overrides and sweeps | implemented |
@@ -26,9 +29,11 @@ one.
 | Expectations, power cycling, frame-matched faults, busy-loop preemption, session clones | implemented |
 | Thread stack checks against the RTOS's declared sizes | implemented |
 | CPU time for instrumented code, at a per-machine speed | implemented (opt-in) |
+| Busy loops on volatile and atomic memory (`YIELD_ON_VOLATILE`) | implemented (opt-in; a compiler plugin) |
 | Watchdog devices that reboot unfed firmware | implemented |
 | 32-bit (ILP32) builds of engine and images | implemented |
-| Releases: install tarball, container image, GitHub Action, dev container | implemented (Ubuntu 24.04, x86_64) |
+| Hosts other than Linux: macOS and Windows | the engine, the command, and FreeRTOS, ThreadX and bare-metal images build; tested only as §13 says |
+| Releases: install tarball, container image, GitHub Action, dev container | implemented (Ubuntu 24.04; x86_64, and arm64 except the container image) |
 
 ## 1. The core idea: costar is a virtual CPU
 
@@ -39,7 +44,7 @@ never patches RTOS sources and never makes scheduling decisions.
   firmware image (one shared object per build)
   ┌──────────────────────────────────────────────────────────────────────┐
   │ application + unmodified RTOS kernel                                 │
-  │ RTOS port:  ports/freertos/port.c  |  ports/zephyr (native_sim runner)│
+  │ RTOS port:  ports/freertos | ports/zephyr | ports/threadx            │
   │ ports/common/image_stub.c   implements costar.h via a function table │
   └───────────────────────────────┬──────────────────────────────────────┘
                                   │ costar_host table + this machine's pointer
@@ -104,6 +109,22 @@ them. It's a model, not a cycle count:
 - Code that isn't instrumented (the port, costar's runner and drivers, libc)
   takes no time.
 
+**Busy loops on shared memory (opt-in).** `YIELD_ON_VOLATILE` (§5) makes only
+the application's volatile and atomic loads take time, one basic block's each.
+Code that computes stays free, and `while (!flag) {}` ends when an interrupt
+or another thread sets `flag`. A compiler plugin counts the loads
+([`ports/common/yield_plugin`](../ports/common/yield_plugin)), and time is
+charged every 64 of them (`COSTAR_POLL_LOADS`), so interrupts arrive in such a
+loop at steps of 640 ns at the default speed.
+
+| | default | `YIELD_ON_VOLATILE` | `INSTRUMENT` |
+|---|---|---|---|
+| `while (!flag) {}`, `flag` volatile or atomic | hangs | ends | ends |
+| Spin lock, `__atomic_*` or `__sync_*` | hangs | ends | ends |
+| `for (;;) {}`, or a loop with only a compiler barrier or inline assembly | hangs | hangs | ends |
+| Computing takes time | no | no | yes |
+| Needs | nothing | the compiler's plugin headers | nothing |
+
 **Stalls and hangs.** Firmware that keeps running without letting time pass
 would stop the world. There are two ways to do that, and costar catches both:
 - **A stall:** a loop that makes costar calls, such as switching threads,
@@ -123,7 +144,7 @@ would stop the world. There are two ways to do that, and costar catches both:
 
 Both are bugs on costar's CPU, though not always on hardware. The fix is the
 same either way: wait on an interrupt, delay, or build the code with
-`INSTRUMENT` (§5).
+`YIELD_ON_VOLATILE` or `INSTRUMENT` (§5).
 
 **Thread stacks.** Each thread runs on a host stack of at least 64 KiB,
 because host code needs more stack than a microcontroller. A task that
@@ -284,16 +305,18 @@ sessions' (`Session(..., debuggable)`). The engine never reads the list
 ## 4. Firmware images and multiple machines
 
 An image is a shared object containing the application, the kernel, the port
-and the stub. It's built with `costar_add_freertos_image()` or
-`costar_add_zephyr_image()` in
+and the stub. It's built with `costar_add_freertos_image()`,
+`costar_add_zephyr_image()`, `costar_add_threadx_image()` or, without a kernel,
+`costar_add_bare_image()` in
 [`cmake/CostarFirmware.cmake`](../cmake/CostarFirmware.cmake). A version script
 ([`ports/common/image.map`](../ports/common/image.map)) exports only
 `costar_image_reset` and `costar_image_attach`, so all internal references
 bind inside the image.
 
 `Image` (`src/costar/image.cpp`) loads a **private copy** of the file per
-machine, using `mkstemp` + copy + `dlopen(RTLD_LOCAL)`. It does this because
-`dlopen` returns the already-loaded object for a file it has seen. Two
+machine, using a temporary file and `dlopen(RTLD_LOCAL)`
+(`LoadLibrary` on Windows). It does this because the loader returns the
+already-loaded object for a file it has seen. Two
 machines running the same firmware therefore get two independent kernels,
 with no snapshotting of kernel statics.
 
@@ -310,14 +333,16 @@ the image.
 
 | Functions | In an image |
 |---|---|
-| `rand`, `srand`, `rand_r`, `random`, `srandom`, `drand48` and its family | per image, with the numbers glibc gives |
+| `rand`, `srand`, `rand_r`, `random`, `srandom`, `drand48` and its family | per image, with the numbers glibc gives (on Windows, where `RAND_MAX` is 32767, their low 15 bits) |
 | `strtok`, and the buffers of `gmtime`, `localtime`, `asctime`, `ctime` | per image |
 | `time`, `clock`, `gettimeofday`, `clock_gettime` | the virtual clock: 1970-01-01 at time 0 |
 | `localtime` | UTC, whatever the host's time zone |
 | `setlocale` | only `"C"` and `"POSIX"` |
 | `initstate`, `setstate` | not supported: the machine stops with a message |
 
-The definitions are weak, so an application's own `rand()` wins. State that
+On Windows, `image_libc_windows.h` adds the names that MinGW-w64's headers
+turn some of these calls into. The definitions are weak, so an application's
+own `rand()` wins. State that
 isn't covered, such as `getopt()`'s and the environment, is still the
 host's. In `costar test` it at least doesn't pass from one scenario to the
 next, because each has its own process (§7).
@@ -376,10 +401,75 @@ instrumented: it stands for the hardware. GCC and Clang both support the
 flag. Uninstrumented code can call `costar_cpu_poll()` itself, and be
 interrupted during it.
 
+`YIELD_ON_VOLATILE`, instead of either, compiles the application's sources with
+a plugin for GCC ([`gcc.cc`](../ports/common/yield_plugin/gcc.cc)) or Clang
+([`llvm.cpp`](../ports/common/yield_plugin/llvm.cpp)). Before each volatile or
+atomic load, it inserts
+
+```c
+if (--costar_loads_left <= 0) costar_loads_spent();   /* in busy_poll.c */
+```
+
+The plugin runs after the compiler's optimizations, so it doesn't get in their
+way, and a function without such loads compiles to the same instructions as
+without it (CoreMark's lists, matrices and state machine do, with GCC 15 and
+Clang 21). CMake builds the plugin when it configures
+([`cmake/CostarYieldPlugin.cmake`](../cmake/CostarYieldPlugin.cmake)), for the
+compiler in use, since a plugin works only in the version it was built for.
+That needs the compiler's plugin headers. If they are missing, configuring
+stops with the package to install, and suggests `INSTRUMENT`. With GCC and
+`-flto`, the pass runs only if the link has the `-fplugin` option too, which
+costar doesn't add. `tests/scenarios/yield/` has a loop of each kind.
+
 Requirements on the app's config:
 - `configNUMBER_OF_CORES` 1;
 - `INCLUDE_xTaskGetIdleTaskHandle` 1, which is the port's default when unset;
 - `configUSE_TICKLESS_IDLE` 1 is recommended.
+
+### ThreadX: `ports/threadx/{tx_port.h, tx_costar.c}`
+
+`costar_add_threadx_image()` builds the application with ThreadX's `common/src`,
+unmodified, and this port. An application's settings go in its `tx_user.h`
+(`CONFIG_DIR`). The source is `COSTAR_THREADX_DIR`, or a pinned release that
+CMake downloads and checks against its hash the first time an image needs it.
+An installed costar brings the one it was built with.
+
+| Port contract | costar implementation |
+|---|---|
+| `_tx_thread_stack_build` | `costar_thread_new`, with the thread's stack size (§2). The handle is in the thread's control block (`TX_THREAD_EXTENSION_0`). |
+| `_tx_thread_schedule`, `_tx_thread_system_return` | `costar_thread_switch` to `_tx_thread_execute_ptr`, or `costar_cpu_halt` while there is none. They start and save the thread's time slice, as every port does. |
+| `TX_DISABLE`, `TX_RESTORE`, `tx_interrupt_control` | `costar_irq_lock/unlock`. A posture is the key. |
+| context save and restore | around each handler: `_tx_thread_system_state`, then a switch if ThreadX chose another thread and preemption is allowed |
+| the timer interrupt | a one-shot timer on `TX_COSTAR_TICK_IRQ` (default 0), re-armed by the tick's ISR, `TX_TIMER_TICKS_PER_SECOND` times a second |
+| other interrupts | `tx_costar_irq_connect(irq, handler)`. Handlers are plain functions. |
+| deleting or resetting a thread | `costar_thread_free` |
+
+A `ULONG` is 32 bits on every host, as on an MCU: tick counts wrap where they do
+on the target, and queue messages have the target's size. In a 64-bit build, a
+pointer therefore doesn't fit in a thread's or timer's `ULONG` argument. An
+application that passes one needs a 32-bit build (§13).
+
+`tests/scenarios/threadx_kernel.toml` shows a queue, preemption, priority
+inheritance, a timer, time slices, a UART echo and the end, reset, deletion
+and termination of threads. Of ThreadX's own regression suite, 97 of the 98
+tests that build pass on this port. The other
+(`threadx_thread_basic_execution_test`) passes a pointer through a `ULONG`,
+and crashes. Two don't build, because they replace parts of ThreadX's own port.
+The suite isn't part of costar's tests.
+
+### No RTOS: `ports/bare/{costar_bare.h, bare.c}`
+
+Bare-metal firmware can use `costar.h` directly. `costar_add_bare_image()` adds
+what startup code has on a microcontroller: a reset vector that calls `main()`,
+and a vector table, `costar_bare_attach(irq, handler)`. Handlers run on
+`main()`'s stack with interrupts off. When `main()` returns, the CPU stops with
+its value.
+
+`costar_bare_wait_until(condition)` is the safe way to sleep. Checking a flag and
+then halting with interrupts on can lose a wake-up: the interrupt comes between
+the two. The macro checks with interrupts off, and a halt returns as soon as an
+interrupt is pending, whether or not it can run yet. `firmware/bare_superloop`
+is an example.
 
 ### Zephyr: an unmodified native_sim build, with costar as the runner
 
@@ -524,8 +614,9 @@ together with its `costar` shield. That's added code, not a patch.
 **Busy loops and CPU time** work as for FreeRTOS:
 `costar_add_zephyr_image(... INSTRUMENT)` instruments the application (the
 Zephyr build's `app` library), and `INSTRUMENT_KERNEL` also Zephyr's `kernel`
-library. costar's module adds the flag inside the Zephyr build, since it
-knows the targets, and the runner links `busy_poll.c`. When instrumented code
+library. `YIELD_ON_VOLATILE` applies to the application. costar's module adds
+the flags inside the Zephyr build, since it knows the targets, and the runner
+links `busy_poll.c`. When instrumented code
 lets interrupts in, the runner raises them in its interrupt controller and
 then runs Zephyr's ISRs at once, through `nsif_cpu0_irq_raised_from_sw()`,
 unless Zephyr has locked interrupts. That's the path upstream's controller
@@ -894,11 +985,13 @@ of a sweep too, up to `-j N` at once (default 1):
 - Under a debugger, scenarios run one by one in the debugged process, with
   no time budget.
 
-`cli_process.*` is the only code that starts processes and looks at how they
+`cli_process_*.cpp` is the only code that starts processes and looks at how they
 end: `ProcessPool` runs work in forked children and collects what they send
-and print, and `CrashGuard` saves a crashing child's artifacts. A host
-without `fork()` can run the work in the `costar` process itself, as under a
-debugger, at the price of the isolation.
+and print, and `CrashGuard` saves a crashing child's artifacts. Windows has no
+`fork()`: there, `cli_process_windows.cpp` starts `costar` again with the same
+arguments, and an environment variable tells the new process which one of the
+runs is its own. It loads the scenarios itself, so a file that changes in the
+middle of a `costar test` can give a run that the parent didn't plan.
 
 `--stacks` reports each live thread's stack use at the end of the run, on
 standard error (§2).
@@ -1129,9 +1222,13 @@ another round at the same instant.
 ```
 include/costar.h, costar_host.h     the C ABI and the image↔engine table
 include/costar_i2c.h, costar_spi.h  I2C and SPI transfers as channel frames
-ports/common/                       image_stub.c, image_libc.c, image.map (in every image);
-                                    busy_poll.c (INSTRUMENT images: CPU time)
+ports/common/                       image_stub.c, image_libc.c (in every image); image.map,
+                                    image.exports, image.def (what an image exports, for each
+                                    linker); busy_poll.c (INSTRUMENT, YIELD_ON_VOLATILE: CPU time)
+ports/common/yield_plugin/          gcc.cc, llvm.cpp: YIELD_ON_VOLATILE's compiler plugins
 ports/freertos/                     port.c, portmacro.h
+ports/threadx/                      tx_port.h, tx_costar.c
+ports/bare/                         costar_bare.h, bare.c: startup code without an RTOS
 ports/zephyr/                       runner.c (native_sim runner on costar)
 ports/zephyr/module/                Zephyr drivers for costar devices, the costar shield,
                                     costar_thread.c (threads' stack sizes for the runner), and
@@ -1147,12 +1244,15 @@ src/costar/                         the engine (namespace costar)
               EEPROM, SPI NOR flash)
   events.*    host actions at virtual times
   plant.hpp   the Plant interface
-  host.*      host links (UDP, TCP, pty, TAP, streams) for bridges and consoles
+  host.*      host links (UDP, TCP, streams) for bridges and consoles
+  host_os.hpp, host_<os>.cpp   sockets and streams on each system, and the pty and TAP links
+  os.hpp, os_<os>.cpp          loading libraries, temporary files, finding a debugger, host stacks
+  terminal.hpp, terminal_<os>.cpp   raw terminals and stop signals for `costar run`
   scenario.*  TOML scenario → Scenario → World
   session.*   an interactive simulation on its own thread (actor)
   cli.*       the costar command, as a library function: arguments, then
               `run` and `test`; cli_run.* runs a scenario in this process
-              (real time, consoles, signals, breaks, timeouts), cli_process.*
+              (real time, consoles, signals, breaks, timeouts), cli_process_<os>.*
               runs `test`'s scenarios in processes of their own, cli_report.*
               writes what they leave (trace outputs, goldens, artifacts, JUnit)
   debug.*     costar_debug_worlds and breaks, for debuggers
@@ -1172,7 +1272,10 @@ apps/costar-grpc/                   the costar-grpc server
   trace.*     records, formatting (text, JSON lines, Perfetto), filters
   diff.*      unified diffs of golden traces
   time.hpp    Time (ns), kNever
-cmake/CostarFirmware.cmake          costar_add_freertos_image(), costar_add_zephyr_image()
+cmake/CostarFirmware.cmake          costar_add_{freertos,threadx,bare,zephyr}_image()
+cmake/CostarImage.cmake             what they share: options, sources, linking as an image
+cmake/CostarThreadX.cmake           where ThreadX's source comes from
+cmake/CostarYieldPlugin.cmake       builds YIELD_ON_VOLATILE's compiler plugin
 cmake/CostarScenarios.cmake         costar_add_scenario_tests(): one ctest per scenario
 cmake/zephyr_image/                 links a Zephyr build's image for the costar board
 cmake/costarConfig.cmake.in         the installed package's find_package(costar) entry point
@@ -1183,7 +1286,7 @@ docker/Dockerfile                   the image: costar, Zephyr, twister, GDB, gRP
 action.yml                          the GitHub Action: install a release, run scenarios
 tools/release/                      package.sh (the tarball), install.sh (the action's install),
                                     check-version.sh (the release workflow; docs/RELEASING.md)
-firmware/                           test firmware (plain RTOS apps)
+firmware/                           test firmware (plain RTOS apps, and bare metal)
 tests/                              doctest tests; scenarios/ with golden traces
 third_party/FreeRTOS-Kernel         submodule (pinned)
 ```
@@ -1359,6 +1462,15 @@ In costar_legacy:
   `grpcio-tools` and `pytest`: `COSTAR_PYTHON`, or else the Python CMake
   finds. Without one they are left out. The Python gRPC library talks to
   older C++ servers (tested against gRPC 1.51).
+- **ThreadX images** need ThreadX's source: `COSTAR_THREADX_DIR`, or a release
+  that is fetched (about 11 MB), v6.5.2.202603b.
+- **`YIELD_ON_VOLATILE`** (optional) needs a C++ compiler and the headers for
+  the C compiler's plugins: `gcc-<version>-plugin-dev` or `llvm-<version>-dev`
+  on Debian and Ubuntu, `gcc-plugin-devel` or `llvm-devel` on Fedora.
+  `COSTAR_YIELD_PLUGIN_INCLUDES` adds places to look for them. The compiler
+  loads the plugin; nothing of it goes into costar or an image. Without the
+  headers, its tests are skipped. Apple's Clang loads no plugins that costar
+  could build, so there it isn't available.
 - **Zephyr images** (optional) need:
   - a Zephyr tree (`COSTAR_ZEPHYR_BASE`, defaulting to `$ZEPHYR_BASE`; tested
     with v4.5.0);
@@ -1430,6 +1542,48 @@ In costar_legacy:
     scenarios and a 64-bit one the LP64 ones, so CI shows which model the
     images really have.
 
+- **Host systems.** What differs between systems is in the engine's
+  `*_linux.cpp`, `*_macos.cpp`, `*_posix.cpp` (both) and `*_windows.cpp`
+  files, which CMake chooses from. Images are named `<name>.so` on every
+  host, so scenarios need no change, and golden traces are the same.
+
+  | | Linux | macOS | Windows |
+  |---|---|---|---|
+  | Processors | x86_64, i686, arm64 | arm64, x86_64 | x86_64 |
+  | Compilers | GCC, Clang | Apple's Clang | MinGW-w64 (Clang) |
+  | FreeRTOS, ThreadX and bare-metal images | yes | yes | yes |
+  | Zephyr images | yes | no: native_sim needs Linux | no |
+  | `INSTRUMENT` | yes | yes | yes |
+  | `YIELD_ON_VOLATILE` | yes | with LLVM's Clang, not Apple's | no |
+  | UDP and TCP bridges, `--console` | yes | yes | yes |
+  | pty bridges | yes | yes | no: an error says to use raw TCP |
+  | TAP bridges | yes | no | no |
+  | `tools/gdb/costar.py` | x86_64 | no | no |
+
+  How far each is tested:
+  - Linux on x86_64: everything, in CI and by hand.
+  - Linux on arm64: a cross build passes the test suite under qemu-user,
+    except the test of `--console` on a terminal (qemu-user lacks the ioctl
+    that costar needs there, `TIOCGDEV`) and `cli_isolation`'s step under
+    GDB. CI has a job for an arm64 runner, which hasn't run yet.
+  - Windows: a zig (Clang, MinGW-w64) cross build passes the scenarios, with
+    the same golden traces, and the unit tests under Wine. Nothing has run
+    on Windows itself yet, and typing at a `--console` hasn't been tried. CI
+    has a job for it.
+  - macOS: everything compiles and links for both processors with zig, and
+    LLVM's linker accepts the images. **Nothing has run on a Mac yet.** CI's
+    macOS jobs will be the first to do so.
+
+  Notes on Windows:
+  - `--console` reads a console, a file or a Windows pipe. A pipe that can't
+    be looked into without reading it, such as a Unix pipe under Wine, is an
+    error.
+  - A write to a console or a pipe can block there, and costar can't tell
+    beforehand. If nobody reads its output, a real-time run ends at the second
+    Ctrl-C, not the first.
+  - Windows can't delete a loaded DLL, so an image's private copy is deleted
+    when the image is unloaded. A run that is killed leaves its copies in the
+    temporary directory, and so does a scenario that crashes.
 - **Installing** (`cmake --install`) gives a CMake package, used with
   `find_package(costar 0.2)`:
   - targets: `costar::costar`, `costar::costar-cli`;
@@ -1440,8 +1594,8 @@ In costar_legacy:
     `OPTIONAL_COMPONENTS`, it is looked for quietly, and costar is found
     without it (`costar_grpc_FOUND` false);
   - the image and scenario functions;
-  - the ports, `costar.h` and the FreeRTOS kernel that images build from,
-    in `share/costar` in the same layout as this tree;
+  - the ports, `costar.h` and the FreeRTOS and ThreadX sources that images
+    build from (ThreadX's only if costar's own tests are built), in `share/costar` in the same layout as this tree;
   - the GDB extension, `share/costar/gdb/costar.py`.
 
   It needs Boost.Context from the system: a fetched Boost can't be exported
@@ -1460,7 +1614,8 @@ In costar_legacy:
   A pre-release's GitHub release is marked as one, its tarball and wheel
   are named for it, and its image gets only its own tag. A release is built and tested in
   Release, with Zephyr, gRPC, the Python client and twister, and publishes:
-  - **a tarball**, `costar-<version>-ubuntu-24.04-x86_64.tar.gz`
+  - **a tarball** for x86_64 and one for arm64,
+    `costar-<version>-ubuntu-24.04-<uname -m>.tar.gz`
     (`tools/release/package.sh`): `cmake --install` of that build, with
     gRPC. It isn't stripped, so the GDB extension can read `debug.cpp`'s
     and `cpu.cpp`'s types. The binaries need Ubuntu 24.04's glibc and
@@ -1504,7 +1659,7 @@ Measured on this machine (8 cores, GNU Make):
 | Scenario faults: `force_temperature`, `stop_heartbeat` | Plant parameters and register inputs: they were microcar's, not costar's. |
 | Injections: `ble_event`, `block_data`, `bus_inject` | `deliver`, `write` and `send` inputs. |
 | `[[expect.event]]`, `[[expect.no]]`, golden traces | The same, matched on trace labels (§7). |
-| Instrumentation tiers 1–3 | One mechanism: `INSTRUMENT` or `INSTRUMENT_KERNEL` (§5), at a per-machine speed (§2), plus `costar_cpu_poll()`. |
+| Instrumentation tiers 1–3 | `INSTRUMENT`, `INSTRUMENT_KERNEL` or `YIELD_ON_VOLATILE` (§5), at a per-machine speed (§2), plus `costar_cpu_poll()`. |
 | Multi-machine World, links, CAN bus, plants, per-machine RTOS | World, wires (`shared_medium` for buses), plants, an image per machine. |
 | TCP bridge, TAP bridge, host I/O | Host bridges: UDP, TCP (length-prefixed or raw), pty, TAP (§6); `costar run --console` (§7). |
 | TAP networking through smoltcp | Zephyr's own network stack on `costar,eth` (§5), between machines or over a TAP bridge. |
@@ -1524,7 +1679,7 @@ Not ported:
   output and machine filters are back as `--format jsonl` and `--machine`
   (§7), and `--watchdog` is now stall detection and `--timeout-s` (§2).
   Firmware watchdogs are devices (§6).
-- **Windows and macOS.** costar is built and tested on Linux only.
+- **Zephyr on Windows and macOS.** Its native_sim board needs Linux (§13).
 
 ## 15. Target binaries
 

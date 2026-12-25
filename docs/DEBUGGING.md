@@ -201,7 +201,7 @@ loads. In the Debug Console, `-exec costar threads` runs the commands.
   with `-g`, whatever the build type. It adds debug information only, not
   code.
 - **Breaks.** A break raises `SIGTRAP` from inside the trace record's call,
-  or from a host event at the break time, if `/proc/self/status` shows a
+  or from a host event at the break time, if the system (on Linux, `/proc/self/status`) shows a
   tracer. That event is scheduled before the world is built, so it's the
   first thing at its instant: events at one instant run in the order they
   were scheduled, and CPUs run after them. costar's own work for a firmware call (recording the trace, say)

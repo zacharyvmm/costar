@@ -308,7 +308,9 @@ void Session::loop(std::promise<void> built) {
         return closing_ || !commands_.empty() || (state.running && wait == std::chrono::nanoseconds::zero());
       };
       if (wait > std::chrono::nanoseconds::zero()) {
-        commands_ready_.wait_for(lock, wait, ready);
+        // Once, and in whole milliseconds: Windows returns at once from a
+        // shorter wait.  run_slice() looks at the clock again.
+        if (!ready()) commands_ready_.wait_for(lock, std::chrono::ceil<std::chrono::milliseconds>(wait));
       } else {
         commands_ready_.wait(lock, ready);
       }

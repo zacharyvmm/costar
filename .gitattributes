@@ -1,0 +1,3 @@
+# Golden traces are compared byte for byte, on Windows too.
+*.trace text eol=lf
+*.toml text eol=lf

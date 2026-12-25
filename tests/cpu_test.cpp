@@ -125,11 +125,11 @@ TEST_CASE("interrupts come at their time during busy time, and the rest of it fo
 }
 
 TEST_CASE("every machine and every boot has its own libc state") {
-  // glibc's first values, whatever the host's libc.
+  // glibc's first values, whatever the host's libc (Windows' rand() has 15 bits of them).
   const std::vector<LabelledValue> fresh = {
-      {"rand", 1804289383}, {"random", 846930886}, {"lrand48", 0}, {"strtok", 7}, {"year", 1970}, {"time_ms", 0},
-      {"rand", 1681692777}, {"random", 1714636915}, {"lrand48", 2116118}, {"strtok", 8}, {"year", 1971}, {"time_ms", 1},
-      {"seeded_by_time", 1804289383}, {"stop", 0}};
+      {"rand", 1804289383 & RAND_MAX}, {"random", 846930886}, {"lrand48", 0}, {"strtok", 7}, {"year", 1970}, {"time_ms", 0},
+      {"rand", 1681692777 & RAND_MAX}, {"random", 1714636915}, {"lrand48", 2116118}, {"strtok", 8}, {"year", 1971}, {"time_ms", 1},
+      {"seeded_by_time", 1804289383 & RAND_MAX}, {"stop", 0}};
   World world;
   costar::Machine& a = add_probe(world, 3);
   add_probe(world, 3);
@@ -163,7 +163,7 @@ TEST_CASE("a seek and a clone repeat firmware that uses libc's hidden state") {
     return traced(s.wait_trace(cursor, std::chrono::seconds(5)).value());
   };
   session.run(milliseconds(5));
-  session.stopped().get();
+  static_cast<void>(session.stopped().get());
   const std::vector<LabelledValue> first = trace_of(session);
   CHECK(first.size() == 14);
   session.seek(milliseconds(5));
@@ -183,15 +183,22 @@ TEST_CASE("libc functions costar can't give each image its own of stop the machi
 
 TEST_CASE("an image that can't be copied leaves no temporary file behind") {
   namespace fs = std::filesystem;
-  const char* outer = std::getenv("TMPDIR");
+#ifdef _WIN32
+  constexpr const char* kVariable = "TMP";
+  const auto set = [](const char* value) { _putenv_s(kVariable, value); };  // "" removes it
+#else
+  constexpr const char* kVariable = "TMPDIR";
+  const auto set = [](const char* value) { *value ? setenv(kVariable, value, 1) : unsetenv(kVariable); };
+#endif
+  const char* outer = std::getenv(kVariable);
   const std::string saved = outer == nullptr ? "" : outer;
   std::string dir = (fs::temp_directory_path() / "costar-image-test-XXXXXX").string();
   REQUIRE(mkdtemp(dir.data()) != nullptr);
-  setenv("TMPDIR", dir.c_str(), 1);
+  set(dir.c_str());
   CHECK_THROWS(costar::Image(fs::path("/nonexistent/firmware.so")));
   CHECK_THROWS(costar::Image(fs::path("/")));                  // not a file
   CHECK_THROWS(costar::Image(fs::path(__FILE__)));             // copied, but not an image
   CHECK(fs::is_empty(dir));
-  outer == nullptr ? unsetenv("TMPDIR") : setenv("TMPDIR", saved.c_str(), 1);
+  set(saved.c_str());
   fs::remove_all(dir);
 }

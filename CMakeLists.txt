@@ -39,7 +39,6 @@ FetchContent_MakeAvailable(tomlplusplus)
 add_library(costar
   src/costar/abi.cpp
   src/costar/cli.cpp
-  src/costar/cli_process.cpp
   src/costar/cli_report.cpp
   src/costar/cli_run.cpp
   src/costar/cpu.cpp
@@ -78,6 +77,22 @@ add_library(costar
   src/costar/trace.cpp
   src/costar/wires.cpp
   src/costar/world.cpp)
+# What depends on the operating system.
+if(WIN32)
+  target_sources(costar PRIVATE src/costar/cli_process_windows.cpp src/costar/host_windows.cpp src/costar/os_windows.cpp
+                                src/costar/terminal_windows.cpp)
+  # windows.h otherwise defines min, max and interface as macros, which costar's headers use as names.
+  target_compile_definitions(costar PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(costar PUBLIC ws2_32)
+else()
+  target_sources(costar PRIVATE src/costar/cli_process_posix.cpp src/costar/host_posix.cpp src/costar/os_posix.cpp
+                                src/costar/terminal_posix.cpp)
+  if(APPLE)
+    target_sources(costar PRIVATE src/costar/host_macos.cpp src/costar/os_macos.cpp)
+  else()
+    target_sources(costar PRIVATE src/costar/host_linux.cpp src/costar/os_linux.cpp)
+  endif()
+endif()
 target_include_directories(costar PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -90,9 +105,10 @@ target_compile_features(costar PUBLIC cxx_std_20)
 target_compile_options(costar PRIVATE -Wall -Wextra)
 # Debug information for the engine's types (World, Machine, Cpu, threads)
 # in every build, for tools/gdb/costar.py: debug.cpp describes them, and
-# cpu.cpp the thread struct it defines.  It changes no code.
+# cpu.cpp the thread struct it defines.  It changes no code.  Clang leaves
+# out types it expects other files to describe, unless told not to.
 set_source_files_properties(src/costar/debug.cpp src/costar/cpu.cpp
-                            PROPERTIES COMPILE_OPTIONS -g)
+  PROPERTIES COMPILE_OPTIONS "-g;$<$<CXX_COMPILER_ID:Clang,AppleClang>:-fstandalone-debug>")
 costar_optimize_by_default(costar -O3)  # as in a Release build
 # Target arithmetic is defined operation by operation: the host's compiler must
 # not fuse a multiplication with the addition behind it.
@@ -145,10 +161,12 @@ endif()
 #
 # find_package(costar) then gives costar::costar (the engine), the costar
 # command (costar::costar-cli), and the CMake functions:
-# costar_add_freertos_image(), costar_add_zephyr_image(),
+# costar_add_freertos_image(), costar_add_threadx_image(),
+# costar_add_bare_image(), costar_add_zephyr_image(),
 # costar_add_scenario_tests(), costar_instrument().  What the image functions
-# build from (ports, costar.h, the FreeRTOS kernel) is installed in
-# share/costar, in the same layout as this tree.
+# build from (ports, costar.h, the FreeRTOS kernel, and ThreadX if the build
+# has it: its test firmware needs it) is installed in share/costar, in the
+# same layout as this tree.
 #
 # Built with gRPC, find_package(costar COMPONENTS grpc) also gives
 # costar::costar_grpc and costar::costar-grpc.  Only that component needs
@@ -187,6 +205,12 @@ if(COSTAR_INSTALL)
   install(FILES ${kernel}/tasks.c ${kernel}/queue.c ${kernel}/list.c ${kernel}/timers.c ${kernel}/event_groups.c
                 ${kernel}/stream_buffer.c ${kernel}/LICENSE.md
           DESTINATION ${data_dir}/third_party/FreeRTOS-Kernel)
+  if(COSTAR_BUILD_TESTS)
+    _costar_threadx_source(threadx)
+    install(DIRECTORY ${threadx}/common/inc ${threadx}/common/src
+            DESTINATION ${data_dir}/third_party/threadx/common)
+    install(FILES ${threadx}/LICENSE.txt DESTINATION ${data_dir}/third_party/threadx)
+  endif()
 
   set(COSTAR_WITH_GRPC ${COSTAR_BUILD_GRPC})
   configure_package_config_file(cmake/costarConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/costarConfig.cmake

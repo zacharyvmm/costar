@@ -164,7 +164,7 @@ static void run_zephyr_isrs(void)
     nsif_cpu0_irq_raised_from_sw();
 }
 
-/* busy_poll.c (INSTRUMENT): time has passed. */
+/* busy_poll.c (COSTAR_BUSY_POLL_DONE): time has passed. */
 void costar_busy_poll_done(void)
 {
     sync_time();

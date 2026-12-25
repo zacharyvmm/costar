@@ -1,0 +1,3 @@
+# Firmware images on macOS export only their entry points (image.map's list, for Apple's linker).
+_costar_image_reset
+_costar_image_attach

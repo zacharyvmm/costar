@@ -1,18 +1,14 @@
 #include "costar/cli_run.hpp"
 
 #include <algorithm>
-#include <csignal>
 #include <cstdlib>
 #include <future>
 #include <iostream>
-#include <iterator>
 #include <memory>
 #include <stdexcept>
 
-#include <termios.h>
-#include <unistd.h>
-
 #include "costar/debug.hpp"
+#include "costar/terminal.hpp"
 
 namespace costar::cli {
 
@@ -24,87 +20,22 @@ constexpr uint8_t kConsoleEscape = 0x1d;
 // been quiet this long, so the answer to the last command gets out.
 constexpr Time kConsoleLinger = milliseconds(1000);
 
-// The terminal's settings before a console put it in raw mode, for signal
-// handlers and the timeout watchdog to restore; and the signal that asked a
-// real-time run to end.  Process-wide, as a terminal and signals are.
-termios g_saved_terminal{};
-volatile sig_atomic_t g_terminal_raw = 0;
-volatile sig_atomic_t g_stop_signal = 0;
-
-extern "C" void on_stop_signal(int signal) {
-  if (g_stop_signal != 0) {
-    restore_terminal();
-    std::signal(signal, SIG_DFL);
-    std::raise(signal);
-  }
-  g_stop_signal = signal;
-}
-
-// While a real-time run (bridges, a console) lasts, the first SIGINT, SIGTERM
-// or SIGHUP ends it as its end time would: the trace is written, bridges are
-// closed (a pty's link removed) and expectations are checked.  A second one
-// ends the process.
-class StopSignals {
- public:
-  StopSignals() {
-    struct sigaction action{};
-    action.sa_handler = on_stop_signal;
-    sigemptyset(&action.sa_mask);
-    for (size_t i = 0; i < std::size(kSignals); ++i) sigaction(kSignals[i], &action, &saved_[i]);
-  }
-  ~StopSignals() {
-    for (size_t i = 0; i < std::size(kSignals); ++i) sigaction(kSignals[i], &saved_[i], nullptr);
-    g_stop_signal = 0;
-  }
-  StopSignals(const StopSignals&) = delete;
-  StopSignals& operator=(const StopSignals&) = delete;
-
-  static bool raised() { return g_stop_signal != 0; }
-
- private:
-  static constexpr int kSignals[] = {SIGINT, SIGTERM, SIGHUP};
-  struct sigaction saved_[std::size(kSignals)] {};
-};
-
 // Standard input and output attached to a channel, for the length of a run.
-// If standard input is a terminal it goes into raw mode: keys reach the
-// firmware as typed (Ctrl-C included, as a byte), without local echo; output
-// still starts a new line at '\n'.  The terminal is put back afterwards.
-// SIGPIPE is ignored meanwhile: when standard output's reader goes, writes
-// fail with EPIPE and the run ends (as at the end of the input), instead of
-// the signal ending the process with the terminal still raw.
 class ConsoleSession {
  public:
-  explicit ConsoleSession(const std::string& name) : terminal_(isatty(STDIN_FILENO) == 1) {
-    struct sigaction ignore{};
-    ignore.sa_handler = SIG_IGN;
-    sigemptyset(&ignore.sa_mask);
-    sigaction(SIGPIPE, &ignore, &saved_pipe_);
-    if (!terminal_ || tcgetattr(STDIN_FILENO, &g_saved_terminal) != 0) return;
-    std::cerr << "costar: " << name << " is on this terminal; Ctrl-] ends the run\n";
-    termios raw = g_saved_terminal;
-    cfmakeraw(&raw);
-    raw.c_oflag |= OPOST | ONLCR;
-    g_terminal_raw = 1;
-    tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+  explicit ConsoleSession(const std::string& name) {
+    if (input_.terminal()) std::cerr << "costar: " << name << " is on this terminal; Ctrl-] ends the run\n";
   }
-  ~ConsoleSession() {
-    restore_terminal();
-    g_terminal_raw = 0;
-    sigaction(SIGPIPE, &saved_pipe_, nullptr);
-  }
-  ConsoleSession(const ConsoleSession&) = delete;
-  ConsoleSession& operator=(const ConsoleSession&) = delete;
 
   std::unique_ptr<StreamLink> link() const {
-    return std::make_unique<StreamLink>(STDIN_FILENO, STDOUT_FILENO,
-                                        terminal_ ? std::optional(kConsoleEscape) : std::nullopt,
+    constexpr int kStandardInput = 0, kStandardOutput = 1;
+    return std::make_unique<StreamLink>(kStandardInput, kStandardOutput,
+                                        input_.terminal() ? std::optional(kConsoleEscape) : std::nullopt,
                                         StopSignals::raised);
   }
 
  private:
-  bool terminal_;
-  struct sigaction saved_pipe_ {};
+  RawInput input_;
 };
 
 // The settings' sink, then a debugger break at each record --break-on matches.
@@ -198,10 +129,6 @@ Run run_scenario(const Scenario& scenario, const PlantFactories& plants, const R
   }
   world.check_stacks();
   return results_of(world);
-}
-
-void restore_terminal() noexcept {
-  if (g_terminal_raw) tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_terminal);
 }
 
 Watchdog::Watchdog(std::optional<std::chrono::seconds> budget, std::function<void(const std::string&)> expire)

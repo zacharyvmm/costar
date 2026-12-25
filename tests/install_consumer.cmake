@@ -5,7 +5,8 @@
 #         [-DCONSUMER_ARGS=<cache settings for the consumer, separated by |>]
 #         [-DCONFIG=<configuration, for multi-config generators>] [-DGRPC=<costar built with gRPC>]
 #         -P install_consumer.cmake
-# Then checks the grpc component: found if costar has gRPC, an error if not;
+# Builds an image with each of the other image functions, then checks the
+# grpc component: found if costar has gRPC, an error if not;
 # and as an optional component, found if costar and gRPC both are, and else
 # not, with costar still found.
 file(REMOVE_RECURSE ${DIR})
@@ -37,6 +38,19 @@ run(${CMAKE_COMMAND} -E env CMAKE_PREFIX_PATH=${prefix_path}
     ${CMAKE_COMMAND} -S ${SOURCE} -B ${DIR}/build -G ${GENERATOR} ${consumer_args})
 run(${CMAKE_COMMAND} --build ${DIR}/build ${config})
 run(${CMAKE_CTEST_COMMAND} --test-dir ${DIR}/build --output-on-failure ${test_config})
+
+# The other image functions, from the installed ports and kernels.
+file(WRITE ${DIR}/images/CMakeLists.txt [=[
+cmake_minimum_required(VERSION 3.28)
+project(costar_images LANGUAGES C CXX)
+find_package(costar 0.2 REQUIRED)
+costar_add_threadx_image(threadx SOURCES ${FIRMWARE}/threadx_kernel_probe/main.c)
+costar_add_bare_image(bare SOURCES ${FIRMWARE}/bare_superloop/main.c)
+]=])
+run(${CMAKE_COMMAND} -E env CMAKE_PREFIX_PATH=${prefix_path}
+    ${CMAKE_COMMAND} -S ${DIR}/images -B ${DIR}/images/build -G ${GENERATOR}
+    -DFIRMWARE=${SOURCE}/../../firmware ${consumer_args})
+run(${CMAKE_COMMAND} --build ${DIR}/images/build ${config})
 
 # find_package(costar COMPONENTS grpc).
 file(WRITE ${DIR}/grpc/CMakeLists.txt [=[

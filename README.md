@@ -9,6 +9,9 @@ RTOSes run on it through their normal port contracts:
   kernel patches.
 - **Zephyr:** ordinary `native_sim` builds, with costar standing in for
   native_sim's runner ([`ports/zephyr`](ports/zephyr)).
+- **ThreadX:** an ordinary port in [`ports/threadx`](ports/threadx).
+- **No RTOS:** a `main()` and interrupt handlers
+  ([`ports/bare`](ports/bare/costar_bare.h)).
 
 The RTOS makes every scheduling decision. Read
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the design.
@@ -31,7 +34,10 @@ Pass `-DCMAKE_BUILD_TYPE=Debug` to debug firmware or costar.
 You need a C/C++20 toolchain and CMake ≥ 3.28. Boost.Context comes from the
 system if it's installed; otherwise CMake fetches it.
 
-costar runs on Linux. On macOS or Windows (or to skip installing anything),
+costar is developed and tested on Linux (x86_64). It also builds on arm64
+Linux, macOS, and Windows with MinGW-w64
+([what works where, and how far it is tested](docs/ARCHITECTURE.md#13-build-and-dependencies)).
+Zephyr images need Linux. For a Linux with everything ready, on any system,
 open the repository in its dev container
 ([`.devcontainer`](.devcontainer/devcontainer.json)), with VS Code's Dev
 Containers extension or in GitHub Codespaces. It has the tools, Boost, gRPC,
@@ -360,7 +366,8 @@ costar is a CMake package. Get it in one of these ways:
   and `:latest`; built from [`docker/Dockerfile`](docker/Dockerfile)).
   Ubuntu 24.04 with costar installed in `/usr/local`, and Zephyr v4.5.0
   (`ZEPHYR_BASE`), twister, GDB, gRPC and the Python client ready.
-- **The release tarball**, for Ubuntu 24.04 on x86_64, from the
+- **The release tarball**, for Ubuntu 24.04 on x86_64 (and, after 0.2.0, on
+  arm64: `aarch64` in its name), from the
   [releases](https://github.com/zacharyvmm/costar/releases). It needs
   Boost.Context from the system:
   ```bash
@@ -370,7 +377,7 @@ costar is a CMake package. Get it in one of these ways:
   ```
 - **The GitHub Action**, which installs the tarball in CI (see
   [Using costar in CI](#using-costar-in-ci)).
-- **From source**, on any Linux: build it as above, then install it. That
+- **From source**: build it as above, then install it. That
   needs Boost.Context from the system (`libboost-context-dev`):
   ```bash
   cmake --install build --prefix /opt/costar
@@ -408,14 +415,29 @@ costar_add_freertos_image(my_freertos_app
 
 costar_add_zephyr_image(my_zephyr_app
   APP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/zephyr_app)   # an ordinary Zephyr application
+
+costar_add_threadx_image(my_threadx_app
+  SOURCES main.c
+  CONFIG_DIR ${CMAKE_CURRENT_SOURCE_DIR})   # optional: where your tx_user.h lives
+
+costar_add_bare_image(my_superloop          # no RTOS (#include "costar_bare.h")
+  SOURCES main.c)
 ```
 
+ThreadX's source is downloaded unless `COSTAR_THREADX_DIR` says where it is (an
+installed costar includes it).
+
 By default firmware runs on an infinitely fast CPU: code takes no time.
-With `INSTRUMENT` (both functions take it), each basic block of the
+With `INSTRUMENT` (every function takes it), each basic block of the
 application takes time, 10 ns unless a scenario gives the machine another
 speed (`cpu = { ns_per_block = 25 }`). Busy loops can then be preempted, and
 slow code can miss its deadlines. `INSTRUMENT_KERNEL` charges the kernel's
-work too. See
+work too.
+
+If all you need is for `while (!flag) {}` to end, use `YIELD_ON_VOLATILE`
+instead. Only volatile and atomic loads then take time, and other code runs at
+full speed. It builds a small compiler plugin, which needs `gcc-13-plugin-dev` on Ubuntu 24.04
+(`gcc-<version>-plugin-dev` or `llvm-<version>-dev` elsewhere). See
 [ARCHITECTURE.md §2](docs/ARCHITECTURE.md#2-execution-model-an-infinitely-fast-cpu).
 
 ## Using costar in CI

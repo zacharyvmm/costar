@@ -4,7 +4,7 @@
 # inside the application's Zephyr build, whose own CMake project can't build
 # shared objects.
 #   cmake -S <this directory> -B <dir> -DZEPHYR_BUILD=<dir> -DZEPHYR_BASE=<dir>
-#         [-DCOSTAR_INSTRUMENT=app|kernel]   # the Zephyr build's: link busy_poll.c
+#         [-DCOSTAR_INSTRUMENT=app|kernel|volatile]   # the Zephyr build's: link busy_poll.c
 cmake_minimum_required(VERSION 3.20)
 project(costar_zephyr_image C)
 
@@ -20,7 +20,7 @@ add_custom_command(
 add_custom_target(link_inputs DEPENDS ${rsp})
 
 # An instrumented application (COSTAR_INSTRUMENT, as costar_add_zephyr_image()'s
-# INSTRUMENT and INSTRUMENT_KERNEL) calls busy_poll.c's __sanitizer_cov_trace_pc.
+# INSTRUMENT and the like) calls busy_poll.c.
 set(runner_sources "")
 if(COSTAR_INSTRUMENT)
   set(runner_sources ${COSTAR_ROOT}/ports/common/busy_poll.c)

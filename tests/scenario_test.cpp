@@ -469,7 +469,7 @@ TEST_CASE("sweeps: ranges that can't be generated are load-time errors") {
   rejects("[0.0, inf, 1.0]", "range needs finite numbers");
   rejects("[-inf, 1.0, 1.0]", "range needs finite numbers");
   rejects("[0.0, 1.0, nan]", "range needs finite numbers");
-  rejects("[1e308, 1e308, 1e-308]", "sweep 1: range does not advance");
+  rejects("[1e308, 1e308, 3e-308]", "sweep 1: range does not advance");
   rejects("[1.0, 1.0000000000000002, 1e-17]", "range does not advance");
   CHECK(range("[1e308, 1.7e308, 3.5e307]").size() == 3);
   // A range stops at max_runs values (and at a million in any case), before

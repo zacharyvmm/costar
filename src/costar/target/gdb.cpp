@@ -15,6 +15,8 @@
 #include <format>
 #include <system_error>
 
+#include "costar/os.hpp"
+
 namespace costar::target {
 
 namespace {
@@ -166,7 +168,7 @@ uint64_t from_little_endian(std::span<const uint8_t> bytes) {
 // "250", "10us", "1.5s"; without a unit, nanoseconds.
 std::optional<Time> parse_time(std::string_view text) {
   double number = 0;
-  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+  const auto [end, error] = os::read_number(text.data(), text.data() + text.size(), number);
   if (error != std::errc{} || number < 0) return std::nullopt;
   const std::string_view unit(end, text.data() + text.size());
   const double scale = unit.empty() || unit == "ns" ? 1 : unit == "us" ? 1e3 : unit == "ms" ? 1e6 : unit == "s" ? 1e9 : 0;

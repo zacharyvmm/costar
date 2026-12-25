@@ -3,13 +3,10 @@
 // tools/gdb/costar.py even when the rest of the engine has none.
 #include "costar/debug.hpp"
 
-#include <signal.h>
-
-#include <fstream>
 #include <iostream>
 #include <mutex>
-#include <string>
 
+#include "costar/os.hpp"
 #include "costar/world.hpp"
 
 costar::DebugEntry* costar_debug_worlds = nullptr;
@@ -34,13 +31,7 @@ DebugEntry::~DebugEntry() {
   if (costar_debug_worlds == this) costar_debug_worlds = next_;
 }
 
-bool debugger_attached() {
-  std::ifstream status("/proc/self/status");
-  for (std::string line; std::getline(status, line);) {
-    if (line.starts_with("TracerPid:")) return std::stol(line.substr(10)) != 0;
-  }
-  return false;
-}
+bool debugger_attached() { return os::debugger_attached(); }
 
 void debug_break(std::string_view why) {
   if (!debugger_attached()) {
@@ -48,7 +39,7 @@ void debug_break(std::string_view why) {
     return;
   }
   std::cerr << "costar: break " << why << '\n';
-  raise(SIGTRAP);  // `up` from here reaches the code that got here (firmware, for a trace record)
+  os::break_into_debugger();  // `up` from here reaches the code that got here (firmware, for a trace record)
 }
 
 }  // namespace costar

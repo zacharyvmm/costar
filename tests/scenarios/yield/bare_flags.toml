@@ -1,0 +1,13 @@
+# Busy loops on volatile and atomic memory (firmware/bare_flags, built with
+# YIELD_ON_VOLATILE): each load costs a basic block's time, 10 ns, so time
+# passes in the loops (64 loads at a time), and every interrupt ends one of
+# them.
+name = "bare-flags"
+duration_ms = 10
+
+[[machine]]
+name = "mcu"
+image = "bare_flags.so"
+
+[expect]
+trace = "bare_flags.trace"

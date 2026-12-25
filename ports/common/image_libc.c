@@ -21,6 +21,21 @@
 
 #define IMAGE_LIBC    __attribute__((weak))
 
+#ifdef _WIN32
+    #include "image_libc_windows.h"
+#endif
+#ifndef _WIN32
+    #define CLOCK_GETTIME    clock_gettime
+    #define TIMESPEC         struct timespec
+#endif
+#ifdef __APPLE__
+    #define SETSTATE_ARGUMENT    const char *
+#else
+    #define SETSTATE_ARGUMENT    char *
+#endif
+
+IMAGE_LIBC void srandom(unsigned int seed); /* Windows has none to declare */
+
 static void unsupported(const char *message)
 {
     costar_log(message, strlen(message));
@@ -77,7 +92,7 @@ IMAGE_LIBC char *initstate(unsigned int seed, char *state, size_t size)
     return NULL;
 }
 
-IMAGE_LIBC char *setstate(char *state)
+IMAGE_LIBC char *setstate(SETSTATE_ARGUMENT state)
 {
     (void)state;
     unsupported("costar: firmware called setstate(), which costar doesn't support: use srandom()");
@@ -207,7 +222,7 @@ static costar_time virtual_time(void)
     return host != NULL ? costar_now() : 0;  /* constructors run before the image is attached */
 }
 
-IMAGE_LIBC int clock_gettime(clockid_t clock, struct timespec *now)
+IMAGE_LIBC int CLOCK_GETTIME(clockid_t clock, TIMESPEC *now)
 {
     const costar_time ns = virtual_time();
 
@@ -223,7 +238,7 @@ IMAGE_LIBC int gettimeofday(struct timeval *restrict now, void *restrict timezon
 
     (void)timezone;
     now->tv_sec = (time_t)(us / 1000000u);
-    now->tv_usec = (suseconds_t)(us % 1000000u);
+    now->tv_usec = (int)(us % 1000000u);
     return 0;
 }
 
@@ -239,12 +254,13 @@ IMAGE_LIBC time_t time(time_t *out)
 
 IMAGE_LIBC clock_t clock(void) { return (clock_t)(virtual_time() / (1000000000u / CLOCKS_PER_SEC)); }
 
-/* Local time is UTC, not
- * the time zone of the host that happens to run this. */
+/* Local time is UTC, not the time zone of the host that happens to run this. */
 static struct tm calendar_time;
 
 IMAGE_LIBC struct tm *gmtime(const time_t *t) { return gmtime_r(t, &calendar_time); }
+#ifndef _WIN32
 IMAGE_LIBC struct tm *localtime_r(const time_t *restrict t, struct tm *restrict out) { return gmtime_r(t, out); }
+#endif
 IMAGE_LIBC struct tm *localtime(const time_t *t) { return gmtime(t); }
 
 IMAGE_LIBC char *asctime(const struct tm *t)

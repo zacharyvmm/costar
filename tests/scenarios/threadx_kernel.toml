@@ -1,0 +1,27 @@
+# ThreadX on the costar port (firmware/threadx_kernel_probe says what each
+# record shows): a queue, preemption, priority inheritance, a timer, time
+# slices of 2 ticks, and a UART whose interrupt wakes a thread.  Ticks are
+# 10 ms.  The frame arrives at 133.4 ms, between ticks, and is echoed then.
+name = "threadx-kernel"
+duration_ms = 250
+
+[[machine]]
+name = "mcu"
+image = "threadx_kernel_probe.so"
+devices = [{ name = "uart", kind = "channel", irq = 5 }]
+
+[[machine]]
+name = "host"
+devices = [{ name = "uart", kind = "channel" }]
+
+[[wire]]
+endpoints = ["host.uart", "mcu.uart"]
+latency_us = 100
+
+[[input]]
+at_us = 133300
+target = "host.uart"
+send = "ping"
+
+[expect]
+trace = "threadx_kernel.trace"

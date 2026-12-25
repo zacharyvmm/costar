@@ -5,23 +5,41 @@
 #       CONFIG_DIR <directory containing FreeRTOSConfig.h>
 #       [DEFINITIONS <compile definitions...>]
 #       [HEAP heap_4]                 # heap_costar in AddressSanitizer builds
-#       [INSTRUMENT | INSTRUMENT_KERNEL])
+#       [INSTRUMENT | INSTRUMENT_KERNEL | YIELD_ON_VOLATILE])
 #
-# An image is a shared object containing the unmodified FreeRTOS kernel, the
-# costar port, and the application.  It exports only main() and
+#   costar_add_threadx_image(<name>
+#       SOURCES <app sources...>
+#       [CONFIG_DIR <directory containing tx_user.h>]
+#       [DEFINITIONS <compile definitions...>]
+#       [INSTRUMENT | INSTRUMENT_KERNEL | YIELD_ON_VOLATILE])
+#
+#   costar_add_bare_image(<name>      # no RTOS: see ports/bare/costar_bare.h
+#       SOURCES <app sources...>
+#       [DEFINITIONS <compile definitions...>]
+#       [INSTRUMENT | YIELD_ON_VOLATILE])
+#
+#   costar_add_zephyr_image()         # below
+#
+# An image is a shared object containing the unmodified RTOS kernel, the
+# costar port, and the application.  It exports only costar_image_reset() and
 # costar_image_attach(), so costar can load several independent copies.
 #
 # HEAP is one of FreeRTOS's heaps, or heap_costar
 # (ports/freertos/heap_costar.c): a host malloc() per block, so that
 # AddressSanitizer sees firmware's heap bugs.
 #
-# INSTRUMENT makes application code take time and be preemptible: the
-# application's sources are compiled with -fsanitize-coverage=trace-pc, and
-# ports/common/busy_poll.c charges virtual time for their basic blocks, at the
-# machine's speed, and lets interrupts in (see that file).  INSTRUMENT_KERNEL
-# does the same for the kernel and the heap too, so that the kernel's work,
-# in tasks and in ISRs (the tick), costs time.  The port is never
-# instrumented.
+# By default code takes no time, and a busy loop (`while (!flag) {}`) stops
+# the world.  Three options change that for an image:
+# - INSTRUMENT makes application code take time and be preemptible: the
+#   application's sources are compiled with -fsanitize-coverage=trace-pc, and
+#   ports/common/busy_poll.c charges virtual time for their basic blocks, at
+#   the machine's speed, and lets interrupts in (see that file).
+# - INSTRUMENT_KERNEL does the same for the kernel and the heap too, so that
+#   the kernel's work, in tasks and in ISRs (the tick), costs time.  The port
+#   is never instrumented.
+# - YIELD_ON_VOLATILE only makes the application's volatile and atomic loads
+#   take time, so busy loops on them end, at no measurable cost to other code.
+#   It needs a compiler plugin (cmake/CostarYieldPlugin.cmake).
 
 set(COSTAR_ROOT ${CMAKE_CURRENT_LIST_DIR}/..)
 
@@ -65,25 +83,15 @@ function(costar_optimize_by_default target)
   target_compile_options(${target} PRIVATE $<$<STREQUAL:$<CONFIG>,>:${level}>)
 endfunction()
 
-# Images are linked with --no-undefined, except where a sanitizer's runtime
-# comes from the program (Clang links it into executables only).
-set(costar_image_no_undefined -Wl,--no-undefined)
-if(COSTAR_SANITIZE AND CMAKE_C_COMPILER_ID MATCHES "Clang")
-  set(costar_image_no_undefined)
-endif()
+include(${CMAKE_CURRENT_LIST_DIR}/CostarImage.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/CostarThreadX.cmake)
+
 set(COSTAR_FREERTOS_KERNEL_DIR ${COSTAR_ROOT}/third_party/FreeRTOS-Kernel
     CACHE PATH "FreeRTOS-Kernel source tree")
 
-# Compile `sources` with basic-block instrumentation for image `name` only
-# (other images may share them); otherwise they compile exactly as the
-# image's other sources do.
-function(_costar_count_blocks name)
-  set_property(SOURCE ${ARGN} APPEND PROPERTY COMPILE_OPTIONS
-    "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,${name}>:-fsanitize-coverage=trace-pc>")
-endfunction()
-
 function(costar_add_freertos_image name)
-  cmake_parse_arguments(ARG "INSTRUMENT;INSTRUMENT_KERNEL" "CONFIG_DIR;HEAP" "SOURCES;DEFINITIONS" ${ARGN})
+  cmake_parse_arguments(ARG "${COSTAR_TIME_OPTIONS}" "CONFIG_DIR;HEAP" "SOURCES;DEFINITIONS" ${ARGN})
+  _costar_time_option(${name} time)
   if(NOT ARG_HEAP AND COSTAR_SANITIZE MATCHES "address")
     set(ARG_HEAP heap_costar)  # ASan can't see inside heap_4's static array
   elseif(NOT ARG_HEAP)
@@ -95,45 +103,49 @@ function(costar_add_freertos_image name)
     set(heap ${COSTAR_FREERTOS_KERNEL_DIR}/portable/MemMang/${ARG_HEAP}.c)
   endif()
   set(kernel ${COSTAR_FREERTOS_KERNEL_DIR})
-  set(kernel_sources ${kernel}/tasks.c ${kernel}/queue.c ${kernel}/list.c ${kernel}/timers.c
-                     ${kernel}/event_groups.c ${kernel}/stream_buffer.c ${heap})
+  _costar_add_image(${name}
+    APP ${ARG_SOURCES}
+    KERNEL ${kernel}/tasks.c ${kernel}/queue.c ${kernel}/list.c ${kernel}/timers.c
+           ${kernel}/event_groups.c ${kernel}/stream_buffer.c ${heap}
+    PORT ${COSTAR_ROOT}/ports/freertos/port.c
+    INCLUDES ${ARG_CONFIG_DIR} ${kernel}/include ${COSTAR_ROOT}/ports/freertos
+    DEFINITIONS ${ARG_DEFINITIONS}
+    TIME ${time})
+endfunction()
 
-  set(app_sources ${ARG_SOURCES})
-  if(ARG_INSTRUMENT OR ARG_INSTRUMENT_KERNEL)
-    _costar_count_blocks(${name} ${ARG_SOURCES})
-    list(APPEND app_sources ${COSTAR_ROOT}/ports/common/busy_poll.c)
+function(costar_add_threadx_image name)
+  cmake_parse_arguments(ARG "${COSTAR_TIME_OPTIONS}" "CONFIG_DIR" "SOURCES;DEFINITIONS" ${ARGN})
+  _costar_time_option(${name} time)
+  _costar_threadx_source(threadx)
+  file(GLOB kernel_sources ${threadx}/common/src/*.c)
+  if(ARG_CONFIG_DIR)
+    list(APPEND ARG_DEFINITIONS TX_INCLUDE_USER_DEFINE_FILE)
   endif()
-  if(ARG_INSTRUMENT_KERNEL)
-    _costar_count_blocks(${name} ${kernel_sources})
-  endif()
+  _costar_add_image(${name}
+    APP ${ARG_SOURCES}
+    KERNEL ${kernel_sources}
+    PORT ${COSTAR_ROOT}/ports/threadx/tx_costar.c
+    INCLUDES ${ARG_CONFIG_DIR} ${COSTAR_ROOT}/ports/threadx ${threadx}/common/inc
+    DEFINITIONS ${ARG_DEFINITIONS}
+    TIME ${time})
+endfunction()
 
-  add_library(${name} MODULE
-    ${app_sources}
-    ${kernel_sources}
-    ${COSTAR_ROOT}/ports/freertos/port.c
-    ${COSTAR_ROOT}/ports/common/image_stub.c)
-  target_include_directories(${name} PRIVATE
-    ${ARG_CONFIG_DIR}
-    ${kernel}/include
-    ${COSTAR_ROOT}/ports/freertos
-    ${COSTAR_ROOT}/include)
-  target_compile_definitions(${name} PRIVATE ${ARG_DEFINITIONS})
-  target_link_options(${name} PRIVATE
-    -Wl,--version-script=${COSTAR_ROOT}/ports/common/image.map
-    ${costar_image_no_undefined})
-  set_target_properties(${name} PROPERTIES
-    PREFIX ""
-    POSITION_INDEPENDENT_CODE ON
-    LINK_DEPENDS ${COSTAR_ROOT}/ports/common/image.map)
-  costar_optimize_by_default(${name})
-  costar_instrument(${name})
+function(costar_add_bare_image name)
+  cmake_parse_arguments(ARG "${COSTAR_TIME_OPTIONS}" "" "SOURCES;DEFINITIONS" ${ARGN})
+  _costar_time_option(${name} time)
+  _costar_add_image(${name}
+    APP ${ARG_SOURCES}
+    PORT ${COSTAR_ROOT}/ports/bare/bare.c
+    INCLUDES ${COSTAR_ROOT}/ports/bare
+    DEFINITIONS ${ARG_DEFINITIONS}
+    TIME ${time})
 endfunction()
 
 #   costar_add_zephyr_image(<name>
 #       APP_DIR <Zephyr application directory>
 #       [BOARD <board>]               # default: native_sim/native/64, or native_sim
 #       [ZEPHYR_ARGS <extra -D... for the Zephyr build>]
-#       [INSTRUMENT | INSTRUMENT_KERNEL])
+#       [INSTRUMENT | INSTRUMENT_KERNEL | YIELD_ON_VOLATILE])
 #
 # Builds the application with an ordinary Zephyr native_sim build, then links
 # its embedded part (zephyr/zephyr.elf) with costar's native_sim runner
@@ -144,10 +156,11 @@ endfunction()
 # $ENV{COSTAR_ZEPHYR_PYTHON}, else python3 on the PATH) and GNU Make
 # (COSTAR_ZEPHYR_MAKE), which Zephyr's native_sim build needs anyway.
 #
-# INSTRUMENT and INSTRUMENT_KERNEL are as for FreeRTOS images: the
-# application's sources (the Zephyr build's `app` library), and with
-# INSTRUMENT_KERNEL also Zephyr's `kernel` library, compile with
-# -fsanitize-coverage=trace-pc (costar's Zephyr module adds the flag).
+# INSTRUMENT, INSTRUMENT_KERNEL and YIELD_ON_VOLATILE are as for FreeRTOS
+# images: costar's Zephyr module adds their flags to the application's sources
+# (the Zephyr build's `app` library), and with INSTRUMENT_KERNEL also to
+# Zephyr's `kernel` library.  YIELD_ON_VOLATILE's plugin is built for the
+# compiler that Zephyr uses.
 #
 # The image is loaded into the program that runs it, so it must have the
 # program's word size: the default board is the 64-bit native_sim/native/64
@@ -184,7 +197,8 @@ function(costar_zephyr_module_setting out)
 endfunction()
 
 function(costar_add_zephyr_image name)
-  cmake_parse_arguments(ARG "INSTRUMENT;INSTRUMENT_KERNEL" "APP_DIR;BOARD" "ZEPHYR_ARGS" ${ARGN})
+  cmake_parse_arguments(ARG "${COSTAR_TIME_OPTIONS}" "APP_DIR;BOARD" "ZEPHYR_ARGS" ${ARGN})
+  _costar_time_option(${name} time)
   if(NOT COSTAR_ZEPHYR_BASE)
     message(FATAL_ERROR "costar_add_zephyr_image(${name}) needs COSTAR_ZEPHYR_BASE or ZEPHYR_BASE")
   endif()
@@ -211,12 +225,16 @@ function(costar_add_zephyr_image name)
   # image no longer instrumented must clear it.
   set(instrument -DCOSTAR_INSTRUMENT=)
   set(runner_sources "")
-  if(ARG_INSTRUMENT_KERNEL)
+  if(time STREQUAL "INSTRUMENT_KERNEL")
     set(instrument -DCOSTAR_INSTRUMENT=kernel)
-  elseif(ARG_INSTRUMENT)
+  elseif(time STREQUAL "INSTRUMENT")
     set(instrument -DCOSTAR_INSTRUMENT=app)
+  elseif(time STREQUAL "YIELD_ON_VOLATILE")
+    string(REPLACE ";" "\\;" plugin_includes "${COSTAR_YIELD_PLUGIN_INCLUDES}")
+    set(instrument -DCOSTAR_INSTRUMENT=volatile -DCOSTAR_YIELD_PLUGIN_DIR=${COSTAR_YIELD_PLUGIN_DIR}
+        "-DCOSTAR_YIELD_PLUGIN_INCLUDES=${plugin_includes}")
   endif()
-  if(ARG_INSTRUMENT OR ARG_INSTRUMENT_KERNEL)
+  if(time)
     set(runner_sources ${COSTAR_ROOT}/ports/common/busy_poll.c)
   endif()
   set(configure_args -G ${generator} -S ${ARG_APP_DIR} -B ${zephyr_build}
@@ -261,7 +279,7 @@ endfunction()
 #
 # The image <name>: a Zephyr native_sim build's embedded image
 # (zephyr/zephyr.elf) linked with costar's runner (and SOURCES: busy_poll.c
-# for INSTRUMENT images), plus the link inputs
+# for images with INSTRUMENT and the like), plus the link inputs
 # Zephyr's own runner would have used, in costar-link-options.rsp and
 # costar-link-libraries.rsp (made from zephyr/NSI/nsi_config by
 # costar_nsi_link_options.py).  The caller makes sure all three are built
@@ -282,15 +300,11 @@ function(costar_link_zephyr_image name zephyr_build zephyr_base)
     ${ARG_SOURCES})
   set_source_files_properties(${embedded} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
   target_include_directories(${name} PRIVATE ${COSTAR_ROOT}/include)
-  target_link_options(${name} PRIVATE
-    -Wl,--version-script=${COSTAR_ROOT}/ports/common/image.map
-    ${costar_image_no_undefined}
-    @${link_options})
+  target_compile_definitions(${name} PRIVATE COSTAR_BUSY_POLL_DONE=costar_busy_poll_done)  # in runner.c
+  _costar_link_as_image(${name})
+  target_link_options(${name} PRIVATE @${link_options})
   target_link_libraries(${name} PRIVATE -Wl,@${link_libraries})
-  set_target_properties(${name} PROPERTIES
-    PREFIX ""
-    POSITION_INDEPENDENT_CODE ON
-    LINK_DEPENDS "${COSTAR_ROOT}/ports/common/image.map;${link_options};${link_libraries}")
+  set_property(TARGET ${name} APPEND PROPERTY LINK_DEPENDS ${link_options} ${link_libraries})
   # Only costar's runner and stub: Zephyr builds the embedded image itself.
   costar_optimize_by_default(${name})
   costar_instrument(${name})
