@@ -8,7 +8,9 @@
 #include <stdexcept>
 
 #include "costar/debug.hpp"
+#include "costar/target/gdb.hpp"
 #include "costar/terminal.hpp"
+#include "costar/world_debug.hpp"
 
 namespace costar::cli {
 
@@ -71,25 +73,42 @@ void announce_bridges(const Scenario& scenario, const World& world) {
   }
 }
 
-// In real time, until `end` or a signal.
-void run_until_signal(World& world, Time end) {
+// Let GDB run the world, until it leaves.  False: it ended the run.
+bool debug(World& world, const RunSettings& settings, WorldDebugTarget::Options options) {
+  if (!settings.gdb) return true;
+  target::GdbServer server(settings.gdb->port);
+  WorldDebugTarget target(world, settings.gdb->machine, std::move(options));
+  world.on_record(target.once(sink_with_breaks(world, settings)));
+  settings.gdb->waiting(server.port());
+  const target::GdbSession::End end = server.serve(target);
+  world.on_record(sink_with_breaks(world, settings));
+  return end != target::GdbSession::End::Killed;
+}
+
+// In real time, until `end` or a signal.  False: GDB ended it.
+bool run_until_signal(World& world, Time end, const RunSettings& settings) {
   const StopSignals signals;
+  if (!debug(world, settings, {.end = end, .realtime = true, .stop = StopSignals::raised})) return false;
   world.run_realtime(end, StopSignals::raised);
+  return true;
 }
 
 // In real time, with standard input and output on the console's channel,
 // until `end`, a signal, Ctrl-], standard output closing, or kConsoleLinger
-// of quiet after standard input ends.
-void run_console(World& world, Time end, const Console& console) {
+// of quiet after standard input ends.  False: GDB ended it.
+bool run_console(World& world, Time end, const RunSettings& settings) {
+  const Console& console = *settings.console;
   const StopSignals signals;
   const ConsoleSession session(console.name);
   auto owned = session.link();
   const StreamLink& link = *owned;
   world.bridge(console.endpoint, std::move(owned));
+  const auto left = [&link] { return StopSignals::raised() || link.escaped() || link.closed(); };  // closed: nobody reads
+  if (!debug(world, settings, {.end = end, .realtime = true, .stop = left})) return false;
   uint64_t written = 0;
   Time quiet_since = 0;
   world.run_realtime(end, [&] {
-    if (StopSignals::raised() || link.escaped() || link.closed()) return true;  // closed: nobody reads
+    if (left()) return true;
     if (!link.ended() || link.written() != written) {
       written = link.written();
       quiet_since = world.now();
@@ -97,10 +116,12 @@ void run_console(World& world, Time end, const Console& console) {
     }
     return world.now() - quiet_since >= kConsoleLinger;
   });
+  return true;
 }
 
 Run results_of(World& world) {
-  Run run{world.trace(), world.stalls(), world.stack_overruns(), world.failures(), {}, world.now()};
+  Run run{.trace = world.trace(), .stalls = world.stalls(), .overruns = world.stack_overruns(),
+          .cpu_failures = world.failures(), .end = world.now()};
   for (uint32_t id = 0; id < world.machine_count(); ++id) {
     const FiberCpu* fibers = world.machine(id).fibers();
     if (fibers == nullptr) continue;
@@ -122,16 +143,23 @@ Run run_scenario(const Scenario& scenario, const PlantFactories& plants, const R
   world.on_record(sink_with_breaks(world, settings));
   if (settings.break_at) schedule_break(world, *settings.break_at, settings.before_break);
   build_world(scenario, world, plants);
+  if (settings.host_sink) world.record_host(settings.host_sink);
+  FirmwareObservers observers(scenario, world, settings.observe);
   announce_bridges(scenario, world);
+  bool whole = true;  // the run was, not killed
   if (settings.console) {
-    run_console(world, end, *settings.console);
+    whole = run_console(world, end, settings);
   } else if (realtime) {
-    run_until_signal(world, end);
+    whole = run_until_signal(world, end, settings);
   } else {
-    world.run_until(end);
+    whole = debug(world, settings, {.end = end});
+    if (whole) world.run_until(end);
   }
   world.check_stacks();
-  return results_of(world);
+  Run run = results_of(world);
+  run.killed = !whole;
+  run.coverage = observers.finish();
+  return run;
 }
 
 Watchdog::Watchdog(std::optional<std::chrono::seconds> budget, std::function<void(const std::string&)> expire)

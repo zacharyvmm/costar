@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -124,6 +125,14 @@ class World {
   // that didn't happen by `until`, where time now is.  Throws if the machine
   // can't stop there (an image built for the host).
   bool run_to_breakpoint(uint32_t machine, uint64_t address, Time until);
+  // For debuggers: do everything that starts before `limit`, and what the
+  // world itself has to do at `limit`.  If the firmware of `leader`, a machine
+  // that runs a target binary, stops at a breakpoint or watchpoint, or ends,
+  // that is as far as every machine goes.  Returns the time reached: `limit`
+  // if nothing stopped it.
+  Time run_led_by(uint32_t leader, Time limit);
+  // For debuggers: something was done to `machine`'s CPU behind the world's back.
+  void touched(uint32_t machine) { touched_.add(machine); }
   // When the next event is due (nullopt: nothing will ever happen).
   std::optional<Time> next_event_time() const;
   // Run until `until`, keeping virtual time in step with wall-clock time and
@@ -132,6 +141,11 @@ class World {
   void run_realtime(Time until, const std::function<bool()>& stop = {});
   // Deliver frames that host links received, at the current virtual time.
   void poll_host();
+  // From now on, deliver them at instants at which nothing else was due, and
+  // tell `sink` each: delivered again at those times (at()), they make the same
+  // run, without the host.
+  using HostSink = std::function<void(Time, const Endpoint&, const Frame&)>;
+  void record_host(HostSink sink) { host_sink_ = std::move(sink); }
 
   Time now() const { return now_; }
   // True when nothing is left to happen: no events, no timers, no awake CPU.
@@ -170,6 +184,12 @@ class World {
   void restore(const Saved& saved, std::vector<TraceRecord> before);
   // Leave out one at(), so that those after it are still the same ones.
   void skip_action() { ++actions_; }
+  // From now on, before running, remember host actions once they have run, so
+  // that rewind() can go back to before them.
+  void remember_actions();
+  // restore(), in the very world that was saved, whatever it did since: its
+  // trace then ends after `records`.
+  void rewind(const Saved& saved, size_t records);
 
  private:
   struct RunningPlant {
@@ -177,6 +197,8 @@ class World {
     Time period;
   };
 
+  void restore_state(const Saved& saved);
+  HostEvent::Action remembered(HostEvent::Action action);
   Machine& add(const std::optional<std::filesystem::path>& image, const std::vector<DeviceSpec>& devices,
                std::optional<target::TargetSpec> target);
   Machine& add(std::unique_ptr<Machine> built);
@@ -195,6 +217,7 @@ class World {
   void run_models();
   void step_ahead(Time at);
   void route_outputs(Machine& sender);
+  void record_frame(const Endpoint& endpoint, Frame frame);
   // Let machines that run ahead do so, as far as nothing can reach them.
   // `limit`: as advance()'s.
   void run_ahead(Time at, Time& limit);
@@ -227,9 +250,12 @@ class World {
   uint64_t actions_ = 0;       // scheduled so far
   bool in_step_ = false;
   bool actions_nest_ = false;  // one scheduled another
+  bool remembers_actions_ = false;
+  std::map<uint64_t, std::function<void()>> past_actions_;  // every action, by number, if remembered
   std::vector<Wire> wires_;
   std::vector<std::vector<size_t>> wires_on_;  // each machine's
   std::vector<std::pair<Endpoint, std::unique_ptr<HostLink>>> bridges_;
+  HostSink host_sink_;
   std::vector<RunningPlant> plants_;
   std::vector<std::pair<Endpoint, std::unique_ptr<Model>>> models_;
 
@@ -246,7 +272,8 @@ class World {
   std::vector<uint32_t> senders_;  // those of them that sent something
   std::vector<std::optional<std::vector<Influence>>> influences_;  // on each machine; found when needed
   std::vector<std::pair<uint32_t, uint32_t>> touches_;  // a model on the first acts on the second
-  std::optional<uint32_t> leader_;  // the machine run_to_breakpoint() stops
+  std::optional<uint32_t> leader_;  // the machine that stops everything, at a breakpoint
+  bool ends_with_leader_ = false;   // or when its firmware ends
 
   std::vector<std::unique_ptr<Machine>> machines_;  // Last: destroyed first.
 };

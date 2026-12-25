@@ -49,6 +49,7 @@ class Parser {
     } catch (const toml::parse_error& error) {
       fail(std::string(error.description()));
     }
+    extend(root, 0);
     for (const Override& o : overrides) set(root, o);
     return parse(root);
   }
@@ -95,6 +96,80 @@ class Parser {
     if (!scenario_.sweeps.empty()) check_sweeps(root);
     return std::move(scenario_);
   }
+
+  // ── Scenarios that extend another ─────────────────────────────────
+
+  // Replace `root` by the scenario that it `extends`, with `root` added.  The
+  // other's name is not taken over: this is another scenario.  `set` has
+  // overrides for the other, as --set takes them.
+  void extend(toml::table& root, unsigned depth) {
+    const std::string top = "the scenario";
+    const auto base_name = optional_string(root, "extends", top);
+    const std::vector<std::string> settings = strings(root, "set", top);
+    root.erase("extends");
+    root.erase("set");
+    if (!base_name) {
+      if (!settings.empty()) fail("set goes with extends");
+      return;
+    }
+    constexpr unsigned kDeepest = 8;
+    if (depth == kDeepest) fail("extends " + *base_name + ": too many scenarios extend each other");
+    const fs::path file = dir_ / *base_name;
+    std::ifstream in(file, std::ios::binary);
+    if (!in || !fs::is_regular_file(file)) fail("extends: cannot read " + file.string());
+    toml::table base;
+    try {
+      base = toml::parse(in, file.string());
+    } catch (const toml::parse_error& error) {
+      fail("extends " + file.string() + ": " + std::string(error.description()));
+    }
+    Parser other(file, image_dirs_, boards_, false);
+    other.extend(base, depth + 1);
+    for (const std::string& setting : settings) other.set(base, parse_override(setting));
+    base.erase("name");
+    other.keep_paths(base);
+    other_dirs_.push_back(other.dir_);
+    other_dirs_.insert(other_dirs_.end(), other.other_dirs_.begin(), other.other_dirs_.end());
+    merge(base, root);
+    root = std::move(base);
+  }
+
+  // Files that are written or compared belong next to the scenario that names
+  // them; images and boards are looked for (other_dirs_).
+  void keep_paths(toml::table& root) const {
+    const auto keep = [&](toml::table* table, std::string_view key) {
+      const auto path = table != nullptr ? table->get(key) : nullptr;
+      if (path != nullptr && path->is_string()) table->insert_or_assign(key, fs::absolute(dir_ / *path->value<std::string>()).string());
+    };
+    keep(root["expect"].as_table(), "trace");
+    for (const auto& [name, key] : {std::pair{"bridge", "link"}, std::pair{"input", "csv"}}) {
+      toml::array* tables = root[name].as_array();
+      if (tables == nullptr) continue;
+      for (toml::node& table : *tables) keep(table.as_table(), key);
+    }
+  }
+
+  static void merge(toml::table& base, const toml::table& more) {
+    // One time replaces another, whatever its unit.
+    constexpr std::string_view kUnits[] = {"_ms", "_us", "_ns"};
+    for (const auto& [key, node] : more) {
+      const std::string_view name = key.str();
+      if (name.size() < 3 || std::ranges::find(kUnits, name.substr(name.size() - 3)) == std::end(kUnits)) continue;
+      for (const std::string_view unit : kUnits) base.erase(std::string(name.substr(0, name.size() - 3)) + std::string(unit));
+    }
+    for (const auto& [key, node] : more) {
+      toml::node* there = base.get(key);
+      const toml::array* items = node.as_array();
+      if (there != nullptr && there->is_array() && items != nullptr && !items->empty()) {
+        for (const toml::node& item : *items) there->as_array()->push_back(item);
+      } else if (there != nullptr && there->is_table() && node.is_table()) {
+        merge(*there->as_table(), *node.as_table());
+      } else {
+        base.insert_or_assign(key, node);
+      }
+    }
+  }
+
   [[noreturn]] void fail(const std::string& what) const { throw std::runtime_error(source_.string() + ": " + what); }
 
   void allow_keys(const toml::table& t, const std::string& what, std::initializer_list<std::string_view> keys) const {
@@ -240,6 +315,7 @@ class Parser {
 
   fs::path find_image(const std::string& image, const std::string& what) const {
     std::vector<fs::path> candidates{dir_ / image};
+    for (const fs::path& dir : other_dirs_) candidates.push_back(dir / image);
     for (const fs::path& dir : image_dirs_) candidates.push_back(dir / image);
     for (const fs::path& candidate : candidates) {
       if (fs::exists(candidate)) return candidate;
@@ -433,6 +509,7 @@ class Parser {
 
   target::BoardSpec load_board(const std::string& board, const std::string& what) const {
     std::vector<fs::path> dirs{dir_};
+    dirs.insert(dirs.end(), other_dirs_.begin(), other_dirs_.end());
     dirs.insert(dirs.end(), image_dirs_.begin(), image_dirs_.end());
     try {
       return boards_.load(board, dirs);
@@ -492,7 +569,7 @@ class Parser {
   Wire wire(const toml::table& t) const {
     const std::string what = "wire " + std::to_string(scenario_.wires.size() + 1);
     allow_keys(t, what, {"endpoints", "latency_ms", "latency_us", "latency_ns", "bits_per_second", "bits_per_byte",
-                         "byte_stream", "shared_medium", "faults"});
+                         "byte_stream", "shared_medium", "protocol", "faults"});
     Wire w;
     const toml::node* endpoints = t.get("endpoints");
     if (endpoints == nullptr || !endpoints->is_array() || endpoints->as_array()->size() < 2) {
@@ -508,6 +585,13 @@ class Parser {
     w.bits_per_byte = static_cast<uint32_t>(optional_integer(t, "bits_per_byte", what, 1, UINT32_MAX).value_or(8));
     w.byte_stream = optional_bool(t, "byte_stream", what);
     w.shared_medium = optional_bool(t, "shared_medium", what);
+    if (const auto protocol = optional_string(t, "protocol", what)) {
+      const auto known = {"ethernet", "can", "uart", "i2c", "spi", "other"};
+      if (std::ranges::find(known, *protocol) == known.end()) {
+        fail(what + ": protocol must be ethernet, can, uart, i2c, spi or other");
+      }
+      w.protocol = *protocol;
+    }
     if (const toml::node* faults = t.get("faults")) {
       if (!faults->is_array()) fail(what + ": faults must be an array of tables");
       for (const toml::node& node : *faults->as_array()) {
@@ -999,6 +1083,7 @@ class Parser {
         const Override o{scenario_.sweeps[i].key, value};
         try {
           Parser parser(source_, image_dirs_, boards_, false);
+          parser.other_dirs_ = other_dirs_;
           parser.set(copy, o);
           parser.parse(copy);
         } catch (const std::runtime_error& error) {
@@ -1038,6 +1123,7 @@ class Parser {
 
   fs::path source_;
   fs::path dir_;
+  std::vector<fs::path> other_dirs_ = {};  // of the scenarios that this one extends
   std::vector<fs::path> image_dirs_;
   const BoardSource& boards_;
   bool check_sweeps_;
@@ -1116,12 +1202,12 @@ std::vector<std::vector<Override>> sweep_combinations(const Scenario& scenario) 
 }
 
 Scenario load_scenario(const fs::path& file, const std::vector<fs::path>& image_dirs,
-                       const std::vector<Override>& overrides) {
+                       const std::vector<Override>& overrides, const BoardSource& boards) {
   std::ifstream in(file, std::ios::binary);
   if (!in || !fs::is_regular_file(file)) throw std::runtime_error("cannot read " + file.string());
   const std::string text(std::istreambuf_iterator<char>(in), {});
   if (in.bad()) throw std::runtime_error("cannot read " + file.string());
-  return parse_scenario(text, file, image_dirs, overrides);
+  return parse_scenario(text, file, image_dirs, overrides, boards);
 }
 
 void schedule_input(World& world, const Input& input) {

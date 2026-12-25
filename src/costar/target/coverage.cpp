@@ -4,6 +4,8 @@
 #include <format>
 #include <map>
 
+#include "costar/target/state_io.hpp"
+
 namespace costar::target {
 
 namespace {
@@ -101,6 +103,33 @@ Coverage::Counts Coverage::counts(uint32_t pc) const {
 }
 
 uint64_t Coverage::count(uint32_t pc) const { return counts(pc).executed; }
+
+void Coverage::add(const Coverage& other) {
+  for (const auto& [number, page] : other.pages_) {
+    select_page(number);
+    for (uint32_t slot = 0; slot < kSlots; ++slot) (*page_)[slot] += (*page)[slot];
+  }
+}
+
+// Only what was executed: most of a page rarely is.
+std::vector<uint8_t> Coverage::save() const {
+  std::map<uint32_t, Counts> executed;
+  for (const auto& [number, page] : pages_) {
+    for (uint32_t slot = 0; slot < kSlots; ++slot) {
+      if ((*page)[slot].executed != 0) executed.emplace(number * kSlots + slot, (*page)[slot]);
+    }
+  }
+  StateIo io;
+  io(executed);
+  return io.take();
+}
+
+void Coverage::add(std::span<const uint8_t> saved) {
+  std::map<uint32_t, Counts> executed;
+  StateIo io(saved);
+  io(executed);
+  for (const auto& [place, counts] : executed) page_of(2 * place)[place % kSlots] += counts;
+}
 
 void Coverage::write_lcov(std::ostream& out, const ElfImage& firmware, const LineTable& lines) const {
   const auto marks = data_marks(firmware);

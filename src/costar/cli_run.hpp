@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "costar/cli_firmware.hpp"
 #include "costar/scenario.hpp"
 #include "costar/session.hpp"
 #include "costar/world.hpp"
@@ -23,6 +24,13 @@ namespace costar::cli {
 struct Console {
   std::string name;  // "machine.device", as given
   Endpoint endpoint;
+};
+
+// GDB on one machine (`costar run --gdb`).
+struct Debugger {
+  uint16_t port;  // 0: any that is free
+  uint32_t machine;
+  std::function<void(uint16_t port)> waiting;  // for GDB to connect
 };
 
 struct RunSettings {
@@ -38,6 +46,9 @@ struct RunSettings {
   std::optional<Time> break_at = {};
   std::vector<TraceMatch> break_on = {};
   std::function<void()> before_break = {};  // write out what there is first
+  std::optional<Debugger> gdb = {};
+  FirmwareObservers::Options observe = {};
+  World::HostSink host_sink = {};  // each frame from the host (World::record_host())
 };
 
 // What a run leaves to check.
@@ -48,6 +59,8 @@ struct Run {
   std::vector<CpuFailure> cpu_failures = {};
   std::vector<std::pair<uint32_t, ThreadStack>> stacks = {};  // each machine's live threads at the end
   Time end = 0;                                                // virtual time when the run ended
+  bool killed = false;                                         // by the debugger, before its end
+  CoverageByFile coverage = {};
 };
 
 // Build the scenario's world and run it to the end.  A real-time run ends
@@ -55,7 +68,8 @@ struct Run {
 // process).  A console run also ends at Ctrl-], or once its input has ended
 // and the firmware has been quiet for a while.  At the end, every thread's
 // whole stack is scanned for overruns its canary missed.  The world is
-// listed for debuggers (DebugEntry).
+// listed for debuggers (DebugEntry).  With `gdb`, it waits for GDB, which runs
+// it until GDB detaches; the rest follows without it.
 Run run_scenario(const Scenario& scenario, const PlantFactories& plants, const RunSettings& settings);
 
 // Ends the process when a scenario runs longer than its wall-clock budget.

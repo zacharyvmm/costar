@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "costar/cli_firmware.hpp"
 #include "costar/cli_process.hpp"
 #include "costar/cli_report.hpp"
 #include "costar/cli_run.hpp"
@@ -33,8 +34,13 @@ constexpr const char* kUsage =
     "              [--console MACHINE.DEVICE] [--format text|jsonl|console] [--perfetto FILE]\n"
     "              [--machine NAME]... [--label LABEL]... [--exclude-label LABEL]...\n"
     "              [--break-at-ms N] [--break-on [MACHINE:]LABEL[=VALUE]]...\n"
+    "              [--pcap FILE] [--record FILE]\n"
+    "              [--gdb PORT [--gdb-machine NAME]] [--coverage FILE] [--execution-trace FILE]\n"
     "  costar test <scenario.toml | DIR>... [--images DIR]... [--set KEY=VALUE]... [-j N] [--update]\n"
-    "              [--timeout-s N] [--artifacts DIR [--all-artifacts]] [--junit FILE]\n";
+    "              [--timeout-s N] [--artifacts DIR [--all-artifacts]] [--junit FILE] [--coverage FILE]\n"
+    "--gdb, --coverage and --execution-trace are for machines that run target binaries (ELF files for Arm or\n"
+    "RISC-V).  For images built for the host: run costar itself under GDB, with --break-at-ms or --break-on; and\n"
+    "build them with COSTAR_COVERAGE for gcov.\n";
 
 // A problem with the command line itself.
 struct UsageError : std::runtime_error {
@@ -65,6 +71,12 @@ struct Options {
   std::optional<fs::path> junit_file = {};
   std::optional<Time> break_at = {};                 // stop in the debugger at this virtual time
   std::vector<std::string> break_on = {};            // ... and at these trace records
+  std::optional<uint16_t> gdb_port = {};
+  std::optional<std::string> gdb_machine = {};
+  std::optional<fs::path> coverage_file = {};         // of target binaries
+  std::optional<fs::path> execution_trace_file = {};  // ... each instruction
+  std::optional<fs::path> pcap_file = {};
+  std::optional<fs::path> record_file = {};  // what came from the host, as a scenario
 };
 
 // A whole number between `min` and `max`, for `option`.
@@ -142,6 +154,18 @@ Options parse_args(int argc, char** argv) {
       options.break_at = milliseconds(parse_whole(value(), arg, 0, kNever / 1'000'000 - 1, "milliseconds"));
     } else if (arg == "--break-on") {
       options.break_on.push_back(value());
+    } else if (arg == "--gdb") {
+      options.gdb_port = static_cast<uint16_t>(parse_whole(value(), arg, 0, 65535, "a TCP port (0: any)"));
+    } else if (arg == "--gdb-machine") {
+      options.gdb_machine = value();
+    } else if (arg == "--coverage") {
+      options.coverage_file = value();
+    } else if (arg == "--execution-trace") {
+      options.execution_trace_file = value();
+    } else if (arg == "--pcap") {
+      options.pcap_file = value();
+    } else if (arg == "--record") {
+      options.record_file = value();
     } else if (arg.starts_with("--")) {
       throw UsageError("unknown option " + arg);
     } else {
@@ -157,7 +181,12 @@ Options parse_args(int argc, char** argv) {
                                         {!options.labels.empty(), "--label"},
                                         {!options.excluded_labels.empty(), "--exclude-label"},
                                         {options.break_at.has_value(), "--break-at-ms"},
-                                        {!options.break_on.empty(), "--break-on"}}) {
+                                        {!options.break_on.empty(), "--break-on"},
+                                        {options.gdb_port.has_value(), "--gdb"},
+                                        {options.gdb_machine.has_value(), "--gdb-machine"},
+                                        {options.execution_trace_file.has_value(), "--execution-trace"},
+                                        {options.pcap_file.has_value(), "--pcap"},
+                                        {options.record_file.has_value(), "--record"}}) {
       if (given) throw UsageError(std::string(option) + " goes with run");
     }
   }
@@ -170,6 +199,11 @@ Options parse_args(int argc, char** argv) {
     }
   }
   if (options.all_artifacts && !options.artifacts_dir) throw UsageError("--all-artifacts needs --artifacts DIR");
+  if (options.gdb_machine && !options.gdb_port) throw UsageError("--gdb-machine goes with --gdb PORT");
+  if (options.gdb_port && (options.coverage_file || options.execution_trace_file)) {
+    throw UsageError("--gdb can go back and execute instructions again: not with --coverage or --execution-trace");
+  }
+  if (options.gdb_port && options.timeout) throw UsageError("--gdb waits for a person: not with --timeout-s");
   return options;
 }
 
@@ -251,10 +285,29 @@ std::optional<std::string> skip_reason(const Scenario& scenario) {
 // writes the trace so far.  Stalls and failed expectations are reported on
 // standard error and make the command fail.  Expectations are checked
 // against the whole trace, whatever the filter.
-int run_command(const Options& options, const PlantFactories& plants) {
-  const Scenario scenario = load_scenario(options.paths.front(), options.image_dirs, options.overrides);
+int run_command(const Options& options, const PlantFactories& plants, const BoardSource& boards) {
+  const Scenario scenario = load_scenario(options.paths.front(), options.image_dirs, options.overrides, boards);
+  std::optional<Debugger> gdb;
+  if (options.gdb_port) {
+    const uint32_t machine = gdb_machine(scenario, options.gdb_machine);
+    gdb = Debugger{.port = *options.gdb_port, .machine = machine, .waiting = [&scenario, machine](uint16_t port) {
+                     const MachineSpec& spec = scenario.machines[machine];
+                     std::cerr << "costar: waiting for GDB on machine " << spec.name << ": gdb " << spec.image->string()
+                               << " -ex 'target remote :" << port << "'\n";
+                   }};
+  }
+  if (options.coverage_file && target_machines(scenario).empty()) {
+    throw std::runtime_error("--coverage needs a machine that runs a target binary, and " + scenario.name +
+                             " has none: build images for the host with COSTAR_COVERAGE, for gcov");
+  }
+  if (options.record_file && scenario.bridges.empty() && !options.console) {
+    throw std::runtime_error("--record: nothing comes from the host in " + scenario.name + " (no [[bridge]], no --console)");
+  }
+  std::optional<HostRecording> recording;
+  if (options.record_file) recording.emplace(*options.record_file, scenario, options.overrides);
   TraceOutputs outputs(scenario, trace_filter(scenario, options), options.format,
-                       /*trace=*/!options.console || options.trace_file, options.trace_file, options.perfetto_file);
+                       /*trace=*/!options.console || options.trace_file, options.trace_file, options.perfetto_file,
+                       options.pcap_file);
   Watchdog watchdog(options.timeout, [&](const std::string& name) {
     restore_terminal();
     // The message first: committing the output may block.
@@ -266,7 +319,15 @@ int run_command(const Options& options, const PlantFactories& plants) {
                        .realtime = options.realtime,
                        .sink = [&outputs](const TraceRecord& r) { outputs.record(r); },
                        .break_at = options.break_at,
-                       .before_break = [&outputs] { outputs.sync(); }};
+                       .before_break = [&outputs] { outputs.sync(); },
+                       .gdb = std::move(gdb),
+                       .observe = {.coverage = options.coverage_file.has_value(),
+                                   .execution_trace = options.execution_trace_file}};
+  if (recording) {
+    settings.host_sink = [&recording](Time at, const Endpoint& endpoint, const Frame& frame) {
+      recording->add(at, endpoint, frame);
+    };
+  }
   for (const std::string& spec : options.break_on) settings.break_on.push_back(parse_break_on(spec, scenario));
 
   Run run;
@@ -278,6 +339,12 @@ int run_command(const Options& options, const PlantFactories& plants) {
     throw;
   }
   outputs.commit();
+  if (recording) recording->write(run);
+  if (options.coverage_file) write_coverage(*options.coverage_file, run.coverage);
+  if (run.killed) {
+    std::cerr << "costar: GDB ended the run at " << run.end << " ns: its expectations are not checked\n";
+    return 1;
+  }
 
   if (options.stacks) {
     for (const auto& [machine, thread] : run.stacks) {
@@ -337,7 +404,7 @@ Result failed_result(const TestCase& test, std::string problem) {
 // the scenario's golden filter keeps, and is the base configuration's: a
 // scenario with sweeps then runs once per combination of their values, and
 // each checks the expectations.  What can't be loaded fails on its own.
-std::vector<TestCase> test_cases(const Options& options) {
+std::vector<TestCase> test_cases(const Options& options, const BoardSource& boards) {
   std::vector<TestCase> cases;
   const auto add = [&](TestCase test) {
     if (test.scenario && options.artifacts_dir) test.artifacts = artifact_dir(*options.artifacts_dir, *test.scenario);
@@ -346,7 +413,7 @@ std::vector<TestCase> test_cases(const Options& options) {
   for (const fs::path& file : scenario_files(options.paths)) {
     TestCase base{.name = file.string(), .file = file, .golden = true};
     try {
-      base.scenario = load_scenario(file, options.image_dirs, options.overrides);
+      base.scenario = load_scenario(file, options.image_dirs, options.overrides, boards);
     } catch (const std::exception& error) {
       base.result = failed_result(base, error.what());
       add(std::move(base));
@@ -367,7 +434,7 @@ std::vector<TestCase> test_cases(const Options& options) {
       TestCase variant{.name = combination_name(scenario.name, combination), .file = file,
                        .reproduce = reproduce_command(options, file, overrides)};
       try {
-        variant.scenario = load_scenario(file, options.image_dirs, overrides);
+        variant.scenario = load_scenario(file, options.image_dirs, overrides, boards);
         variant.scenario->name = variant.name;
       } catch (const std::exception& error) {
         variant.result = failed_result(variant, error.what());
@@ -385,11 +452,12 @@ struct CaseReport {
   std::optional<std::string> golden = {};   // --update: the new golden trace
   double seconds = 0;
   bool timed_out = false;                   // the process ends right after this, with status 1
+  std::string coverage = {};                // --coverage: pack()ed
 
   // As text: each field after its length, after their number.
   std::string pack() const {
     std::vector<std::string> fields{headline, golden ? "golden" : "", golden.value_or(""), std::format("{}", seconds),
-                                    timed_out ? "timed out" : ""};
+                                    timed_out ? "timed out" : "", coverage};
     fields.insert(fields.end(), problems.begin(), problems.end());
     std::string out = std::format("{}:", fields.size());
     for (const std::string& field : fields) out += std::format("{}:", field.size()) + field;
@@ -404,7 +472,7 @@ struct CaseReport {
       text.remove_prefix(static_cast<size_t>(end - text.data()) + 1);
       return n;
     };
-    constexpr size_t kFixed = 5;
+    constexpr size_t kFixed = 6;
     const std::optional<size_t> count = number();
     if (!count || *count < kFixed) return std::nullopt;
     std::vector<std::string> fields;
@@ -415,7 +483,7 @@ struct CaseReport {
       text.remove_prefix(*length);
     }
     CaseReport report{.problems = {fields.begin() + kFixed, fields.end()}, .headline = fields[0],
-                      .timed_out = !fields[4].empty()};
+                      .timed_out = !fields[4].empty(), .coverage = fields[5]};
     if (!fields[1].empty()) report.golden = fields[2];
     os::read_number(fields[3].data(), fields[3].data() + fields[3].size(), report.seconds);
     return report;
@@ -456,7 +524,9 @@ CaseReport run_case(const TestCase& test, const Options& options, const PlantFac
 
     RunSettings settings;
     if (artifacts) settings.sink = [&artifacts](const TraceRecord& r) { artifacts->record(r); };
+    settings.observe.coverage = options.coverage_file.has_value();
     const Run run = run_scenario(scenario, plants, settings);
+    if (!run.coverage.empty()) report.coverage = pack(run.coverage);
 
     std::vector<std::string> problems = run_failures(scenario, run);
     if (!problems.empty()) report.headline = problems.front();
@@ -539,9 +609,9 @@ bool update_golden(const TestCase& test, const std::string& golden, Result& resu
 // each run in a process of its own and up to `-j` at once.  This process
 // alone writes the output, the goldens and the report, in the order of the
 // cases, so they don't depend on `-j` or on which run ends first.
-int test_command(const Options& options, const PlantFactories& plants) {
+int test_command(const Options& options, const PlantFactories& plants, const BoardSource& boards) {
   const auto begun = std::chrono::steady_clock::now();
-  std::vector<TestCase> cases = test_cases(options);
+  std::vector<TestCase> cases = test_cases(options, boards);
   if (const std::optional<size_t> given = ProcessPool::given_work()) {
     const TestCase& test = cases.at(*given);
     ProcessPool::do_given_work([&](const std::function<void(std::string_view)>& send) {
@@ -550,6 +620,7 @@ int test_command(const Options& options, const PlantFactories& plants) {
   }
   std::vector<WorkResult> works(cases.size());  // of finished cases, until reported
   std::vector<Result> results;
+  CoverageByFile coverage;
 
   const bool isolated = !debugger_attached();
   const size_t jobs = isolated ? options.jobs : 1;
@@ -569,6 +640,7 @@ int test_command(const Options& options, const PlantFactories& plants) {
       say(kStandardOutput, work.out);
       say(kStandardError, work.err);
       const std::optional<CaseReport> report = CaseReport::unpack(work.report);
+      if (report) merge_packed(coverage, report->coverage);
       const bool updated = report && report->golden && update_golden(first, *report->golden, *first.result);
       print_result(*first.result, updated);
       results.push_back(std::move(*first.result));
@@ -596,6 +668,14 @@ int test_command(const Options& options, const PlantFactories& plants) {
     write_file(*options.junit_file, junit_xml(results, seconds));
   }
 
+  if (options.coverage_file) {
+    if (coverage.empty()) {
+      throw std::runtime_error("--coverage: no scenario that ran has a machine with a target binary; for images built for the "
+                               "host, build them with COSTAR_COVERAGE, for gcov");
+    }
+    write_coverage(*options.coverage_file, coverage);
+  }
+
   const auto count = [&](Result::Status status) { return std::ranges::count(results, status, &Result::status); };
   if (count(Result::Status::Fail) + count(Result::Status::Pass) == 0) {
     std::cout << "no scenario had anything to check\n";
@@ -606,15 +686,15 @@ int test_command(const Options& options, const PlantFactories& plants) {
 
 }  // namespace
 
-int main(int argc, char** argv, const PlantFactories& plants) {
+int main(int argc, char** argv, const PlantFactories& plants, const BoardSource& boards) {
   os::keep_newlines();
   try {
     const Options options = parse_args(argc, argv);
     int status;
     if (options.command == "run") {
-      status = run_command(options, plants);
+      status = run_command(options, plants, boards);
     } else if (options.command == "test") {
-      status = test_command(options, plants);
+      status = test_command(options, plants, boards);
     } else {
       throw UsageError("unknown command " + options.command);
     }
