@@ -46,7 +46,8 @@ Trace::Sink sink_with_breaks(World& world, const RunSettings& settings) {
     if (std::ranges::none_of(settings.break_on, [&](const TraceMatch& m) { return m.matches(r); })) return;
     if (settings.before_break) settings.before_break();
     const std::string why = "on " + format(r);
-    if (!world.machine(r.machine).cpu().break_in_call(why)) debug_break(why);
+    FiberCpu* fibers = world.machine(r.machine).fibers();
+    if (fibers == nullptr || !fibers->break_in_call(why)) debug_break(why);
   };
 }
 
@@ -99,9 +100,11 @@ void run_console(World& world, Time end, const Console& console) {
 }
 
 Run results_of(World& world) {
-  Run run{world.trace(), world.stalls(), world.stack_overruns(), {}, world.now()};
+  Run run{world.trace(), world.stalls(), world.stack_overruns(), world.failures(), {}, world.now()};
   for (uint32_t id = 0; id < world.machine_count(); ++id) {
-    for (ThreadStack& thread : world.machine(id).cpu().stacks()) run.stacks.emplace_back(id, std::move(thread));
+    const FiberCpu* fibers = world.machine(id).fibers();
+    if (fibers == nullptr) continue;
+    for (ThreadStack& thread : fibers->stacks()) run.stacks.emplace_back(id, std::move(thread));
   }
   return run;
 }

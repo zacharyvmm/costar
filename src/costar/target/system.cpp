@@ -82,6 +82,16 @@ Time System::next_event() const {
 // ── Running ───────────────────────────────────────────────────────────
 
 System::Stop System::run(Time horizon) {
+  for (;;) {
+    const Stop stop = run_awake(horizon);
+    if (stop != Stop::Asleep) return stop;
+    const uint64_t wait = std::min(core_->idle_cycles(), cycles_until(horizon));
+    if (wait == UINT64_MAX) return Stop::Horizon;  // nothing will ever happen by itself
+    core_->skip(wait);
+  }
+}
+
+System::Stop System::run_awake(Time horizon) {
   sent_ = false;
   while (!stopped()) {
     if (reset_requested_) reset();
@@ -92,9 +102,8 @@ System::Stop System::run(Time horizon) {
 
     const uint64_t budget = cycles_until(std::min(horizon, next_deadline_));
     if (const uint64_t idle = core_->idle_cycles(); idle > 0) {
-      const uint64_t skipped = std::min(idle, budget);
-      if (skipped == UINT64_MAX) return Stop::Horizon;  // nothing will ever happen by itself
-      core_->skip(skipped);
+      if (next_event() >= horizon) return Stop::Asleep;
+      core_->skip(std::min(idle, budget));
       continue;
     }
     core_->run(budget);
@@ -211,13 +220,17 @@ void System::trace(std::string_view label, uint32_t value, std::string text) {
 void System::log(std::string_view text) { outside_.log(now(), text); }
 
 void System::stop(int status) {
-  if (!stopped()) status_ = status;
+  if (!stopped()) {
+    status_ = status;
+    stopped_at_ = now();
+  }
   core_->request_stop();
 }
 
 void System::unsupported(std::string message) {
   if (stopped()) return;
-  trace("unsupported", core_->pc(), std::format("{} (pc 0x{:08x})", message, core_->pc()));
+  failure_ = std::format("{} (pc 0x{:08x})", message, core_->pc());
+  trace("unsupported", core_->pc(), failure_);
   stop(1);
 }
 
@@ -230,7 +243,7 @@ void System::state(StateIo& io) {
     io(part.deadline);
     part.peripheral->state(io);
   }
-  io(hz_, base_cycles_, base_time_, next_deadline_, sent_, reset_requested_, status_);
+  io(hz_, base_cycles_, base_time_, next_deadline_, sent_, reset_requested_, status_, stopped_at_, failure_);
 }
 
 std::vector<uint8_t> System::save() {
@@ -242,6 +255,47 @@ std::vector<uint8_t> System::save() {
 void System::restore(std::span<const uint8_t> snapshot) {
   StateIo io(snapshot);
   state(io);
+}
+
+// ── A board's devices ─────────────────────────────────────────────────
+
+namespace {
+
+// The chip of peripherals that are only asked what devices they have.
+struct NoChip final : Chip {
+  Time now() const override { return 0; }
+  void set_irq(unsigned, bool) override {}
+  void schedule(Peripheral&, Time) override {}
+  bool dma_read(uint32_t, std::span<uint8_t>) override { return false; }
+  bool dma_write(uint32_t, std::span<const uint8_t>) override { return false; }
+  Peripheral* find(std::string_view) override { return nullptr; }
+  void set_core_clock(uint64_t) override {}
+  void request_reset() override {}
+  void send(std::string_view, Frame) override {}
+  void set_output(std::string_view, uint32_t, uint32_t) override {}
+  void trace(std::string_view, uint32_t, std::string) override {}
+  void log(std::string_view) override {}
+  void stop(int) override {}
+  void unsupported(std::string) override {}
+};
+
+}  // namespace
+
+std::vector<DeviceSpec> board_devices(const BoardSpec& board, const Catalog& types) {
+  factory(types.cores, board.core.type, "core");  // throws if there is no such core
+  NoChip chip;
+  std::vector<DeviceSpec> all;
+  for (const PeripheralSpec& spec : board.peripherals) {
+    const auto peripheral = factory(types.peripherals, spec.type, "peripheral")(chip, spec);
+    for (DeviceSpec& device : peripheral->devices()) {
+      if (device.kind == DeviceKind::Memory || device.watchdog) {
+        throw std::invalid_argument(std::format("board {}: {} shows {}, and a peripheral's devices are channels and registers",
+                                                board.name, spec.name, device.name));
+      }
+      all.push_back(std::move(device));
+    }
+  }
+  return all;
 }
 
 }  // namespace costar::target

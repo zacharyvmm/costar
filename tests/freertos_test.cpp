@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -415,7 +416,7 @@ TEST_CASE("stacks are measured, and scanned when a machine powers off") {
   world.run_until(milliseconds(5));
   // The parser is gone; the idle and timer tasks, and the boot thread, remain.
   std::vector<std::string> names;
-  for (const costar::ThreadStack& thread : machine.cpu().stacks()) {
+  for (const costar::ThreadStack& thread : machine.fibers()->stacks()) {
     names.push_back(thread.name);
     CHECK(thread.used > 0);
     CHECK(thread.used < 64 * 1024);
@@ -424,9 +425,49 @@ TEST_CASE("stacks are measured, and scanned when a machine powers off") {
   }
   CHECK(names == std::vector<std::string>{"thread 0", "IDLE", "Tmr Svc"});
   machine.power_off();
-  CHECK(machine.cpu().stacks().empty());
+  CHECK(machine.fibers()->stacks().empty());
   CHECK(world.stack_overruns().empty());
 }
+
+// ── Variables, by symbol ────────────────────────────────────────────────
+
+#ifdef __linux__  // elsewhere images' symbols aren't read
+TEST_CASE("an image's variables, statics too, are read and written by name in each machine's own copy") {
+  World world;
+  costar::Machine& first = world.add_machine(PING_PONG_1);
+  costar::Machine& second = world.add_machine(PING_PONG_1);
+  const auto ticks = [](costar::Machine& machine) {
+    uint32_t value = 0;
+    const costar::Frame bytes = machine.read_variable("xTickCount", 0, sizeof value);
+    std::memcpy(&value, bytes.data(), sizeof value);
+    return value;
+  };
+  world.run_until(milliseconds(1) + 1);
+  const uint32_t before = ticks(first);
+  CHECK(ticks(second) == before);
+  first.write_variable("xTickCount", 0, costar::Frame{static_cast<uint8_t>(before + 1)});
+  CHECK(ticks(first) == before + 1);
+  CHECK(ticks(second) == before);
+  CHECK(world.trace().records().back().label == "mem");
+  CHECK(world.trace().records().back().text == "xTickCount+0 02");
+  // The firmware goes by it: everything comes a tick early from here on.
+  const size_t written = world.trace().records().size();
+  world.run_until(milliseconds(30));
+  const std::vector<TraceRecord>& records = world.trace().records();
+  REQUIRE(records.size() > written);
+  CHECK(records[written].machine == 0);
+  CHECK(ticks(first) > before + 1);
+
+  CHECK_THROWS_WITH_AS(ticks(world.add_passive_machine({})), doctest::Contains("no firmware"), std::invalid_argument);
+  CHECK_THROWS_WITH_AS(first.read_variable("xTickCoutn", 0, 4), doctest::Contains("no variable or function"),
+                       std::invalid_argument);
+  CHECK_THROWS_WITH_AS(first.read_variable("0x20000000", 0, 4), doctest::Contains("name a symbol"), std::invalid_argument);
+  CHECK_THROWS_AS(first.read_variable("xTickCount", 0, SIZE_MAX / 2), std::out_of_range);
+  CHECK_THROWS_AS(first.write_variable("vTaskDelay", 0, costar::Frame{0}), std::out_of_range);  // code
+  first.power_off();
+  CHECK_THROWS_AS(ticks(first), std::invalid_argument);
+}
+#endif
 
 // ── CPU time (firmware/freertos_deadline, INSTRUMENT_KERNEL) ────────────
 

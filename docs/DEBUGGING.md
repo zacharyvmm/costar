@@ -197,7 +197,7 @@ loads. In the Debug Console, `-exec costar threads` runs the commands.
   sessions are listed; the engine never reads the list (ARCHITECTURE.md §3).
 - **Reading the engine's data.** The extension reads Worlds, Machines, Cpus
   and threads with GDB's knowledge of their types. That needs debug
-  information, so `src/costar/debug.cpp` and `cpu.cpp` are always compiled
+  information, so `src/costar/debug.cpp` and `fiber_cpu.cpp` are always compiled
   with `-g`, whatever the build type. It adds debug information only, not
   code.
 - **Breaks.** A break raises `SIGTRAP` from inside the trace record's call,
@@ -207,7 +207,7 @@ loads. In the Debug Console, `-exec costar threads` runs the commands.
   were scheduled, and CPUs run after them. costar's own work for a firmware call (recording the trace, say)
   runs on the host stack, not the thread's (ARCHITECTURE.md §2), so a break
   on a record the firmware made waits until that work is done and the call
-  is back on the firmware thread's stack (`Cpu::break_in_call()`): `bt` then
+  is back on the firmware thread's stack (`FiberCpu::break_in_call()`): `bt` then
   shows the firmware's frames.
 - **Symbols for images.** Each image is a private copy
   (`/tmp/costar-<image>-XXXXXX.so`) loaded with `dlopen`. GDB learns about

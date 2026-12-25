@@ -31,6 +31,8 @@ class ThermalPlant : public Plant {
     machine.set_register(device_, sensor_, static_cast<uint32_t>(temperature_));
     temperature_ = std::clamp<int64_t>(heating ? temperature_ + heat_ : temperature_ - cool_, 0, UINT32_MAX);
   }
+  bool can_save() const override { return true; }
+  void state(target::StateIo& io) override { io(temperature_); }
 
  private:
   uint32_t machine_;

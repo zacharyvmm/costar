@@ -67,6 +67,8 @@ struct Wire {
   // How long `bytes` bytes take to send, rounded up to a whole ns (kNever if
   // that is not representable).
   Time transmission_time(uint64_t bytes) const;
+  // The least time from sending a frame of a byte to its arrival.
+  Time shortest_transit() const { return time_add(latency, transmission_time(1)); }
 
  private:
   Time& busy_until(const Endpoint& sender);

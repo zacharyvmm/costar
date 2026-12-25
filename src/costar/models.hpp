@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "costar/devices.hpp"
+#include "costar/target/state_io.hpp"
 #include "costar/time.hpp"
 #include "costar/wires.hpp"
 
@@ -23,6 +24,11 @@ class Model {
  public:
   virtual ~Model() = default;
   virtual void receive(const Frame& frame, World& world) = 0;
+  // Machines besides the endpoint's whose devices it reads or writes.
+  virtual std::vector<uint32_t> touches() const { return {}; }
+  // As Plant's.
+  virtual bool can_save() const { return false; }
+  virtual void state(target::StateIo&) {}
 };
 
 // A time window [from, until) during which an I2C part NACKs its address,

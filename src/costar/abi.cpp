@@ -12,7 +12,7 @@ Machine& on(void* machine) {
   m.count_call();
   return m;
 }
-Cpu& cpu(void* machine) { return on(machine).cpu(); }
+FiberCpu& cpu(void* machine) { return *on(machine).fibers(); }
 
 const costar_host kHost = {
     .version = COSTAR_HOST_VERSION,
@@ -33,7 +33,7 @@ const costar_host kHost = {
     .thread_stack =
         [](void* m, costar_thread thread, void** base, size_t* size) {
           on(m);
-          Cpu::thread_stack(thread, base, size);
+          FiberCpu::thread_stack(thread, base, size);
         },
     .thread_describe = [](void* m, costar_thread thread, const char* name,
                           size_t stack_size) { cpu(m).thread_describe(thread, name, stack_size); },

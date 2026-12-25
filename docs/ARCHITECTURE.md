@@ -20,6 +20,7 @@ one.
 | Bare-metal images | implemented |
 | Devices, wires, plants | implemented |
 | Device models (parts on a bus, answered on the host) | implemented (I2C registers, I2C EEPROM, SPI NOR flash) |
+| Target binaries (Arm, RISC-V ELF files) beside images built for the host | the engine's side: scheduling, scenarios, snapshots, symbols (cores, peripherals and boards: `src/costar/target/`) |
 | Scenarios, CLI, trace output (filters, JSON lines, Perfetto), overrides and sweeps | implemented |
 | Sessions, gRPC server | implemented |
 | Python client, pytest plugin | implemented |
@@ -49,18 +50,38 @@ never patches RTOS sources and never makes scheduling decisions.
   └───────────────────────────────┬──────────────────────────────────────┘
                                   │ costar_host table + this machine's pointer
   ┌───────────────────────────────┴──────────────────────────────────────┐
-  │ Machine = Cpu (fibers, IRQ lines, timers) + Image (+ Devices)        │
+  │ Machine = FiberCpu (fibers, IRQ lines, timers, Image) + Devices      │
   └───────────────────────────────┬──────────────────────────────────────┘
   ┌───────────────────────────────┴──────────────────────────────────────┐
   │ World = machines (+ wires, plant) sharing one clock and one Trace    │
   └──────────────────────────────────────────────────────────────────────┘
 ```
 
+**Kinds of CPU.** What runs a machine's firmware is behind one interface,
+`Cpu` (`src/costar/cpu.hpp`). The world drives every kind through it, and
+`Machine` picks one by looking at the firmware file:
+
+| | `FiberCpu` (`fiber_cpu.*`) | `TargetCpu` (`target/target_cpu.*`) |
+|---|---|---|
+| Runs | an image built for the host (above) | an ELF file for Arm or RISC-V, on a board (`target::System`) |
+| Time | firmware takes none (§2) | one cycle per instruction; the CPU has a clock of its own |
+| Runs | at the world's instants | ahead of the world, to a horizon (§8) |
+| Devices | the scenario's (`devices = [...]`) | the board's peripherals that face outside |
+| Snapshots | no (sessions replay) | yes |
+| Variables by symbol | yes, on Linux hosts | yes, and by address |
+| Stopping at a symbol | no (use GDB) | yes |
+| Stack checks, stall limit, CPU speed | yes | no: an error in a scenario |
+
+A third kind, firmware in another process, fits the second column's way of
+keeping time. What a kind can't do throws an error that says so
+(`Cpu::throw_unsupported`). The rest of this section to §5 is about images
+built for the host.
+
 ## 2. Execution model: an infinitely fast CPU
 
 This is the same model Zephyr's `native_sim` uses.
 
-1. Firmware runs only inside `Cpu::run()`. Virtual time does not move while it
+1. Firmware runs only inside `FiberCpu::run()`. Virtual time does not move while it
    runs.
 2. The RTOS decides everything about threads. To switch, the port calls
    `costar_thread_switch(next)`, and the CPU trampoline resumes `next`.
@@ -673,6 +694,11 @@ Nothing in Zephyr or in twister is patched. Upstream suites pass:
   - fault windows that drop, corrupt or delay frames sent during them,
     optionally only frames that start with given bytes (a CAN ID, say). A
     delayed frame can arrive after later ones.
+
+  To a machine that runs ahead (§8), a wire with no latency and no
+  transmission time delivers at the next multiple of the **quantum** (1 µs;
+  `World::set_quantum`, `quantum_us` in a scenario) after the frame was sent,
+  not at once. Every other machine still gets it at once.
 - **Plants** (`src/costar/plant.hpp`) model the physical world. The world steps
   each plant periodically, and the plant reads actuators and writes sensors
   through the machines' devices (`Machine::set_register`, `Machine::deliver`).
@@ -717,6 +743,9 @@ Nothing in Zephyr or in twister is patched. Upstream suites pass:
     devicetree.
   - A model's `nack` faults make an I2C part NACK its address during a
     window. Nothing on a SPI chip select reads `0xFF`.
+
+  Neither a model's bus nor its devices may be on a machine that runs ahead:
+  put them on a passive machine and wire that to it.
 
   The bus processes a transfer's messages as the bus would: a message with
   a restart flag, or in the other direction, is a repeated start; one with
@@ -800,7 +829,7 @@ The trace records, per machine:
 | `drop` | a frame lost: to a fault, to or from a machine that is off, or queued when it was switched off |
 | `reg` | a firmware register write (`<device>[<reg>]=<value>`) |
 | `set` | a register changed by the host or a plant |
-| `mem` | memory written by the host (`<device>+<offset> <hex>`) |
+| `mem` | memory written by the host (`<device>+<offset> <hex>`, or `<symbol>+<offset> <hex>` for a firmware's variable) |
 | `erase` | memory erased by the host (`<device>+<offset>`; the value is the length) |
 | `log` | console text |
 | `stop` | the CPU stopped |
@@ -820,6 +849,7 @@ name = "link-nodes"
 duration_ms = 30                      # omitted: run until nothing is left
 stall_limit = 1000000                 # optional: firmware calls per instant (§2); 0: none
 stack_check = { allowance = 2.0, extra_bytes = 8192 }   # optional (§2): these are the defaults; false: off
+quantum_us = 1                        # optional (§6, §8): the default
 
 [[machine]]
 name = "responder"
@@ -830,6 +860,12 @@ devices = [{ name = "link", kind = "channel", irq = 1 },
            { name = "wdt", kind = "watchdog" }]   # a registers device with a watchdog's behaviour (§6)
 stack_check = { allowance = 3.0 }     # optional: this machine's; unset keys come from the scenario's
 cpu = { ns_per_block = 12.5 }         # optional: time per basic block of INSTRUMENTed code (§2); default 10
+
+[[machine]]
+name = "sensor"
+image = "sensor.elf"                  # a target binary: found by looking at the file
+board = "stm32f4_disco"               # a board's name, or a file; its devices are the machine's
+devices = [{ name = "console", board_device = "usart2" }]   # optional: other names for some
 
 [[wire]]
 endpoints = ["initiator.link", "responder.link"]
@@ -843,7 +879,7 @@ faults = [{ kind = "drop", from_ms = 5, until_ms = 15 },
 at_ms = 0                             #   deliver / send / write (text, or *_hex)
 target = "responder.node"             #   register + value
 register = 0                          #   power = "off" | "on" | "reset" (target: a machine)
-value = 1
+value = 1                             #   symbol + write (target: a machine): a variable; offset too
 
 [[model]]                             # a part on a bus that answers the firmware
 type = "i2c-registers"                # i2c-registers | i2c-eeprom | spi-nor
@@ -899,6 +935,8 @@ Notes on the format:
 - Images are looked up next to the scenario, then in `--images` directories.
   A pty bridge's `link` is relative to the scenario too.
 - Inputs at time 0 run before machines boot.
+- A target binary needs a `board`, and nothing else can have one. Boards are
+  looked up as images are.
 - Models on one bus must be of one kind (I2C or SPI) and answer different
   addresses or chip selects.
 
@@ -1152,21 +1190,26 @@ uploads the JUnit report, and the artifacts when a test fails.
 The engine is three levels deep from `World::run_until` to firmware.
 
 ```cpp
-// src/costar/world.cpp
-void World::run_until(Time until) {
+// src/costar/world.cpp (simplified)
+Time World::advance(Time limit) {
   while (const std::optional<Time> next = next_event_time()) {
-    if (*next > until) break;
-    now_ = *next;
-    fire_events_at(now_);   // deliveries, plant steps, timers: device state and IRQs
-    run_models();           // device models answer the frames delivered to them
-    run_awake_machines();   // each awake CPU runs until it halts or polls
-    route_outputs(now_);    // frames the firmware sent go onto wires
+    const Time at = *next;
+    if (at >= limit) break;
+    if (step_due(at)) take_step(at);   // step(): what the world does at this time, or
+                                       // step_ahead(): routes what machines ahead sent then
+    else run_ahead(at, limit);         // machines with a clock of their own
   }
-  if (until != kNever) now_ = std::max(now_, until);
 }
 
-// src/costar/cpu.cpp — the trampoline; no scheduler
-Cpu::State Cpu::run() {
+void World::step(Time at) {
+  run_due_events();         // deliveries, plant steps, inputs: device state and IRQs
+  run_models();             // device models answer the frames delivered to them
+  for (id : active_) run(); // each awake CPU due now runs until it halts or polls
+  for (id : active_) route_outputs(machine);   // frames the firmware sent go onto wires
+}
+
+// src/costar/fiber_cpu.cpp — the trampoline; no scheduler
+Cpu::State FiberCpu::run(Time) {
   while (state_ == State::Awake) {
     running_->context = jump_fcontext(running_->context, running_).fctx;
     switch (request_.kind) {
@@ -1180,7 +1223,7 @@ Cpu::State Cpu::run() {
 }
 
 // On the firmware's thread.  A busy CPU also wakes for an interrupt.
-void Cpu::poll(Time cost) {
+void FiberCpu::poll(Time cost) {
   Time left = cost;
   do {
     const Time from = now_;
@@ -1190,6 +1233,55 @@ void Cpu::poll(Time cost) {
   } while (left > 0);
 }
 ```
+
+**Who is next.** The world doesn't look at every machine to find the next
+event. Three trees (`next_events.hpp`) hold, per machine, when it next runs at
+the world's instants, runs ahead, and sent a frame that isn't routed yet.
+Whatever is done to a machine reports it as touched, and only touched machines
+are asked again. So a step costs what the machines due in it cost: with 1,000
+machines waking at different times, 0.6 µs instead of 97 µs.
+
+**Running ahead.** A CPU with a clock of its own would be slow if it stopped
+at every event of the world. It runs to its **horizon** instead: the earliest
+time anything outside could reach it (`World::horizon_of`, `lookahead.*`).
+That is the first of:
+- the end of the run, and 1 ms from now;
+- the next event for this machine, and the next for every machine (plant
+  steps, host actions);
+- for each machine whose frames can reach it, over any number of wires: when
+  that machine can next act, plus the shortest time a path from there takes
+  (latencies, and the transmission of the shortest frame);
+- for a path that takes no time: the next multiple of the quantum (§6).
+
+Everything the machine does carries the time of the instruction that did it.
+A frame it sent is routed when the world gets to that time. Trace records are
+held back until nothing earlier can come, so the trace, and what a sink
+streams, is in time order; within one time, machines that run ahead are in id
+order.
+
+What this guarantees:
+- Nothing ever arrives in a machine's past: a delivery, an input or a plant
+  step at time t is seen by the first instruction that starts at or after t.
+- A run doesn't depend on how it was cut up. Slices, `run_to()`, breakpoints
+  and snapshots at any point give the same trace and state
+  (`tests/target/world_test.cpp` does this to random worlds).
+- The quantum is part of the result, for wires that take no time: another
+  quantum is another run. Horizons aren't.
+- Worlds whose machines all run images built for the host never use any of
+  this, and run as they always have.
+
+**Exact points.** `World::steps()` counts what the world did, not how far
+machines ran ahead. A `Position` (steps, time, how far ahead) names a point
+exactly, and `run_to(position)` finds it again. `run_to_breakpoint()` stops
+where one machine is about to execute an address, with no other machine that
+runs ahead past that time.
+
+**Snapshots.** `World::save()` holds the clock, wires, plants, models,
+devices, held-back records and every CPU's state. It works if each part can
+(`can_save()`): a world with an image built for the host can't, nor can one
+whose plant doesn't implement `state()`. Host actions still due aren't saved,
+as they are code: the restoring world schedules them again, and
+`skip_action()` keeps the places of those that are gone.
 
 `Trace` keeps each record as it was made. A register write is the most
 frequent one, and its text (`gpio[1]=1`) is made from the device, register
@@ -1210,12 +1302,13 @@ with per-thread storage on a target. That also means firmware needs no unwind ta
 builds don't emit them, and Boost's higher-level `fiber` (which unwinds on
 destruction) aborted on them.
 
-`Machine` declares its `Image` before its `Cpu`, so the code outlives the
+`FiberCpu` declares its `Image` before its threads, so the code outlives the
 threads running it.
 
-Within one instant, host events run first, then device models, then CPUs
-in machine-id order, then outgoing frames are routed. A zero-latency delivery therefore runs in
-another round at the same instant.
+Within one instant, host events run first, then device models, then CPUs in
+machine-id order, then outgoing frames are routed. A zero-latency delivery
+therefore runs in another round at the same instant. Machines that run ahead
+come after all of these.
 
 ## 9. Layout
 
@@ -1235,9 +1328,14 @@ ports/zephyr/module/                Zephyr drivers for costar devices, the costa
                                     the native_sim/native/64/costar board (twister)
 src/costar/                         the engine (namespace costar)
   world.*     clock, machines, wires, plants, event loop
-  machine.*   Cpu + Image + Devices; the firmware and host views of devices
-  cpu.*       threads, IRQ lines, timers, interrupt delivery
+  next_events.hpp, lookahead.*  which machine is next; how soon one can reach another
+  machine.*   Cpu + Devices; the firmware and host views of devices
+  cpu.hpp     what runs firmware: the interface of every kind (§1)
+  fiber_cpu.* images built for the host: threads, IRQ lines, timers, interrupt delivery
   irq.hpp     sets of IRQ lines, and their timers
+  image_symbols.*  the variables of a loaded image, by name
+  target/     target binaries: the ELF loader, bus, cores, peripherals, boards
+              (System), and target_cpu.*, a System as a Cpu
   devices.*   Channel, Registers, Memory
   wires.*     links and buses: latency, speed, shared medium, faults
   models.*    device models: parts on a bus that answer (I2C registers and
@@ -1320,6 +1418,16 @@ depend on gRPC:
   `Run`, handled together).
 - Running in slices gives exactly the trace of one uninterrupted `run_until`
   (tested).
+- `run_to(machine, symbol, until)` stops where a target machine is about to
+  execute a function, label or address (`at_symbol` in the status). Called
+  again, it goes on to the next time.
+- `read_variable(machine, name)` reads a variable of the firmware as it is
+  now. Changing one is an input, so it is recorded and replayed. Both work for
+  images built for the host too, where a static variable is found if its name
+  is unique in the image, and only by name: its address differs from run to
+  run.
+- With target machines, `stop_on` stops at the end of the quantum that has the
+  record.
 - `input(...)` takes effect at a given virtual time (or now) and is recorded,
   together with the point in the run it was submitted at: the number of world
   steps taken by then. A step handles one instant, and the sequence of steps
@@ -1330,6 +1438,11 @@ depend on gRPC:
     in the same place among the world's own events as it did the first time,
     even among events at the same instant.
   - Inputs after `t` are dropped.
+  - Where the world can be saved (§8), the session keeps **keyframes** as it
+    runs, and a seek or clone replays from the last one before `t`. They are
+    at least 10 ms of virtual time apart; past 64, every other one goes and the
+    spacing doubles. Neighbours share the 4 KiB pieces that didn't change. The
+    result is the same as a replay from the start.
   - A seek that fails leaves the world and its history untouched.
 - `close()` stops a session at once, even while others still hold it.
   `DestroySession` closes the session and cancels its `Watch` calls.
@@ -1345,8 +1458,9 @@ depend on gRPC:
 |---|---|
 | `CreateSession`, `DestroySession`, `ListSessions` | session lifecycle |
 | `CloneSession` | a new, paused session with the same history at the same time: a branch |
-| `Run`, `Pause`, `Status` | running; `Run` can `wait` for the run to stop, and `stop_on` a trace record |
-| `Input`, `Seek` | changing the world and its history (inputs include power) |
+| `Run`, `Pause`, `Status` | running; `Run` can `wait` for the run to stop, `stop_on` a trace record, and `run_to` a symbol |
+| `Input`, `Seek` | changing the world and its history (inputs include power and the firmware's variables) |
+| `ReadVariable` | a variable of a machine's firmware |
 | `Inspect` | machines, CPU states, devices, registers, memory, threads and their stack use |
 | `Watch` | the trace from an index, then live; ends with `ABORTED` after a seek |
 
@@ -1380,6 +1494,8 @@ API for scripts and tests:
   and runs on if it doesn't match. The timeout is virtual time. A search
   starts after the record the previous one returned (after a seek: at the
   seek's time), so records that already happened count.
+- `Session.run_to(machine, symbol)`, `read_variable()`, `read_int()` and
+  `write_variable()` work on the firmware itself, by symbol or address.
 - **Plants in Python, in lockstep.** `Session.lockstep(period, until, step)`
   runs to just before each step's time t (t − 1 ns), calls `step` with a
   snapshot of the devices, and queues its inputs at t. At t, host events
@@ -1484,7 +1600,7 @@ In costar_legacy:
   `COSTAR_COVERAGE=ON`) apply to costar's targets, to every image built by
   `costar_add_*_image()` (for Zephyr, costar's runner but not Zephyr's own
   build), and to targets passed to `costar_instrument()`:
-  - **Fiber switches.** `Cpu` tells ASan about every switch between the host
+  - **Fiber switches.** `FiberCpu` tells ASan about every switch between the host
     stack and a thread's stack (`__sanitizer_start/finish_switch_fiber`).
     Before discarding a thread that has run (freeing it, powering off), it
     switches into the thread once more, and the thread switches straight
@@ -1507,7 +1623,7 @@ In costar_legacy:
   - **Coverage.** Every copy of an image writes to the same `.gcda` files,
     which gcov merges.
 
-- **Debugging.** `src/costar/debug.cpp` and `cpu.cpp` are always compiled
+- **Debugging.** `src/costar/debug.cpp` and `fiber_cpu.cpp` are always compiled
   with `-g`, so `tools/gdb/costar.py` can read Worlds, Machines, CPUs and
   threads in any build; that adds debug information, not code. Under a
   debugger, image copies stay on disk until unloaded, so GDB can reread
@@ -1618,7 +1734,7 @@ In costar_legacy:
     `costar-<version>-ubuntu-24.04-<uname -m>.tar.gz`
     (`tools/release/package.sh`): `cmake --install` of that build, with
     gRPC. It isn't stripped, so the GDB extension can read `debug.cpp`'s
-    and `cpu.cpp`'s types. The binaries need Ubuntu 24.04's glibc and
+    and `fiber_cpu.cpp`'s types. The binaries need Ubuntu 24.04's glibc and
     Boost.Context 1.83 (`libboost-context-dev`);
   - **the image**, `ghcr.io/zacharyvmm/costar:<version>`, `:<major.minor>`
     and `:latest`, from [`docker/Dockerfile`](../docker/Dockerfile): Ubuntu

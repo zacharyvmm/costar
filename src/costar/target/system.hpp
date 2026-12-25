@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "costar/cpu.hpp"
 #include "costar/target/board.hpp"
 #include "costar/target/bus.hpp"
 #include "costar/target/core.hpp"
@@ -17,18 +18,7 @@
 
 namespace costar::target {
 
-// Where a system's effects go: its machine, or a test.  Each call comes with
-// the time it happened at, which may be later than the world's.
-class Outside {
- public:
-  virtual void send(Time at, std::string_view device, Frame frame) = 0;
-  virtual void set_output(Time at, std::string_view device, uint32_t reg, uint32_t value) = 0;
-  virtual void trace(Time at, std::string_view label, uint32_t value, std::string text) = 0;
-  virtual void log(Time at, std::string_view text) = 0;
-
- protected:
-  ~Outside() = default;
-};
+using costar::Outside;
 
 // A chip built from a BoardSpec, running a target ELF: core, bus, peripherals,
 // and the clock they share.
@@ -48,10 +38,14 @@ class System final : private Chip {
     Sent,        // a frame was sent during the last instruction: others may answer it
     Breakpoint,  // the core is about to execute an instruction with one
     Stopped,     // firmware ended, or did what a model can't
+    Asleep,      // run_awake() only: nothing happens before the horizon by itself
   };
   // Run until `horizon` at the latest.  An instruction that starts before the
   // horizon is executed, so now() may end up less than one cycle after it.
   Stop run(Time horizon);
+  // As run(), but time stays where the core went to sleep if nothing wakes it
+  // before `horizon`: the outside may still wake it earlier.
+  Stop run_awake(Time horizon);
   Time now() const override;
   // When something will happen by itself: now() if the core is awake, else
   // the next deadline or core timer (kNever: only the outside can wake it).
@@ -59,6 +53,10 @@ class System final : private Chip {
   bool stopped() const { return status_.has_value(); }
   // The status firmware ended with; nullopt while running.
   std::optional<int> status() const { return status_; }
+  // When it stopped, and why if a model couldn't do what firmware asked
+  // (empty: firmware ended itself).
+  Time stopped_at() const { return stopped_at_; }
+  const std::string& failure() const { return failure_; }
 
   // The outside acts at now() (run to that time first).
   void receive(std::string_view device, Frame frame);
@@ -120,6 +118,12 @@ class System final : private Chip {
   bool sent_ = false;
   bool reset_requested_ = false;
   std::optional<int> status_;
+  Time stopped_at_ = 0;
+  std::string failure_;
 };
+
+// The devices the peripherals of a board built from `board` will show, in
+// board order, without building it.
+std::vector<DeviceSpec> board_devices(const BoardSpec& board, const Catalog& types = catalog());
 
 }  // namespace costar::target

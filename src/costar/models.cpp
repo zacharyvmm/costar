@@ -36,6 +36,9 @@ class I2cTarget {
   virtual uint8_t read(World& world) = 0;
   // The transaction ends: a stop, or the controller gave up after a NACK.
   virtual void stop(World& world) = 0;
+  // The machine its registers or memory are on.
+  virtual uint32_t keeps_on() const = 0;
+  virtual void state(target::StateIo& io) = 0;
 };
 
 class I2cRegisters final : public I2cTarget {
@@ -81,6 +84,9 @@ class I2cRegisters final : public I2cTarget {
     lane_ = 0;
     address_left_ = 0;
   }
+
+  uint32_t keeps_on() const override { return spec_.registers.machine; }
+  void state(target::StateIo& io) override { io(pointer_, address_, address_left_, lane_, pending_); }
 
  private:
   uint32_t shift(uint32_t lane) const { return 8 * (spec_.little_endian ? lane : spec_.register_bytes - 1 - lane); }
@@ -165,6 +171,9 @@ class I2cEeprom final : public I2cTarget {
     busy_until_ = time_add(world.now(), spec_.write_time);
   }
 
+  uint32_t keeps_on() const override { return spec_.memory.machine; }
+  void state(target::StateIo& io) override { io(pointer_, address_, address_left_, pending_, busy_until_); }
+
  private:
   std::span<const uint8_t> memory(World& world) const {
     return world.machine(spec_.memory.machine).devices().get<Memory>(spec_.memory.device).bytes;
@@ -230,6 +239,16 @@ class I2cBus final : public Model {
       if (reply[3] == COSTAR_I2C_ACK) reply.insert(reply.end(), data.begin(), data.end());
     }
     world.machine(endpoint_.machine).send(endpoint_.device, std::move(reply));
+  }
+
+  std::vector<uint32_t> touches() const override {
+    std::vector<uint32_t> machines;
+    for (const Target& target : targets_) machines.push_back(target.part->keeps_on());
+    return machines;
+  }
+  bool can_save() const override { return true; }
+  void state(target::StateIo& io) override {
+    for (Target& target : targets_) target.part->state(io);
   }
 
  private:
@@ -298,6 +317,9 @@ class SpiTarget {
   virtual uint8_t exchange(uint8_t mosi, World& world) = 0;
   // Chip select is released: the part acts on a command that needs it.
   virtual void deselect(World& world) = 0;
+  // The machine its memory is on.
+  virtual uint32_t keeps_on() const = 0;
+  virtual void state(target::StateIo& io) = 0;
 };
 
 class SpiNor final : public SpiTarget {
@@ -373,6 +395,9 @@ class SpiNor final : public SpiTarget {
       default: break;
     }
   }
+
+  uint32_t keeps_on() const override { return spec_.memory.machine; }
+  void state(target::StateIo& io) override { io(opcode_, count_, address_, pending_, write_enabled_, busy_until_); }
 
  private:
   static constexpr uint8_t kWriteStatus = 0x01, kPageProgram = 0x02, kRead = 0x03, kWriteDisable = 0x04,
@@ -457,6 +482,17 @@ class SpiBus final : public Model {
       }
     }
     world.machine(endpoint_.machine).send(endpoint_.device, std::move(reply));
+  }
+
+  std::vector<uint32_t> touches() const override {
+    std::vector<uint32_t> machines;
+    for (const auto& target : targets_) machines.push_back(target->keeps_on());
+    return machines;
+  }
+  bool can_save() const override { return true; }
+  void state(target::StateIo& io) override {
+    io(selected_);
+    for (const auto& target : targets_) target->state(io);
   }
 
  private:

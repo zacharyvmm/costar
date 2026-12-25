@@ -4,6 +4,7 @@
 #include <charconv>
 #include <format>
 #include <optional>
+#include <tuple>
 
 namespace costar {
 
@@ -371,6 +372,34 @@ std::string Trace::format(const TraceFilter& filter) const {
     if (filter.keeps(r)) lines.add(r, out);
   }
   return out;
+}
+
+bool Trace::later(const Held& a, const Held& b) {
+  return std::tie(a.record.at, a.record.machine, a.sequence) > std::tie(b.record.at, b.record.machine, b.sequence);
+}
+
+void Trace::hold(TraceRecord record) {
+  held_.push_back({std::move(record), held_so_far_++});
+  std::ranges::push_heap(held_, later);
+}
+
+void Trace::state(target::StateIo& io) {
+  uint64_t count = held_.size();
+  io(count, held_so_far_);
+  if (io.restoring()) held_.resize(count);
+  for (auto& [record, sequence] : held_) {
+    io(record.at, record.machine, record.label, record.value, sequence);
+    record.text.state(io);
+  }
+}
+
+void Trace::release(Time before) {
+  while (!held_.empty() && held_.front().record.at < before) {
+    std::ranges::pop_heap(held_, later);
+    const TraceRecord& released = records_.add([&] { return std::move(held_.back().record); });
+    held_.pop_back();
+    if (sink_) sink_(released);
+  }
 }
 
 }  // namespace costar

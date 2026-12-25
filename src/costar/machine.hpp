@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -12,7 +13,9 @@
 
 #include "costar/cpu.hpp"
 #include "costar/devices.hpp"
-#include "costar/image.hpp"
+#include "costar/fiber_cpu.hpp"
+#include "costar/target/state_io.hpp"
+#include "costar/target/target_cpu.hpp"
 #include "costar/time.hpp"
 #include "costar/trace.hpp"
 
@@ -36,9 +39,54 @@ struct StackOverrun {
   bool operator==(const StackOverrun&) const = default;
 };
 
-// One simulated board: a CPU running its own copy of a firmware image, and
-// the board's devices.  A machine without an image is a passive endpoint whose
-// devices only the host drives.
+// A CPU that stopped because costar couldn't go on with its firmware (see
+// Cpu::failure()).
+struct CpuFailure {
+  Time at;
+  uint32_t machine;
+  std::string why;
+
+  bool operator==(const CpuFailure&) const = default;
+};
+
+// A frame on its way out of a machine.
+struct Outgoing {
+  Time at;
+  std::string device;
+  Frame frame;
+};
+
+// Machines that something was done to, whose next event the world must look
+// up again.
+class Touched {
+ public:
+  void add(uint32_t machine) {
+    if (machine >= listed_.size()) listed_.resize(machine + 1, false);
+    if (listed_[machine]) return;
+    listed_[machine] = true;
+    machines_.push_back(machine);
+  }
+  bool empty() const { return machines_.empty(); }
+  size_t size() const { return machines_.size(); }
+  template <class F>
+  void take_each(F&& f) {
+    for (const uint32_t machine : machines_) {
+      listed_[machine] = false;
+      f(machine);
+    }
+    machines_.clear();
+  }
+
+ private:
+  std::vector<uint32_t> machines_;
+  std::vector<bool> listed_;
+};
+
+// One simulated board: a CPU running its own copy of some firmware, and the
+// board's devices.  The firmware is an image built for the host (a shared
+// object, on a FiberCpu) or a target binary (an ELF for a microcontroller, on
+// a TargetCpu, which brings its board's devices).  A machine without firmware
+// is a passive endpoint whose devices only the host drives.
 //
 // A machine starts powered on.  Powering it off loses the CPU's state and the
 // image's RAM, and frames queued on its channels; frames that arrive while it
@@ -49,8 +97,9 @@ struct StackOverrun {
 // off and on, at once) if it isn't fed in time.
 class Machine {
  public:
+  // `target` goes with a target binary, and `devices` with anything else.
   Machine(uint32_t id, const std::optional<std::filesystem::path>& image, const std::vector<DeviceSpec>& devices,
-          const Time& now, Trace& trace);
+          std::optional<target::TargetSpec> target, const Time& now, Trace& trace, Touched& touched);
   ~Machine();
   Machine(const Machine&) = delete;
   Machine& operator=(const Machine&) = delete;
@@ -63,8 +112,12 @@ class Machine {
   // When this machine next needs the world's attention: its CPU's next event
   // or a watchdog's deadline (kNever if never).
   Time next_event() const;
-  Cpu& cpu() { return cpu_; }
-  const Cpu& cpu() const { return cpu_; }
+  Cpu& cpu() { return *cpu_; }
+  const Cpu& cpu() const { return *cpu_; }
+  // The CPU, if it runs an image built for the host: its threads and their
+  // stacks.  nullptr for other firmware.
+  FiberCpu* fibers() { return fibers_; }
+  const FiberCpu* fibers() const { return fibers_; }
   bool has_image() const { return image_file_.has_value(); }
   Devices& devices() { return devices_; }
   const Devices& devices() const { return devices_; }
@@ -73,8 +126,9 @@ class Machine {
   // When the machine was stopped as stalled, oldest first.  Kept apart from
   // the trace: firmware may trace a label of its own named `stall`.
   const std::vector<Time>& stalls() const { return stalls_; }
-  // For threads created or described from now on.
-  void set_stack_check(const StackCheck& check) { cpu_.set_stack_check(check); }
+  // For threads created or described from now on.  Only for an image built
+  // for the host, as the next.
+  void set_stack_check(const StackCheck& check);
   // How long a basic block of instrumented firmware takes on this machine's
   // CPU, in picoseconds (at least 1): its speed.
   void set_block_ps(uint64_t picoseconds);
@@ -82,16 +136,20 @@ class Machine {
   // Threads that overran their stacks, oldest first.  The first stopped the
   // CPU, with a `stack` record.
   const std::vector<StackOverrun>& overruns() const { return overruns_; }
+  // Oldest first.
+  const std::vector<CpuFailure>& failures() const { return failures_; }
 
-  // Run the CPU until it stops being awake.  A thread found to have overrun
-  // its stack stops it.
-  Cpu::State run();
+  // Cpu::run().  A thread found to have overrun its stack stops the CPU.
+  Cpu::State run(Time horizon = kNever);
   // Scan every thread's whole stack, and record overruns that the canaries
   // missed (a thread that jumped over its canary).  Powering off does this.
   void check_stacks();
   // Reset the machine if a watchdog's deadline has come: a `watchdog`
   // record, then off and on.  Between runs of the CPU, as power_off().
   void expire_watchdogs();
+  // Watchdogs and timers due by `now`, before the CPU runs at that time.
+  void advance_to(Time now);
+  bool awake() const { return (fibers_ != nullptr ? fibers_->state() : cpu_->state()) == Cpu::State::Awake; }
 
   // ── Power ───────────────────────────────────────────────────────────
   // Only between runs of the CPU (host events, plants, sessions).
@@ -116,9 +174,30 @@ class Machine {
   void write_memory(std::string_view device, uint32_t offset, std::span<const uint8_t> data);
   // Erase memory (to 0xFF), as a flash part does.
   void erase_memory(std::string_view device, uint32_t offset, size_t length);
-  // Frames the firmware sent since the last call, in send order.
-  std::vector<std::pair<std::string, Frame>> take_outbox();
+  // Change a variable of the firmware's: `data` at `offset` in the symbol
+  // `name`, or at an address ("0x20000000").  Throws if there is no such
+  // memory, or it can't be written.  Dropped if the machine is off.
+  void write_variable(const std::string& name, uint64_t offset, std::span<const uint8_t> data);
+  // `size` bytes of it.
+  Frame read_variable(const std::string& name, uint64_t offset, size_t size);
+  // Throws what write_variable() would, on a machine that is on.
+  void check_variable(const std::string& name, uint64_t offset, size_t size);
+  // Where it is.  An address has no size (0).
+  Symbol find_variable(const std::string& name);
+  // Let a CPU that runs ahead do everything it does before now(), so that the
+  // outside can look at the machine or act on it at that time.
+  void catch_up();
+  // Frames sent until now(), in send order.
+  std::vector<Outgoing> take_outbox();
   bool has_outbox() const { return !outbox_.empty(); }
+  // When the first of the frames waiting was sent (kNever: none is).
+  Time next_send() const { return outbox_.empty() ? kNever : outbox_.front().at; }
+
+  // ── Snapshots ───────────────────────────────────────────────────────
+  // Only if its CPU can.  Restore into a machine made from the same spec.
+  bool can_save() const { return cpu_->can_save(); }
+  std::vector<uint8_t> save();
+  void restore(std::span<const uint8_t> saved);
 
   // ── Firmware side (costar.h, via abi.cpp) ───────────────────────────
   // Every call from firmware passes through here first.  Too many at one
@@ -140,6 +219,12 @@ class Machine {
   int mem_erase(int dev, uint32_t offset, size_t length);
 
  private:
+  struct Waiting {
+    Time at;
+    int dev;
+    Frame frame;
+  };
+
   void boot();
   // Lose power: the CPU, the image's RAM, running watchdogs, and frames
   // queued on channels, which are recorded as dropped after `why`.
@@ -147,26 +232,43 @@ class Machine {
   void watchdog_write(int dev, uint32_t reg, uint32_t value);
   void raise_irq_of(int dev);
   void record_overrun(const ThreadStack& thread);
+  void note_failure();
   std::optional<std::span<uint8_t>> memory_range(int dev, uint32_t offset, size_t length);
+  CpuMemory& cpu_memory();
+  void state(target::StateIo& io);
+
+  // What a CPU that runs ahead did, at its own time.
+  struct Effects final : Outside {
+    explicit Effects(Machine& machine) : machine(machine) {}
+    void send(Time at, std::string_view device, Frame frame) override;
+    void set_output(Time at, std::string_view device, uint32_t reg, uint32_t value) override;
+    void trace(Time at, std::string_view label, uint32_t value, std::string text) override;
+    void log(Time at, std::string_view text) override;
+    Machine& machine;
+  };
 
   uint32_t id_;
   std::string name_;
   const Time& now_;
   Trace& trace_;
-  Devices devices_;
-  std::vector<std::pair<int, Frame>> outbox_;
+  Touched& touched_;
+  Devices devices_{{}};
+  std::vector<Waiting> outbox_;  // by time
   bool powered_ = false;
   uint64_t stall_limit_ = kDefaultStallLimit;
   Time calls_at_ = 0;  // the instant `calls_` counts at
   uint64_t calls_ = 0;
   std::vector<Time> stalls_;
   std::vector<StackOverrun> overruns_;
+  std::vector<CpuFailure> failures_;
+  bool failure_noted_ = false;  // since power-on
   uint64_t block_ps_ = kDefaultBlockPs;
   uint64_t work_ps_ = 0;  // charged work not yet a whole nanosecond
   std::map<int, Time> watchdogs_;  // running watchdogs (device handle) and their deadlines
   std::optional<std::filesystem::path> image_file_;
-  std::optional<Image> image_;  // Declared before cpu_ so the code outlives the threads running it.
-  Cpu cpu_;
+  Effects effects_{*this};
+  std::unique_ptr<Cpu> cpu_;
+  FiberCpu* fibers_ = nullptr;  // cpu_, if it is one
 };
 
 }  // namespace costar

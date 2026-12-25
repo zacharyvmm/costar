@@ -1,14 +1,16 @@
-#include "costar/cpu.hpp"
+#include "costar/fiber_cpu.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <utility>
 
 #include <boost/context/protected_fixedsize_stack.hpp>
 
+#include "costar/abi.hpp"
 #include "costar/debug.hpp"
 #include "costar/os.hpp"
 
@@ -102,7 +104,7 @@ constexpr size_t kRtosMarkers = 64;
 // Freeing a thread discards its stack without unwinding it, as deleting a
 // thread does on real hardware.
 struct costar_thread_s {
-  costar::Cpu* cpu;
+  costar::FiberCpu* cpu;
   void (*entry)(void*);
   void* arg;
   ctx::stack_context stack;
@@ -135,6 +137,8 @@ constexpr size_t kMinHostStack = 64 * 1024;
 // Passed to a suspended thread to make it switch away for good (retire()).
 int kRetire;
 
+void run_reset_vector(void* reset) { reinterpret_cast<costar_image_reset_fn>(reset)(); }
+
 // A port that names a line there isn't has a bug that would corrupt the CPU.
 void check_irq(unsigned irq) {
   if (irq < COSTAR_IRQ_LINES) return;
@@ -143,16 +147,23 @@ void check_irq(unsigned irq) {
 }
 }  // namespace
 
-Cpu::Cpu(const Time& now) : now_(now) {}
+FiberCpu::FiberCpu(const std::optional<std::filesystem::path>& image, void* machine, const Time& now)
+    : Cpu(/*runs_ahead=*/false), image_file_(image), machine_(machine), now_(now) {}
 
-Cpu::~Cpu() { retire_all(); }
+// The threads run the image's code, and its destructors may still call
+// costar.h.
+FiberCpu::~FiberCpu() { power_off(); }
 
-void Cpu::boot(void (*entry)(void*), void* arg) {
-  running_ = create_thread(entry, arg, 0);
+void FiberCpu::power_on(Time) {
+  if (!image_file_) return;
+  image_written_ = std::filesystem::last_write_time(*image_file_);
+  image_.emplace(*image_file_);
+  image_->attach(host_table(), machine_);
+  running_ = create_thread(run_reset_vector, reinterpret_cast<void*>(image_->reset()), 0);
   state_ = State::Awake;
 }
 
-void Cpu::power_off() {
+void FiberCpu::power_off() {
   if (in_run_) std::abort();
   retire_all();
   threads_.clear();
@@ -170,9 +181,11 @@ void Cpu::power_off() {
   timers_.cancel_all();
   isr_ = nullptr;
   switch_context_ = nullptr;
+  symbols_.reset();
+  image_.reset();
 }
 
-Cpu::State Cpu::run() {
+Cpu::State FiberCpu::run(Time) {
   in_run_ = true;
   while (state_ == State::Awake) {
     void* fake_stack = nullptr;
@@ -205,13 +218,13 @@ Cpu::State Cpu::run() {
   return state_;
 }
 
-void Cpu::advance_to(Time now) {
+void FiberCpu::advance_to(Time now) {
   timers_.expire(now, pending_irqs_);
   if (state_ == State::Busy && busy_until_ <= now) state_ = State::Awake;
   wake_for_interrupts();
 }
 
-void Cpu::raise_irq(unsigned irq) {
+void FiberCpu::raise_irq(unsigned irq) {
   check_irq(irq);
   pending_irqs_.add(irq);
   wake_for_interrupts();
@@ -219,12 +232,12 @@ void Cpu::raise_irq(unsigned irq) {
 
 // A pending IRQ wakes a halted CPU even if it is masked (WFI), and a busy one
 // only if it can be delivered.
-void Cpu::wake_for_interrupts() {
+void FiberCpu::wake_for_interrupts() {
   if (pending_irqs_.empty()) return;
   if (state_ == State::Halted || (state_ == State::Busy && interruptible())) state_ = State::Awake;
 }
 
-Time Cpu::next_event() const {
+Time FiberCpu::next_event() const {
   switch (state_) {
     case State::Awake: return now_;
     case State::Exited: return kNever;
@@ -234,73 +247,93 @@ Time Cpu::next_event() const {
   return kNever;
 }
 
+std::vector<uint8_t> FiberCpu::save() {
+  if (!can_save()) throw_unsupported("snapshots");
+  return {};
+}
+
+void FiberCpu::restore(std::span<const uint8_t>) {
+  if (!can_save()) throw_unsupported("snapshots");
+}
+
+CpuMemory* FiberCpu::memory() {
+  if (!image_) return nullptr;
+  if (!symbols_) {
+    if (std::filesystem::last_write_time(*image_file_) != image_written_) {
+      throw std::runtime_error(image_file_->string() + " has changed since the machine was powered on");
+    }
+    symbols_.emplace(*image_file_, reinterpret_cast<const void*>(image_->reset()));
+  }
+  return &*symbols_;
+}
+
 // ── Called by firmware ──────────────────────────────────────────────────
 
-bool Cpu::break_in_call(std::string why) {
+bool FiberCpu::break_in_call(std::string why) {
   if (!in_call_) return false;
   pending_break_ = std::move(why);
   return true;
 }
 
-void Cpu::take_break() { debug_break(*std::exchange(pending_break_, std::nullopt)); }
+void FiberCpu::take_break() { debug_break(*std::exchange(pending_break_, std::nullopt)); }
 
-void Cpu::init(costar_isr_fn isr, void (*switch_context)()) {
+void FiberCpu::init(costar_isr_fn isr, void (*switch_context)()) {
   isr_ = isr;
   switch_context_ = switch_context;
 }
 
-void Cpu::halt() {
-  if (pending_irqs_.empty()) yield({Request::Halt});
+void FiberCpu::halt() {
+  if (pending_irqs_.empty()) yield(Request::Halt);
   deliver_interrupts();
 }
 
-void Cpu::poll(Time cost) {
+void FiberCpu::poll(Time cost) {
   if (!in_run_) return;  // on the host thread (an image's constructor or destructor)
   deliver_interrupts();
   Time left = cost;
   do {
     const Time from = now_;
-    yield({Request::Poll, nullptr, left});
+    yield(Request::Poll, nullptr, left);
     left -= now_ - from;
     deliver_interrupts();  // an ISR's own time, and other threads', isn't this one's work
   } while (left > 0);
 }
 
-void Cpu::stop() {
-  yield({Request::Exit});
+void FiberCpu::stop() {
+  yield(Request::Exit);
   std::abort();  // run() never resumes a stopped CPU.
 }
 
-unsigned Cpu::irq_lock() {
+unsigned FiberCpu::irq_lock() {
   const unsigned key = irqs_enabled_ ? COSTAR_IRQS_ENABLED : 0;
   irqs_enabled_ = false;
   return key;
 }
 
-void Cpu::irq_unlock(unsigned key) {
+void FiberCpu::irq_unlock(unsigned key) {
   irqs_enabled_ = key == COSTAR_IRQS_ENABLED;
   deliver_interrupts();
 }
 
-void Cpu::irq_pend(unsigned irq) {
+void FiberCpu::irq_pend(unsigned irq) {
   check_irq(irq);
   if (!in_run_) return;  // on the host thread (an image's destructor)
   pending_irqs_.add(irq);
   deliver_interrupts();
 }
 
-void Cpu::timer_set(unsigned irq, Time at) {
+void FiberCpu::timer_set(unsigned irq, Time at) {
   check_irq(irq);
   timers_.set(irq, at);
 }
 
-costar_thread Cpu::thread_new(void (*entry)(void*), void* arg, size_t stack_hint) {
+costar_thread FiberCpu::thread_new(void (*entry)(void*), void* arg, size_t stack_hint) {
   costar_thread created = nullptr;
   on_host_stack([&] { created = create_thread(entry, arg, stack_hint); });
   return created;
 }
 
-costar_thread Cpu::create_thread(void (*entry)(void*), void* arg, size_t stack_hint) {
+costar_thread FiberCpu::create_thread(void (*entry)(void*), void* arg, size_t stack_hint) {
   auto thread = std::make_unique<costar_thread_s>();
   thread->cpu = this;
   thread->entry = entry;
@@ -313,16 +346,16 @@ costar_thread Cpu::create_thread(void (*entry)(void*), void* arg, size_t stack_h
   paint(thread->base(), thread->top());
   thread->declared = stack_hint;
   thread->limit = limit;
-  thread->context = ctx::detail::make_fcontext(thread->stack.sp, thread->stack.size, &Cpu::thread_main);
+  thread->context = ctx::detail::make_fcontext(thread->stack.sp, thread->stack.size, &FiberCpu::thread_main);
   threads_.push_back(std::move(thread));
   return threads_.back().get();
 }
 
-void Cpu::thread_switch(costar_thread next) {
-  if (next != running_) yield({Request::Switch, next});
+void FiberCpu::thread_switch(costar_thread next) {
+  if (next != running_) yield(Request::Switch, next);
 }
 
-void Cpu::thread_free(costar_thread thread) {
+void FiberCpu::thread_free(costar_thread thread) {
   if (thread == running_) std::abort();
   auto it = std::ranges::find_if(threads_, [thread](const auto& t) { return t.get() == thread; });
   if (it == threads_.end()) std::abort();
@@ -334,20 +367,20 @@ void Cpu::thread_free(costar_thread thread) {
   if (overran) stop();
 }
 
-void Cpu::thread_describe(costar_thread thread, const char* name, size_t stack_size) {
+void FiberCpu::thread_describe(costar_thread thread, const char* name, size_t stack_size) {
   if (name != nullptr && *name != '\0') thread->name = name;
   if (stack_size == 0) return;
   thread->declared = stack_size;
   thread->limit = limit_for(thread, stack_size);
 }
 
-std::vector<ThreadStack> Cpu::stacks() const {
+std::vector<ThreadStack> FiberCpu::stacks() const {
   std::vector<ThreadStack> out;
   for (const auto& thread : threads_) out.push_back(stack_of(*thread));
   return out;
 }
 
-std::vector<ThreadStack> Cpu::scan_overruns() {
+std::vector<ThreadStack> FiberCpu::scan_overruns() {
   std::vector<ThreadStack> out;
   for (const auto& thread : threads_) {
     if (thread->limit == 0 || thread->overran || thread->used() <= thread->limit) continue;
@@ -359,7 +392,7 @@ std::vector<ThreadStack> Cpu::scan_overruns() {
 
 // ── Internals ───────────────────────────────────────────────────────────
 
-ThreadStack Cpu::stack_of(const costar_thread_s& thread) {
+ThreadStack FiberCpu::stack_of(const costar_thread_s& thread) {
   return {.name = thread.name.empty() ? "thread " + std::to_string(thread.index) : thread.name,
           .declared = thread.declared,
           .limit = thread.limit,
@@ -370,7 +403,7 @@ ThreadStack Cpu::stack_of(const costar_thread_s& thread) {
 // that is more than `thread`'s host stack holds with its canary (then only
 // the guard page catches an overrun).  For a thread not yet created
 // (nullptr), the stack will be made big enough.
-size_t Cpu::limit_for(const costar_thread_s* thread, size_t declared) const {
+size_t FiberCpu::limit_for(const costar_thread_s* thread, size_t declared) const {
   if (!stack_check_.enabled || declared == 0) return 0;
   const double bytes = std::ceil(static_cast<double>(declared) * stack_check_.allowance) +
                        static_cast<double>(stack_check_.extra);
@@ -380,7 +413,7 @@ size_t Cpu::limit_for(const costar_thread_s* thread, size_t declared) const {
   return limit;
 }
 
-void Cpu::check_canary(costar_thread thread) {
+void FiberCpu::check_canary(costar_thread thread) {
   if (thread->limit == 0 || thread->overran || overrun_) return;
   const char* canary = thread->top() - thread->limit;
   if (canary_intact(canary - kCanary)) return;
@@ -388,16 +421,16 @@ void Cpu::check_canary(costar_thread thread) {
   overrun_ = stack_of(*thread);
 }
 
-void Cpu::thread_stack(costar_thread thread, void** base, size_t* size) {
+void FiberCpu::thread_stack(costar_thread thread, void** base, size_t* size) {
   const size_t guard = ctx::stack_traits::page_size();  // the lowest page is the guard
   *base = static_cast<char*>(thread->stack.sp) - thread->stack.size + guard;
   *size = thread->stack.size - guard;
 }
 
 // First code to run on a new thread's stack.
-void Cpu::thread_main(ctx::detail::transfer_t from_run) {
+void FiberCpu::thread_main(ctx::detail::transfer_t from_run) {
   auto* self = static_cast<costar_thread>(from_run.data);
-  Cpu& cpu = *self->cpu;
+  FiberCpu& cpu = *self->cpu;
   finish_switch(nullptr, &cpu.host_stack_, &cpu.host_stack_size_);
   self->started = true;
   cpu.trampoline_ = from_run.fctx;
@@ -413,10 +446,12 @@ void Cpu::thread_main(ctx::detail::transfer_t from_run) {
 // Hand control from the running thread back to run(); returns when run()
 // resumes this thread.  errno belongs to the host thread, so each RTOS
 // thread keeps its own across switches, as it would with real TLS.
-void Cpu::yield(Request request) {
+void FiberCpu::yield(Request::Kind kind, costar_thread next, Time cost) {
   const int saved_errno = errno;
   costar_thread self = running_;
-  request_ = request;
+  request_.kind = kind;
+  request_.next = next;
+  request_.cost = cost;
   start_switch(&self->fake_stack, host_stack_, host_stack_size_);
   const ctx::detail::transfer_t back = ctx::detail::jump_fcontext(trampoline_, nullptr);
   const void* from_stack = nullptr;
@@ -435,7 +470,7 @@ void Cpu::yield(Request request) {
 // A retiring thread, never to run again: free its fake stack and go back to
 // retire().  yield()'s locals may live in that fake stack, so this frame of
 // its own reads none of them.
-void Cpu::retired(ctx::detail::fcontext_t to) {
+void FiberCpu::retired(ctx::detail::fcontext_t to) {
   retirer_ = to;
   start_switch(nullptr, retirer_stack_, retirer_stack_size_);
   ctx::detail::jump_fcontext(retirer_, nullptr);
@@ -445,7 +480,7 @@ void Cpu::retired(ctx::detail::fcontext_t to) {
 // From the host thread (power off, destruction) or from the running thread
 // (freeing another): switch into `thread` once, and it switches straight
 // back as if finished.
-void Cpu::retire([[maybe_unused]] costar_thread thread) {
+void FiberCpu::retire([[maybe_unused]] costar_thread thread) {
 #ifdef COSTAR_ASAN
   if (!thread->started || thread->finished) return;
   if (in_run_) {
@@ -463,13 +498,13 @@ void Cpu::retire([[maybe_unused]] costar_thread thread) {
 #endif
 }
 
-void Cpu::retire_all() {
+void FiberCpu::retire_all() {
   for (const auto& thread : threads_) retire(thread.get());
 }
 
 // An interrupt point: run the ISR for every pending IRQ, then let the port
 // switch threads if any ISR asked for it.
-void Cpu::deliver_interrupts() {
+void FiberCpu::deliver_interrupts() {
   if (pending_irqs_.empty() || !interruptible()) return;
 
   in_isr_ = true;

@@ -16,6 +16,7 @@
 #include "costar/scenario.hpp"
 #include "costar/time.hpp"
 #include "costar/trace.hpp"
+#include "costar/world.hpp"
 
 namespace costar {
 
@@ -26,6 +27,7 @@ struct SessionStatus {
   Time run_until = 0;
   size_t trace_length = 0;
   std::string error = {};  // why the simulation stopped, if it failed
+  bool at_symbol = false;  // stopped where run_to() asked, and still there
 };
 
 // What a session's world looks like at one instant.
@@ -44,6 +46,7 @@ struct MachineSnapshot {
   std::string cpu_state;  // "awake", "halted", "busy", "stopped" (by firmware) or "off" (powered off)
   std::vector<DeviceSnapshot> devices;
   std::vector<ThreadStack> threads = {};  // live threads, in creation order, with their stack use
+  std::optional<std::string> failure = {};  // why costar couldn't go on with its firmware
 };
 
 struct Snapshot {
@@ -89,8 +92,15 @@ class Session {
   // records a matching trace record, so a client sees it at a point that
   // doesn't depend on wall-clock timing.  A matching record from a host
   // bridge (a frame arriving, in real time) stops it at once, at that
-  // record's instant.
+  // record's instant.  With target binaries, whose instructions are not
+  // steps, it stops at the end of the quantum (World::set_quantum()) that has
+  // the record.
   SessionStatus run(Time until, bool realtime = false, std::optional<TraceMatch> stop_on = std::nullopt);
+  // Run until `machine` is about to execute `symbol` (or an address,
+  // "0x8000100"), or until `until`; status().at_symbol then tells which.
+  // Only for a machine that runs a target binary.  Running again from there
+  // goes on past it.
+  SessionStatus run_to(uint32_t machine, const std::string& symbol, Time until = kNever);
   // Ready once the session isn't running: at once if it isn't now, or else
   // when the run stops (at its target, paused, out of things to happen,
   // failed, or at its `stop_on` record), with the status then.  Its trace is
@@ -99,11 +109,18 @@ class Session {
   SessionStatus pause();
   // Apply an input at `input.at`, or now if that is in the past.
   SessionStatus input(Input input);
+  // A variable of a machine's firmware as it is now: `size` bytes (0: all of
+  // it) at `offset` in the symbol `name`, or at an address ("0x20000000").
+  // To change one, input() a WriteVariable.
+  Frame read_variable(uint32_t machine, const std::string& name, uint64_t offset = 0, size_t size = 0);
   // Rebuild and replay to `time`.  Recorded inputs after `time` are dropped.
-  // Replay queues each input after as many world steps as had run when it
-  // was submitted, so it lands in the same place among the world's own
-  // events as it did the first time.  Sessions with host bridges can't
-  // seek: host traffic is not recorded.
+  // Replay queues each input at the point of the run (World::position()) it
+  // was submitted at, so it lands in the same place among the world's own
+  // events as it did the first time.  If everything in the world can be saved
+  // (target binaries and passive machines; not images built for the host),
+  // the replay starts from the last keyframe before `time`, with the same
+  // result.  Sessions with host bridges can't seek: host traffic is not
+  // recorded.
   SessionStatus seek(Time time);
   // A new, paused session with this one's scenario and history, at this
   // one's exact point in the run (its time and step): a branch to try
@@ -132,6 +149,8 @@ class Session {
  private:
   struct State;
   struct RecordedInput;
+  struct Keyframe;
+  struct History;
   using Command = std::function<void(State&)>;
 
   // Run `f` on the session's thread and return its result.
@@ -139,11 +158,11 @@ class Session {
   auto call(F f) -> decltype(f(std::declval<State&>()));
 
   void loop(std::promise<void> built);
-  // Make `inputs` the history, replayed up to `time`: through everything
-  // due by then, or, given `steps`, through exactly that many steps and no
-  // further.  On failure, nothing changes.
-  void replay(State& state, std::vector<RecordedInput> inputs, Time time,
-              std::optional<uint64_t> steps = std::nullopt);
+  // Make `history` the session's, replayed from its last keyframe.  Then run
+  // through everything due by `time`, or exactly to `position` if given.  On
+  // failure, nothing changes.
+  void replay(State& state, History history, Time time, std::optional<Position> position = std::nullopt);
+  static void keep_keyframe(State& state);
   std::chrono::nanoseconds run_slice(State& state);
   void publish(const State& state);
   // If the session isn't running, answer stopped() callers.

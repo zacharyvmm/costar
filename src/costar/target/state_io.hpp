@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -11,6 +12,12 @@
 #include <vector>
 
 namespace costar::target {
+
+// Outside the class, where GCC before 14 doesn't take a partial specialization.
+template <class T>
+inline constexpr bool kIsOptional = false;
+template <class T>
+inline constexpr bool kIsOptional<std::optional<T>> = true;
 
 // Saves or restores the state of a core or peripheral.  Each names its fields
 // once, in one function that serves both directions:
@@ -38,8 +45,11 @@ class StateIo {
   void raw(void* data, size_t size) {
     if (size == 0) return;
     if (!restoring_) {
-      const auto* from = static_cast<const uint8_t*>(data);
-      bytes_.insert(bytes_.end(), from, from + size);
+      // Not insert(), which copies byte by byte in unoptimized builds.
+      const size_t end = bytes_.size();
+      if (bytes_.capacity() < end + size) bytes_.reserve(2 * (end + size));
+      bytes_.resize(end + size);
+      std::memcpy(bytes_.data() + end, data, size);
       return;
     }
     if (size > saved_.size()) throw std::runtime_error("snapshot: too short for this board");
@@ -48,6 +58,11 @@ class StateIo {
   }
 
  private:
+  // Items that a vector saves and restores all at once.
+  template <class T>
+  static constexpr bool kCopied =
+      std::is_trivially_copyable_v<T> && !std::is_pointer_v<T> && !std::is_same_v<T, bool> && !kIsOptional<T>;
+
   template <class T>
   void field(T& value) {
     static_assert(std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>, "name the fields of this type one by one");
@@ -64,11 +79,37 @@ class StateIo {
   void field(std::string& text) { sequence(text); }
   template <class T>
   void field(std::vector<T>& items) {
-    sequence(items);
+    if constexpr (kCopied<T>) {
+      uint64_t count = items.size();
+      field(count);
+      if (restoring_) items.resize(count);
+      raw(items.data(), items.size() * sizeof(T));
+    } else {
+      sequence(items);
+    }
   }
   template <class T>
   void field(std::deque<T>& items) {
     sequence(items);
+  }
+  template <class Key, class Value>
+  void field(std::map<Key, Value>& items) {
+    uint64_t count = items.size();
+    field(count);
+    if (!restoring_) {
+      for (auto& [key, value] : items) {
+        Key saved_key = key;
+        field(saved_key);
+        field(value);
+      }
+      return;
+    }
+    items.clear();
+    for (uint64_t i = 0; i < count; ++i) {
+      Key key{};
+      field(key);
+      field(items[key]);
+    }
   }
   template <class Items>
   void sequence(Items& items) {

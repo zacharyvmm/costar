@@ -1,17 +1,24 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "costar/devices.hpp"
 #include "costar/events.hpp"
 #include "costar/host.hpp"
+#include "costar/lookahead.hpp"
 #include "costar/machine.hpp"
 #include "costar/models.hpp"
+#include "costar/next_events.hpp"
 #include "costar/plant.hpp"
+#include "costar/target/state_io.hpp"
 #include "costar/time.hpp"
 #include "costar/trace.hpp"
 #include "costar/wires.hpp"
@@ -26,8 +33,26 @@ struct Stall {
   bool operator==(const Stall&) const = default;
 };
 
+// How finely machines that run ahead see each other over wires that take no
+// time (World::set_quantum()).
+constexpr Time kDefaultQuantum = microseconds(1);
+
+// An exact point in a run: the same one however the run was sliced.
+struct Position {
+  uint64_t steps = 0;
+  Time now = 0;
+  Time ahead_to = 0;  // machines that run ahead have executed everything before this
+
+  bool operator==(const Position&) const = default;
+};
+
 // Machines, the wires between them, and the plant around them, sharing one
 // virtual clock.
+//
+// Some machines run firmware at the world's instants, others ahead of them
+// (see Cpu).  The world lets one run ahead to its horizon: the earliest time
+// that anything outside it could reach it.  So nothing ever happens in a
+// machine's past, and no result depends on how far ahead a machine ran.
 class World {
  public:
   World() = default;
@@ -35,25 +60,40 @@ class World {
   World& operator=(const World&) = delete;
 
   // ── Building ────────────────────────────────────────────────────────
+  // A machine that runs an image built for the host.
   Machine& add_machine(const std::filesystem::path& image, const std::vector<DeviceSpec>& devices = {});
+  // A machine that runs a target binary on a board, whose devices it has.
+  Machine& add_machine(const std::filesystem::path& firmware, target::TargetSpec target);
   // A machine with devices but no firmware: an endpoint the host drives.
   Machine& add_passive_machine(const std::vector<DeviceSpec>& devices);
   void connect(Wire wire);
   // Answer the frames that arrive on `endpoint`, a channel, with `model`
-  // (a device model; see models.hpp).  One model per endpoint.
+  // (a device model; see models.hpp).  One model per endpoint.  Neither the
+  // endpoint nor what the model touches may be on a machine that runs ahead:
+  // put the model on a passive one, and wire that to it.
   void add_model(Endpoint endpoint, std::unique_ptr<Model> model);
   // Step `plant` now and then every `period`.
   void add_plant(std::unique_ptr<Plant> plant, Time period);
   // Run a host action at `at` (for example, inject a frame or set a sensor).
-  void at(Time when, EventQueue::Action action);
+  // It may act on any machine.
+  void at(Time when, std::function<void()> action);
+  // The same, but `action` acts only on `machine`: the others needn't wait
+  // for it.
+  void at(Time when, uint32_t machine, std::function<void()> action);
   // Connect a channel to the real host.  Not deterministic: see run_realtime().
   void bridge(Endpoint endpoint, std::unique_ptr<HostLink> link);
   // Firmware calls at one instant before a machine stops as stalled (see
   // kDefaultStallLimit); 0 never stops one.  For every machine, now and later.
   void set_stall_limit(uint64_t limit);
-  // How much stack each thread may use (see StackCheck).  For every machine,
-  // now and later; Machine::set_stack_check overrides it for one.
+  // How much stack each thread may use (see StackCheck).  For every machine
+  // whose image was built for the host, now and later;
+  // Machine::set_stack_check overrides it for one.
   void set_stack_check(const StackCheck& check);
+  // A frame on a wire with no latency and no transmission time reaches a
+  // machine that runs ahead at the next multiple of `quantum`, not at once:
+  // the sender would otherwise have to be waited for after every
+  // instruction.  Machines that don't run ahead still get it at once.
+  void set_quantum(Time quantum);
   // Called with each trace record as it is recorded (streaming output, say).
   void on_record(Trace::Sink sink) { trace_.set_sink(std::move(sink)); }
 
@@ -65,14 +105,23 @@ class World {
   // Run every event up to `until`, leaving time at the last one.
   void run_events_until(Time until);
   // Steps taken so far.  A step handles everything due at one instant (host
-  // events, then models, then CPUs, then routing); the sequence of steps is the same
-  // however a run is sliced, so a step count marks an exact point in it.
+  // events, then models, then CPUs, then routing); the sequence of steps is
+  // the same however a run is sliced.  Executing machines ahead takes none.
   uint64_t steps() const { return steps_; }
   // Take steps until `count` have been taken.
   void run_steps(uint64_t count);
   // Let time pass to `until` without running anything: events due at
   // `until` stay pending.  Throws if anything is due before then.
   void idle_until(Time until);
+  // Where the run is, and running to such a point, in a world built the same
+  // way and given the same inputs at the same points.
+  Position position() const { return {steps_, now_, ahead_to_}; }
+  void run_to(const Position& position);
+  // Run until `machine` is about to execute the instruction at `address`:
+  // true, with every machine that runs ahead stopped at that time.  False:
+  // that didn't happen by `until`, where time now is.  Throws if the machine
+  // can't stop there (an image built for the host).
+  bool run_to_breakpoint(uint32_t machine, uint64_t address, Time until);
   // When the next event is due (nullopt: nothing will ever happen).
   std::optional<Time> next_event_time() const;
   // Run until `until`, keeping virtual time in step with wall-clock time and
@@ -87,35 +136,115 @@ class World {
   bool quiescent() const { return !next_event_time().has_value(); }
   size_t machine_count() const { return machines_.size(); }
   Machine& machine(uint32_t id) { return *machines_.at(id); }
+  // Whether any machine runs ahead.
+  bool runs_ahead() const { return !ahead_.empty(); }
+  // The last instant of the quantum that `at` is in.
+  Time quantum_end(Time at) const { return next_quantum(at) - 1; }
   const Trace& trace() const { return trace_; }
   // Every time a machine was stopped as stalled, in time order.
   std::vector<Stall> stalls() const;
   // Every thread that overran its stack, in time order.
   std::vector<StackOverrun> stack_overruns() const;
+  // Every machine costar couldn't go on with, in time order.
+  std::vector<CpuFailure> failures() const;
   // Machine::check_stacks() for every machine: at the end of a run, say.
   void check_stacks();
   // Each bridged channel, and where the host can reach its link (if it listens).
   std::vector<std::pair<Endpoint, std::string>> bridge_addresses() const;
 
- private:
-  void fire_events_at(Time now);
-  void run_models();
-  void run_awake_machines();
-  void route_outputs(Time now);
-  void step_plant(Plant& plant, Time period, Time at);
+  // ── Snapshots ───────────────────────────────────────────────────────
+  // Between runs.  Only if every machine, model and plant can (an image
+  // built for the host can't), no channel is bridged, and no host action has
+  // scheduled another.
+  bool can_save() const;
+  // The world but for its trace: a part for the world itself and one for
+  // each machine.
+  using Saved = std::vector<std::vector<uint8_t>>;
+  Saved save();
+  // Go to a saved point, in a world built the same way and given the same
+  // inputs (at()) in the same order, that hasn't run yet.  An action that
+  // was skipped (skip_action()) is dropped from what is left to happen.
+  // `before` is the trace until that point.
+  void restore(const Saved& saved, std::vector<TraceRecord> before);
+  // Leave out one at(), so that those after it are still the same ones.
+  void skip_action() { ++actions_; }
 
+ private:
+  struct RunningPlant {
+    std::unique_ptr<Plant> plant;
+    Time period;
+  };
+
+  Machine& add(const std::optional<std::filesystem::path>& image, const std::vector<DeviceSpec>& devices,
+               std::optional<target::TargetSpec> target);
+
+  // Do everything that starts before `limit`, in at most `count` steps.
+  // Returns the limit, or the time run_to_breakpoint()'s machine stopped at.
+  Time advance(Time limit, uint64_t count = ~uint64_t{0});
+  // Whether the world itself has something to do at `at`, the time of the next
+  // event, before machines that run ahead go on from there.
+  bool instant_due(Time at) const;
+  bool step_due(Time at) const;
+  void take_step(Time at);
   void step(Time at);
+  void run_due_events();
+  void catch_up(uint32_t machine);
+  void run_models();
+  void step_ahead(Time at);
+  void route_outputs(Machine& sender);
+  // Let machines that run ahead do so, as far as nothing can reach them.
+  // `limit`: as advance()'s.
+  void run_ahead(Time at, Time& limit);
+
+  // When a frame sent at `sent` over a wire that takes no time reaches a
+  // machine that runs ahead.
+  Time next_quantum(Time sent) const;
+  Time horizon_of(uint32_t machine, Time at, Time limit);
+  // The first time that `machine` might do something to others.
+  Time next_act(uint32_t machine) const;
+  // Look up again when the machines that were touched have something to do.
+  void settle() const {
+    if (!touched_.empty()) settle_touched();
+  }
+  void settle_touched() const;
+  // Whether so many machines' times change at once that rebuilding a
+  // NextEvents is faster than setting each.
+  bool many_of(size_t changed) const { return changed > machines_.size() / 8 && machines_.size() > 1; }
+  void changed_wiring() { influences_.assign(machines_.size(), std::nullopt); }
+  void state(target::StateIo& io);
 
   Time now_ = 0;
   uint64_t steps_ = 0;
+  Time ahead_to_ = 0;
+  Time quantum_ = kDefaultQuantum;
   uint64_t stall_limit_ = kDefaultStallLimit;
   StackCheck stack_check_;
   Trace trace_;
   EventQueue events_;
+  uint64_t actions_ = 0;       // scheduled so far
+  bool in_step_ = false;
+  bool actions_nest_ = false;  // one scheduled another
   std::vector<Wire> wires_;
+  std::vector<std::vector<size_t>> wires_on_;  // each machine's
   std::vector<std::pair<Endpoint, std::unique_ptr<HostLink>>> bridges_;
-  std::vector<std::unique_ptr<Plant>> plants_;
+  std::vector<RunningPlant> plants_;
   std::vector<std::pair<Endpoint, std::unique_ptr<Model>>> models_;
+
+  // When machines next have something to do.  Machines report what is done to
+  // them in `touched_`, and settle() brings the rest up to date.
+  mutable Touched touched_;
+  mutable NextEvents instants_;    // those that don't run ahead: 0 if a frame waits to be routed or answered
+  mutable NextEvents ahead_times_;  // those that do: when they next execute something
+  mutable NextEvents ahead_sends_;  // and when the first of their frames to route was sent
+  mutable std::set<size_t> models_waiting_;  // models with a frame to answer
+  std::vector<std::vector<size_t>> models_on_;  // each machine's
+  std::vector<uint32_t> ahead_;    // machines that run ahead
+  std::vector<uint32_t> active_;   // machines that take part in the current step
+  std::vector<uint32_t> senders_;  // those of them that sent something
+  std::vector<std::optional<std::vector<Influence>>> influences_;  // on each machine; found when needed
+  std::vector<std::pair<uint32_t, uint32_t>> touches_;  // a model on the first acts on the second
+  std::optional<uint32_t> leader_;  // the machine run_to_breakpoint() stops
+
   std::vector<std::unique_ptr<Machine>> machines_;  // Last: destroyed first.
 };
 

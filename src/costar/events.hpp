@@ -1,37 +1,70 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
-#include <optional>
 #include <queue>
+#include <variant>
 #include <vector>
 
 #include "costar/time.hpp"
+#include "costar/wires.hpp"
 
 namespace costar {
 
-// Host-side actions at virtual times: wire deliveries, plant steps, scenario
-// injections.  Events at the same time run in the order they were scheduled.
+inline constexpr uint32_t kEveryMachine = ~0u;
+
+// Something the world does at a virtual time.
+struct HostEvent {
+  // A scenario injection, say.  Actions are numbered in the order they were
+  // scheduled: a world built again gives each the same number.
+  struct Action {
+    std::function<void()> run;
+    uint64_t number;
+  };
+  struct PlantStep {
+    uint32_t plant;
+  };
+  using What = std::variant<Action, Delivery, PlantStep>;
+
+  Time at;
+  uint64_t sequence;
+  uint32_t machine;  // the only one it touches, or kEveryMachine
+  What what;
+};
+
+// The world's events.  Events at the same time run in the order they were
+// scheduled.
 class EventQueue {
  public:
-  using Action = std::function<void()>;
+  void schedule(Time at, uint32_t machine, HostEvent::What what);
+  // kNever: none.
+  Time next_time() const { return heap_.empty() ? kNever : heap_.front().at; }
+  HostEvent take_next();
 
-  void schedule(Time at, Action action);
-  std::optional<Time> next_time() const;
-  // Run every event due at or before `now`, including ones they schedule.
-  void run_due(Time now);
+  // From now on, also know when the next event for each of `machines` is.
+  void track(size_t machines);
+  // The next event for `machine` alone, and the next for all of them.  Only
+  // when tracked.
+  Time next_for(uint32_t machine) const { return earliest(times_[machine + 1]); }
+  Time next_for_every() const { return earliest(times_[0]); }
+
+  // For snapshots: what is waiting, in no particular order, and the reverse.
+  const std::vector<HostEvent>& waiting() const { return heap_; }
+  uint64_t next_sequence() const { return next_sequence_; }
+  void restore(std::vector<HostEvent> events, uint64_t next_sequence);
 
  private:
-  struct Event {
-    Time at;
-    uint64_t sequence;
-    Action action;
-    bool operator>(const Event& other) const {
-      return at != other.at ? at > other.at : sequence > other.sequence;
-    }
-  };
+  using Times = std::priority_queue<Time, std::vector<Time>, std::greater<>>;
 
-  std::priority_queue<Event, std::vector<Event>, std::greater<>> queue_;
+  static bool later(const HostEvent& a, const HostEvent& b) {
+    return a.at != b.at ? a.at > b.at : a.sequence > b.sequence;
+  }
+  static Time earliest(const Times& times) { return times.empty() ? kNever : times.top(); }
+  Times& times_of(uint32_t machine) { return times_[machine == kEveryMachine ? 0 : machine + 1]; }
+
+  std::vector<HostEvent> heap_;
   uint64_t next_sequence_ = 0;
+  std::vector<Times> times_;  // of the events for every machine, then for each; empty: not tracked
 };
 
 }  // namespace costar

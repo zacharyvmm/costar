@@ -41,13 +41,15 @@ add_library(costar
   src/costar/cli.cpp
   src/costar/cli_report.cpp
   src/costar/cli_run.cpp
-  src/costar/cpu.cpp
   src/costar/debug.cpp
   src/costar/devices.cpp
   src/costar/diff.cpp
   src/costar/events.cpp
+  src/costar/fiber_cpu.cpp
   src/costar/host.cpp
   src/costar/image.cpp
+  src/costar/image_symbols.cpp
+  src/costar/lookahead.cpp
   src/costar/machine.cpp
   src/costar/models.cpp
   src/costar/scenario.cpp
@@ -74,6 +76,7 @@ add_library(costar
   src/costar/target/riscv/sifive.cpp
   src/costar/target/riscv/uart.cpp
   src/costar/target/system.cpp
+  src/costar/target/target_cpu.cpp
   src/costar/trace.cpp
   src/costar/wires.cpp
   src/costar/world.cpp)
@@ -105,9 +108,10 @@ target_compile_features(costar PUBLIC cxx_std_20)
 target_compile_options(costar PRIVATE -Wall -Wextra)
 # Debug information for the engine's types (World, Machine, Cpu, threads)
 # in every build, for tools/gdb/costar.py: debug.cpp describes them, and
-# cpu.cpp the thread struct it defines.  It changes no code.  Clang leaves
-# out types it expects other files to describe, unless told not to.
-set_source_files_properties(src/costar/debug.cpp src/costar/cpu.cpp
+# fiber_cpu.cpp the classes it defines or has the vtables of.  It changes no
+# code.  Clang leaves out types it expects other files to describe, unless told
+# not to.
+set_source_files_properties(src/costar/debug.cpp src/costar/fiber_cpu.cpp
   PROPERTIES COMPILE_OPTIONS "-g;$<$<CXX_COMPILER_ID:Clang,AppleClang>:-fstandalone-debug>")
 costar_optimize_by_default(costar -O3)  # as in a Release build
 # Target arithmetic is defined operation by operation: the host's compiler must

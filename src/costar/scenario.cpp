@@ -8,12 +8,16 @@
 #include <limits>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
 #include <toml++/toml.hpp>
 
 #include "costar.h"
+#if __has_include("costar/target/board_file.hpp")
+#include "costar/target/board_file.hpp"
+#endif
 #include "costar/world.hpp"
 
 namespace costar {
@@ -30,8 +34,13 @@ constexpr uint64_t kMaxSweepValues = 1'000'000;
 // Machines are parsed first so that wires and inputs can refer to them.
 class Parser {
  public:
-  Parser(const fs::path& source, const std::vector<fs::path>& image_dirs, bool check_sweeps = true)
-      : source_(source), dir_(source.parent_path()), image_dirs_(image_dirs), check_sweeps_(check_sweeps) {}
+  Parser(const fs::path& source, const std::vector<fs::path>& image_dirs, const BoardSource& boards,
+         bool check_sweeps = true)
+      : source_(source),
+        dir_(source.parent_path()),
+        image_dirs_(image_dirs),
+        boards_(boards),
+        check_sweeps_(check_sweeps) {}
 
   Scenario parse(std::string_view text, const std::vector<Override>& overrides) {
     toml::table root;
@@ -48,13 +57,16 @@ class Parser {
   Scenario parse(const toml::table& root) {
     const std::string top = "the scenario";
     allow_keys(root, top, {"name", "duration_ms", "duration_us", "duration_ns", "machine", "wire", "model", "input",
-                           "plant", "bridge", "expect", "stall_limit", "stack_check", "sweep", "max_runs"});
+                           "plant", "bridge", "expect", "stall_limit", "stack_check", "sweep", "max_runs", "quantum_ms",
+                           "quantum_us", "quantum_ns"});
     scenario_.name = optional_string(root, "name", top).value_or(source_.stem().string());
     scenario_.file = source_;
     scenario_.duration = time(root, "duration", top);
     if (const auto limit = optional_integer(root, "stall_limit", top, 0, std::numeric_limits<int64_t>::max())) {
       scenario_.stall_limit = static_cast<uint64_t>(*limit);
     }
+    scenario_.quantum = time(root, "quantum", top);
+    if (scenario_.quantum == 0) fail("the quantum must be positive");
     if (const toml::node* check = root.get("stack_check")) scenario_.stack_check = stack_check(*check, {}, top);
     for_each_table(root, "machine", [&](const toml::table& t) { scenario_.machines.push_back(machine(t)); });
     for_each_table(root, "wire", [&](const toml::table& t) { scenario_.wires.push_back(wire(t)); });
@@ -261,11 +273,16 @@ class Parser {
   MachineSpec machine(const toml::table& t) const {
     MachineSpec spec{.name = required_string(t, "name", "a machine")};
     const std::string what = "machine '" + spec.name + "'";
-    allow_keys(t, what, {"name", "image", "devices", "stack_check", "cpu"});
+    allow_keys(t, what, {"name", "image", "board", "devices", "stack_check", "cpu"});
     for (const MachineSpec& other : scenario_.machines) {
       if (other.name == spec.name) fail("two machines are named '" + spec.name + "'");
     }
     if (const auto image = optional_string(t, "image", what)) spec.image = find_image(*image, what);
+    if (spec.image && target::is_target_elf(*spec.image)) return target_machine(t, std::move(spec), what);
+    if (t.contains("board")) {
+      fail(what + ": a board goes with a target binary (an ELF for Arm or RISC-V)" +
+           (spec.image ? ", which " + spec.image->string() + " is not" : ""));
+    }
     if (const toml::node* check = t.get("stack_check")) {
       if (!spec.image) fail(what + ": stack_check needs an image (a passive machine has no threads)");
       spec.stack_check = stack_check(*check, scenario_.stack_check.value_or(StackCheck{}), what);
@@ -284,19 +301,69 @@ class Parser {
       }
       spec.block_ps = static_cast<uint64_t>(std::llround(*value * 1000));
     }
-    if (const toml::node* devices = t.get("devices")) {
-      if (!devices->is_array()) fail(what + ": devices must be an array of tables");
-      for (const toml::node& node : *devices->as_array()) {
-        if (!node.is_table()) fail(what + ": each device must be a table");
-        spec.devices.push_back(device(*node.as_table(), what));
-        for (size_t i = 0; i + 1 < spec.devices.size(); ++i) {
-          if (spec.devices[i].name == spec.devices.back().name) {
-            fail(what + ": two devices are named '" + spec.devices.back().name + "'");
-          }
-        }
-      }
-    }
+    for_each_device(t, what, [&](const toml::table& d) { spec.devices.push_back(device(d, what)); });
+    check_device_names(spec, what);
     return spec;
+  }
+
+  // A machine whose image is a target binary: its devices are its board's, and
+  // `devices` can give them other names:
+  //   devices = [{ name = "console", board_device = "usart2" }]
+  MachineSpec target_machine(const toml::table& t, MachineSpec spec, const std::string& what) const {
+    for (const char* key : {"stack_check", "cpu"}) {
+      if (t.contains(key)) fail(what + ": " + key + " is for images built for the host, and this is a target binary");
+    }
+    const auto board = optional_string(t, "board", what);
+    if (!board) {
+      fail(what + ": " + spec.image->filename().string() +
+           " is a target binary, so it needs a board = \"<name, or a file.toml>\"");
+    }
+    target::TargetSpec target{.board = load_board(*board, what), .types = boards_.types};
+    for_each_device(t, what, [&](const toml::table& device) {
+      const std::string name = required_string(device, "name", what + ": a device");
+      const std::string named = what + ", device '" + name + "'";
+      allow_keys(device, named, {"name", "board_device"});
+      const std::string original = required_string(device, "board_device", named + " (its board has the devices)");
+      if (!target.device_names.emplace(original, name).second) fail(named + ": " + original + " has a name already");
+    });
+    try {
+      spec.devices = target::devices_of(target);
+    } catch (const std::exception& error) {
+      fail(what + ": " + error.what());
+    }
+    check_device_names(spec, what);
+    spec.target = std::move(target);
+    return spec;
+  }
+
+  target::BoardSpec load_board(const std::string& board, const std::string& what) const {
+    std::error_code error;
+    const fs::path beside = dir_ / board;
+    std::vector<fs::path> dirs{dir_};
+    dirs.insert(dirs.end(), image_dirs_.begin(), image_dirs_.end());
+    try {
+      return boards_.load(fs::is_regular_file(beside, error) ? beside.string() : board, dirs);
+    } catch (const std::exception& failure) {
+      fail(what + ": board '" + board + "': " + failure.what());
+    }
+  }
+
+  template <class F>
+  void for_each_device(const toml::table& t, const std::string& machine, F&& f) const {
+    const toml::node* devices = t.get("devices");
+    if (devices == nullptr) return;
+    if (!devices->is_array()) fail(machine + ": devices must be an array of tables");
+    for (const toml::node& node : *devices->as_array()) {
+      if (!node.is_table()) fail(machine + ": each device must be a table");
+      f(*node.as_table());
+    }
+  }
+
+  void check_device_names(const MachineSpec& spec, const std::string& what) const {
+    std::set<std::string_view> names;
+    for (const DeviceSpec& device : spec.devices) {
+      if (!names.insert(device.name).second) fail(what + ": two devices are named '" + device.name + "'");
+    }
   }
 
   DeviceSpec device(const toml::table& t, const std::string& machine) const {
@@ -482,7 +549,7 @@ class Parser {
   Input input(const toml::table& t) const {
     const std::string what = "input " + std::to_string(scenario_.inputs.size() + 1);
     allow_keys(t, what, {"at_ms", "at_us", "at_ns", "target", "deliver", "deliver_hex", "send", "send_hex", "write",
-                         "write_hex", "offset", "register", "value", "power"});
+                         "write_hex", "offset", "register", "value", "power", "symbol"});
     const std::string target = required_string(t, "target", what);
     Input in{.kind = Input::Kind::Deliver, .at = time(t, "at", what).value_or(0), .target = {}};
     int kinds = 0;
@@ -517,6 +584,17 @@ class Parser {
       if (target.find('.') != std::string::npos) fail(what + ": a power input's target is a machine, not a device");
       if (t.contains("offset")) fail(what + ": offset goes with write");
       in.target = {machine_id(target, what), ""};
+      return in;
+    }
+
+    if (const auto symbol = optional_string(t, "symbol", what)) {
+      if (in.kind != Input::Kind::WriteMemory) fail(what + ": symbol goes with write");
+      if (target.find('.') != std::string::npos) fail(what + ": a symbol's target is a machine, not a device");
+      in.kind = Input::Kind::WriteVariable;
+      in.target = {machine_id(target, what), ""};
+      in.symbol = *symbol;
+      in.offset = static_cast<uint32_t>(optional_integer(t, "offset", what, 0, UINT32_MAX).value_or(0));
+      if (!scenario_.machines[in.target.machine].image) fail(what + ": '" + target + "' has no firmware");
       return in;
     }
 
@@ -822,7 +900,7 @@ class Parser {
         toml::table copy = root;
         const Override o{scenario_.sweeps[i].key, value};
         try {
-          Parser parser(source_, image_dirs_, false);
+          Parser parser(source_, image_dirs_, boards_, false);
           parser.set(copy, o);
           parser.parse(copy);
         } catch (const std::runtime_error& error) {
@@ -863,6 +941,7 @@ class Parser {
   fs::path source_;
   fs::path dir_;
   std::vector<fs::path> image_dirs_;
+  const BoardSource& boards_;
   bool check_sweeps_;
   Scenario scenario_;
 };
@@ -874,6 +953,7 @@ void apply(Machine& machine, const Input& input) {
     case Input::Kind::Send: machine.send(device, input.data); break;
     case Input::Kind::SetRegister: machine.set_register(device, input.reg, input.value); break;
     case Input::Kind::WriteMemory: machine.write_memory(device, input.offset, input.data); break;
+    case Input::Kind::WriteVariable: machine.write_variable(input.symbol, input.offset, input.data); break;
     case Input::Kind::Power:
       if (input.power != Input::Power::On) machine.power_off();
       if (input.power != Input::Power::Off) machine.power_on();
@@ -909,9 +989,23 @@ Override parse_override(std::string_view text) {
   return {std::string(text.substr(0, equals)), std::string(text.substr(equals + 1))};
 }
 
+const BoardSource& board_files() {
+  static const BoardSource files{
+      .load = [](const std::string& name, const std::vector<fs::path>& dirs) -> target::BoardSpec {
+#if __has_include("costar/target/board_file.hpp")
+        return target::load_board(target::find_board(name, dirs));
+#else
+        (void)name, (void)dirs;
+        throw std::runtime_error("this costar can't read board files");
+#endif
+      },
+      .types = &target::catalog()};
+  return files;
+}
+
 Scenario parse_scenario(std::string_view text, const fs::path& source, const std::vector<fs::path>& image_dirs,
-                        const std::vector<Override>& overrides) {
-  return Parser(source, image_dirs).parse(text, overrides);
+                        const std::vector<Override>& overrides, const BoardSource& boards) {
+  return Parser(source, image_dirs, boards).parse(text, overrides);
 }
 
 std::vector<std::vector<Override>> sweep_combinations(const Scenario& scenario) {
@@ -940,7 +1034,7 @@ Scenario load_scenario(const fs::path& file, const std::vector<fs::path>& image_
 }
 
 void schedule_input(World& world, const Input& input) {
-  world.at(input.at, [&world, input] { apply(world.machine(input.target.machine), input); });
+  world.at(input.at, input.target.machine, [&world, input] { apply(world.machine(input.target.machine), input); });
 }
 
 std::vector<std::string> check_expectations(const Scenario& scenario, const Trace& trace) {
@@ -962,9 +1056,11 @@ std::vector<std::string> check_expectations(const Scenario& scenario, const Trac
 void build_world(const Scenario& scenario, World& world, const PlantFactories& plants) {
   if (scenario.stall_limit) world.set_stall_limit(*scenario.stall_limit);
   if (scenario.stack_check) world.set_stack_check(*scenario.stack_check);
+  if (scenario.quantum) world.set_quantum(*scenario.quantum);
   for (const MachineSpec& machine : scenario.machines) {
-    Machine& added =
-        machine.image ? world.add_machine(*machine.image, machine.devices) : world.add_passive_machine(machine.devices);
+    Machine& added = !machine.image   ? world.add_passive_machine(machine.devices)
+                     : machine.target ? world.add_machine(*machine.image, *machine.target)
+                                      : world.add_machine(*machine.image, machine.devices);
     added.set_name(machine.name);
     if (machine.stack_check) added.set_stack_check(*machine.stack_check);
     if (machine.block_ps) added.set_block_ps(*machine.block_ps);

@@ -13,6 +13,7 @@
 
 #include "costar/world.hpp"
 #include "costar_grpc/server.hpp"
+#include "target/toy.hpp"
 
 namespace v1 = costar::v1;
 
@@ -31,7 +32,8 @@ struct Fixture {
   std::unique_ptr<grpc::Server> server;
   std::unique_ptr<v1::Costar::Stub> client;
 
-  explicit Fixture(costar::PlantFactories plants = {}) : service(costar::grpc_server::make_service(std::move(plants))) {
+  explicit Fixture(costar::PlantFactories plants = {}, const costar::BoardSource& boards = costar::board_files())
+      : service(costar::grpc_server::make_service(std::move(plants), boards)) {
     int port = 0;
     grpc::ServerBuilder builder;
     builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
@@ -43,9 +45,12 @@ struct Fixture {
   ~Fixture() { server->Shutdown(); }
 
   v1::SessionStatus create(const std::string& scenario_file) {
+    return create_from(read_file(std::string(SCENARIO_DIR) + "/" + scenario_file), scenario_file);
+  }
+  v1::SessionStatus create_from(const std::string& text, const std::string& scenario_file) {
     grpc::ClientContext context;
     v1::CreateSessionRequest request;
-    request.set_scenario_toml(read_file(std::string(SCENARIO_DIR) + "/" + scenario_file));
+    request.set_scenario_toml(text);
     request.set_scenario_path(std::string(SCENARIO_DIR) + "/" + scenario_file);
     request.add_image_dirs(std::filesystem::path(LINK_NODE).parent_path().string());
     v1::SessionStatus reply;
@@ -321,4 +326,78 @@ TEST_CASE("Run can wait for the run to stop, and stop at a trace record") {
   grpc::ClientContext bad_context;
   run.mutable_stop_on()->set_machine("nobody");
   CHECK(f.client->Run(&bad_context, run, &status).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+}
+
+namespace {
+
+grpc::Status read(Fixture& f, uint64_t session, const char* machine, const char* name, std::string& data) {
+  grpc::ClientContext context;
+  v1::ReadVariableRequest request;
+  request.set_session(session);
+  request.set_machine(machine);
+  request.set_name(name);
+  v1::ReadVariableReply reply;
+  const grpc::Status status = f.client->ReadVariable(&context, request, &reply);
+  data = reply.data();
+  return status;
+}
+
+grpc::Status run_to(Fixture& f, uint64_t session, const char* machine, const char* symbol, v1::SessionStatus& reply) {
+  grpc::ClientContext context;
+  v1::RunRequest request;
+  request.set_session(session);
+  request.set_until_ns(costar::milliseconds(5));
+  request.set_wait(true);
+  request.mutable_run_to()->set_machine(machine);
+  request.mutable_run_to()->set_symbol(symbol);
+  return f.client->Run(&context, request, &reply);
+}
+
+}  // namespace
+
+TEST_CASE("a client stops a target binary at a symbol, and reads and writes its variables") {
+  static const costar::BoardSource boards{
+      .load = [](const std::string&, const std::vector<std::filesystem::path>&) { return toy::board(); },
+      .types = &toy::types()};
+  Fixture f({}, boards);
+  const std::string scenario = "[[machine]]\nname = \"m\"\nboard = \"toy\"\nimage = \"" +
+                               toy::counter().write("grpc").string() + "\"";
+  const uint64_t session = f.create_from(scenario, "toy.toml").session();
+  v1::SessionStatus status;
+  std::string data;
+  REQUIRE(run_to(f, session, "m", "add", status).ok());
+  CHECK(status.at_symbol());
+  REQUIRE(run_to(f, session, "m", "add", status).ok());
+  CHECK(status.at_symbol());
+  REQUIRE(read(f, session, "m", "count", data).ok());
+  CHECK(data == std::string("\1\0\0\0", 4));
+
+  grpc::ClientContext context;
+  v1::InputRequest input;
+  input.set_session(session);
+  input.set_target("m");
+  input.mutable_write_variable()->set_name("0x20000000");
+  input.mutable_write_variable()->set_offset(3);
+  input.mutable_write_variable()->set_data("\7");
+  REQUIRE(f.client->Input(&context, input, &status).ok());
+  REQUIRE(run_to(f, session, "m", "0xffc", status).ok());
+  CHECK_FALSE(status.at_symbol());
+  CHECK(status.now_ns() == costar::milliseconds(5));
+  // The round it was in when it was written had loaded the old value.
+  REQUIRE(read(f, session, "m", "count", data).ok());
+  CHECK(data.size() == 4);
+  CHECK(data[3] == 0);
+  CHECK(read(f, session, "m", "nothing", data).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+}
+
+TEST_CASE("an image built for the host has variables, and no symbols to stop at") {
+  Fixture f;
+  const uint64_t session = f.create("link_nodes.toml").session();
+  std::string data;
+  REQUIRE(read(f, session, "initiator", "xTickCount", data).ok());
+  CHECK(data.size() == 4);
+  v1::SessionStatus status;
+  const grpc::Status refused = run_to(f, session, "initiator", "vTaskDelay", status);
+  CHECK(refused.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+  CHECK(refused.error_message() == "an image built for the host has no breakpoints");
 }
