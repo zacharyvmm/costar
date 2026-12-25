@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -56,6 +57,9 @@ struct Outgoing {
   Frame frame;
 };
 
+// Makes a machine's CPU, whose effects go to the Outside it gets.
+using MakeCpu = std::function<std::unique_ptr<Cpu>(Outside&)>;
+
 // Machines that something was done to, whose next event the world must look
 // up again.
 class Touched {
@@ -84,8 +88,9 @@ class Touched {
 
 // One simulated board: a CPU running its own copy of some firmware, and the
 // board's devices.  The firmware is an image built for the host (a shared
-// object, on a FiberCpu) or a target binary (an ELF for a microcontroller, on
-// a TargetCpu, which brings its board's devices).  A machine without firmware
+// object, on a FiberCpu), a target binary (an ELF for a microcontroller, on
+// a TargetCpu, which brings its board's devices), or whatever another CPU that
+// runs ahead has.  A machine without firmware
 // is a passive endpoint whose devices only the host drives.
 //
 // A machine starts powered on.  Powering it off loses the CPU's state and the
@@ -100,6 +105,8 @@ class Machine {
   // `target` goes with a target binary, and `devices` with anything else.
   Machine(uint32_t id, const std::optional<std::filesystem::path>& image, const std::vector<DeviceSpec>& devices,
           std::optional<target::TargetSpec> target, const Time& now, Trace& trace, Touched& touched);
+  // On a CPU that runs ahead, and has the machine's devices.
+  Machine(uint32_t id, const MakeCpu& make_cpu, const Time& now, Trace& trace, Touched& touched);
   ~Machine();
   Machine(const Machine&) = delete;
   Machine& operator=(const Machine&) = delete;
@@ -118,7 +125,7 @@ class Machine {
   // stacks.  nullptr for other firmware.
   FiberCpu* fibers() { return fibers_; }
   const FiberCpu* fibers() const { return fibers_; }
-  bool has_image() const { return image_file_.has_value(); }
+  bool has_firmware() const { return image_file_.has_value() || fibers_ == nullptr; }
   Devices& devices() { return devices_; }
   const Devices& devices() const { return devices_; }
   // 0: never stop the machine as stalled.

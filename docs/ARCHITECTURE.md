@@ -60,23 +60,22 @@ never patches RTOS sources and never makes scheduling decisions.
 
 **Kinds of CPU.** What runs a machine's firmware is behind one interface,
 `Cpu` (`src/costar/cpu.hpp`). The world drives every kind through it, and
-`Machine` picks one by looking at the firmware file:
+`Machine` picks one of the first two by looking at the firmware file. The third
+is made for it (`World::add_machine(MakeCpu)`), as any other kind would be:
 
-| | `FiberCpu` (`fiber_cpu.*`) | `TargetCpu` (`target/target_cpu.*`) |
-|---|---|---|
-| Runs | an image built for the host (above) | an ELF file for Arm or RISC-V, on a board (`target::System`) |
-| Time | firmware takes none (§2) | one cycle per instruction; the CPU has a clock of its own |
-| Runs | at the world's instants | ahead of the world, to a horizon (§8) |
-| Devices | the scenario's (`devices = [...]`) | the board's peripherals that face outside |
-| Snapshots | no (sessions replay) | yes |
-| Variables by symbol | yes, on Linux hosts | yes, and by address |
-| Stopping at a symbol | no (use GDB) | yes |
-| Stack checks, stall limit, CPU speed | yes | no: an error in a scenario |
+| | `FiberCpu` (`fiber_cpu.*`) | `TargetCpu` (`target/target_cpu.*`) | a QEMU guest (`qemu/guest_cpu.*`, §17) |
+|---|---|---|---|
+| Runs | an image built for the host (above) | an ELF file for Arm or RISC-V, on a board (`target::System`) | Linux, QNX or anything else QEMU boots, in a process of its own |
+| Time | firmware takes none (§2) | one cycle per instruction; the CPU has a clock of its own | 1 ns (or a multiple) per instruction; a clock of its own |
+| Runs | at the world's instants | ahead of the world, to a horizon (§8) | as target binaries |
+| Devices | the scenario's (`devices = [...]`) | the board's peripherals that face outside | the scenario's, each one of QEMU's |
+| Snapshots | no (sessions replay) | yes | no (sessions replay) |
+| Variables by symbol | yes, on Linux hosts | yes, and by address | no |
+| Stopping at a symbol | no (use GDB) | yes | no |
+| Stack checks, stall limit, CPU speed | yes | no: an error in a scenario | no: an error in a scenario |
 
-A third kind, firmware in another process, fits the second column's way of
-keeping time. What a kind can't do throws an error that says so
-(`Cpu::throw_unsupported`). The rest of this section to §5 is about images
-built for the host.
+What a kind can't do throws an error that says so (`Cpu::throw_unsupported`).
+The rest of this section to §5 is about images built for the host.
 
 ## 2. Execution model: an infinitely fast CPU
 
@@ -838,6 +837,7 @@ The trace records, per machine:
 | `stack` | a thread overran its stack (§2): `<thread> used <n> bytes, <limit> allowed` |
 | `power` | the host switched the machine off (0) or on (1) |
 | `watchdog` | a watchdog reset the machine (`<device>`; the value is its reset count) |
+| `reset` / `panic` | a machine that QEMU emulates reset itself, or reported a panic (§17) |
 | other | firmware `costar_trace` calls |
 
 ## 7. Scenarios and the `costar` command
@@ -867,6 +867,8 @@ name = "sensor"
 image = "sensor.elf"                  # a target binary: found by looking at the file
 board = "stm32f4_disco"               # a board's name, or a file; its devices are the machine's
 devices = [{ name = "console", board_device = "usart2" }]   # optional: other names for some
+
+# A machine may have a [machine.qemu] table instead of an image: §17.
 
 [[wire]]
 endpoints = ["initiator.link", "responder.link"]
@@ -1347,6 +1349,9 @@ src/costar/                         the engine (namespace costar)
   os.hpp, os_<os>.cpp          loading libraries, temporary files, finding a debugger, host stacks,
                                this program's file
   terminal.hpp, terminal_<os>.cpp   raw terminals and stop signals for `costar run`
+  qemu/       machines that QEMU emulates (§17): spec.hpp (what a scenario says),
+              guest_cpu.* (one as a Cpu), board.* (QEMU held to a time), process.*
+              (the child process), protocol.h, and plugin/ (GPL, loaded by QEMU)
   scenario.*  TOML scenario → Scenario → World
   session.*   an interactive simulation on its own thread (actor)
   cli.*       the costar command, as a library function: arguments, then
@@ -2165,3 +2170,199 @@ other 13 suites it passes 4:
 | `disk_access` | 2 of 3 | no end: `SDIO_STA` isn't implemented |
 
 These are Renode's models as they come.
+
+## 17. Machines that QEMU emulates
+
+Linux and QNX need a processor with an MMU, which neither images built for the
+host nor costar's own cores (§15) have. A machine with a `[machine.qemu]` table
+runs in a QEMU process of its own, on Linux hosts. Its devices are costar
+devices: they have wires, inputs, bridges, expectations and trace records like
+any other machine's, and it works beside machines of the other kinds. Nothing
+in costar knows which operating system the guest runs.
+
+`GuestCpu` is a `Cpu` that runs ahead of the world, as a target binary's is. So
+the world gives it horizons, routes its frames and orders its trace records as
+§8 says, and has no code for guests.
+
+```toml
+[[machine]]
+name = "linux"
+devices = [
+  { name = "console", kind = "channel", qemu = "serial", console = true },
+  { name = "eth", kind = "channel", qemu = "virtio-net-pci", mac = "52:54:00:12:34:56" },
+  { name = "gpio", kind = "registers", qemu = "pl061" },
+]
+[machine.qemu]
+system = "aarch64"                    # runs qemu-system-aarch64, from $COSTAR_QEMU_DIR or $PATH
+machine = "virt,gic-version=3"        # -M
+cpu = "cortex-a53"                    # optional: -cpu
+cpus = 2                              # optional (1): they take turns on one host thread
+memory_mb = 256                       # optional (256)
+kernel = "Image"                      # optional, as are dtb, initrd, bios (files) and append (text);
+                                      #   files are looked for as images are
+drives = [{ file = "disk.raw" }]      # optional; format ("raw"), readonly (false),
+                                      #   device ("virtio-blk-pci"; "pflash" for a flash bank)
+args = ["-device", "pvpanic-pci"]     # optional: more QEMU arguments
+binary = "/opt/qemu/bin/qemu-system-aarch64"  # optional: instead of looking for it
+ns_per_instruction = 1                # optional (1): a power of 2 up to 1024
+quantum_us = 100                      # optional (100): the settling interval, below; not the wires' quantum (§6)
+clock_base = "2026-01-01T00:00:00"    # optional: the real-time clock at power-on
+seed = 1                              # optional: the guest's random numbers
+reply_timeout_s = 60                  # optional: real time QEMU may take for 100 ms of its run
+```
+
+A device's `qemu` says how the guest reaches it, as QEMU names it:
+
+| `qemu` | Device |
+|---|---|
+| `serial` | a channel: the machine's own UARTs, in order. `virt` has two on AArch64 and one on RISC-V. |
+| `pci-serial`, `virtserialport` | a channel: more serial ports, on PCI or virtio (the port has the device's name) |
+| `virtio-net-pci`, `virtio-net-device` | a channel of Ethernet frames |
+| `kvaser_pci`, `ctucan_pci` | a channel of CAN frames, as `costar,can` has them; `ctucan_pci` does CAN FD |
+| `pl061` | registers: 0 has the levels of the guest's inputs, 1 those of its outputs. With `bios` or a flash drive, `virt` has this controller only with `acpi=off`. |
+
+`console = true` also logs a serial port's lines (`log` records).
+
+**Not supported.** There's no I2C or SPI: `virt` has no controller for either,
+and QEMU's vhost-user devices answer from another process, in real time.
+QEMU's monitor and its GDB server don't answer while costar holds the main
+loop.
+
+### How time is held
+
+`src/costar/qemu/plugin/costar_qemu_clock.c` is a plugin that QEMU loads. QEMU
+runs with `-icount shift=N,sleep=off`: virtual time is the number of
+instructions executed, and jumps to the next timer while every CPU waits for an
+interrupt.
+
+- **The horizon.** QEMU never executes past its next virtual timer, so a timer
+  of the plugin's stops the guest at an exact instruction, and its callback
+  waits until costar grants more time. **A guest passes a horizon by less than
+  one instruction**: by nothing at 1 ns per instruction. The plugin checks this
+  at each stop, and a violation is an error.
+- **What reaches it** does so at its exact time: the world's horizons see to
+  that. A frame is routed at the time the guest sent it.
+- **Settling points.** What finishes on the host (disk requests, QEMU's
+  deferred work) would reach the guest whenever the host got to it. So QEMU's
+  main loop is stopped while the guest executes, and runs only when every CPU
+  has gone idle, and after each `quantum` of execution without that. Frames
+  from the guest leave at these points too, and so do its resets. They depend on
+  virtual time alone.
+- **Idle time** costs nothing. A guest whose CPUs all sleep reports when its
+  next timer is due. The world doesn't ask it before that, and QEMU then jumps
+  there.
+
+So a run repeats exactly, whatever else the host does and however the run is
+sliced, with several CPUs, disks and resets too. Five more things in QEMU
+depended on the host's timing, and the plugin's comments say how each is held:
+which CPU goes on after another thread interrupted the CPUs' round, RCU's
+forced interruptions, the order in which parallel disk requests finish, TLB
+sizes that follow the time of day, and the instant of a reset.
+
+What a guest *measures* is not real, though: each instruction takes the same
+time, whatever it does. Caches, pipelines and contention between cores aren't
+modelled.
+
+**A guest's `quantum`** bounds how late a *busy* guest's output leaves, and its disk
+requests finish; an idle guest's leave at once. It also bounds serial input: a
+busy guest's UART takes a FIFO's worth of input per quantum, and the rest waits
+instead of being lost. A shorter quantum costs speed (below).
+
+**Wires without latency** between a guest and another machine that runs ahead
+deliver at the wires' quantum, 1 µs unless the scenario says otherwise (§6).
+While both are busy, the guest is then stopped every microsecond: give such
+wires their real latency, or raise the scenario's `quantum_us`. Two busy guests
+took 2.7 times as long on a wire without latency as on one of 1 ms.
+
+### Alternatives that don't hold
+
+- **QMP `stop` and `cont`, or a watchdog's `pause`:** the stop comes from
+  another thread, at an instruction that depends on the host.
+- **`-accel qtest`** (`clock_step`): executes no guest code.
+- **The plugin API's time control:** in QEMU 10.2, TCG doesn't implement it for
+  the virtual clock.
+- **Record and replay:** a replay repeats its recording, but two recordings
+  differ.
+- **The GDB server:** can't stop at a time.
+
+### Its life
+
+- `power` inputs work as for other machines: `off` ends the process, and `on`
+  boots the guest from the start. Drives keep what was written to them until
+  the end of the run.
+- A guest that powers itself off (PSCI, SBI, ACPI) is recorded as `stop`, and
+  stays off until a `power` input. One that resets is recorded as `reset` and
+  boots again. One that panics, with a `pvpanic` device, is recorded as `panic`.
+- A missing QEMU, plugin or file, or arguments QEMU refuses, are errors when the
+  world is built. If QEMU crashes later, or doesn't answer in `reply_timeout_s`,
+  that is the machine's failure, as when a target binary does what costar can't
+  (`World::failures`): the machine is off from then on, the others go on, and
+  the run fails with what QEMU said. That shows once the guest next has something
+  to do.
+- **Nothing is left behind.** The process ends with costar, however costar
+  ends. The two share only descriptors: no socket has a name, and writable
+  drives are private copies in unnamed files in `$TMPDIR`. The original is
+  never changed.
+- Sessions seek and clone as with other machines, by running again from the
+  start.
+
+### What it needs
+
+QEMU 9.0 or later, built with loadable modules (`--enable-modules`), as Debian,
+Ubuntu and Fedora build it: only then does the program export the functions the
+plugin calls. The plugin says which is missing. It was tested with 10.2.1. It is
+found next to the `costar` program, in `lib/costar` of its installation, or at
+`$COSTAR_QEMU_PLUGIN`.
+
+The plugin calls QEMU's internal functions, so that one file is under QEMU's
+licence, GPL-2.0-or-later. costar neither links nor includes it: the two are
+separate programs that talk over a socket pair (`protocol.h`).
+
+A build from source makes the plugin. `-DCOSTAR_QEMU_PLUGIN=OFF` leaves it out,
+as costar's releases and container image do. To add it to one of those, take the
+source of the same version and compile it:
+
+```bash
+cc -O2 -shared -fPIC -o costar-qemu-clock.so src/costar/qemu/plugin/costar_qemu_clock.c
+export COSTAR_QEMU_PLUGIN=$PWD/costar-qemu-clock.so    # or put it in <prefix>/lib/costar
+```
+
+Repeatability is tested for the devices above and for drives given in `drives`.
+`args` can add devices that bring in the host: `-netdev user`, drives on the
+network or with `aio=native`, `rng-random` (use `rng-builtin`).
+
+### Speed
+
+Measured with QEMU 10.2.1 on a quiet laptop (Core i7-1065G7):
+
+| Alpine Linux, from power-on until it has powered off | costar | QEMU alone, `-icount` | QEMU alone, no `-icount` |
+|---|---|---|---|
+| AArch64, 0.73 s of virtual time | 2.1 s | 2.0 s | 1.9 s |
+| RV64, 0.55 s of virtual time | 1.5 s | 1.4 s | 1.2 s |
+
+- **A busy guest** executes about 360 million instructions a second in a tight
+  loop. At 1 ns per instruction, that takes 2.8 times as long as real time.
+- **Starting QEMU** takes 25 to 35 ms, up to a bare-metal guest's first line.
+- **Stopping at a horizon** and going on takes about 50 µs for an idle guest. A
+  busy one that is stopped every 1 ms of virtual time runs 1.04 times as long
+  as one that isn't, every 100 µs 1.2 times, and every 10 µs 1.4 times. Other
+  machines' events and short wires between guests cause such stops.
+- **The quantum** hardly matters above 100 µs. The AArch64 boot takes 2.6 s with
+  10 µs, 2.1 s with 100 µs and 2.0 s with 1 ms. In exchange, a busy guest's
+  frames leave up to that much later. The quantum is part of the scenario:
+  changing it changes the trace.
+- **`ns_per_instruction`** is what to raise when a run is too slow. At 4, the
+  guest has a quarter of the instructions to execute in the same virtual time.
+
+### Tests
+
+- `tests/qemu/qemu_test.cpp` checks all this with `standin.S`, a bare-metal
+  AArch64 guest that boots as a QNX image does, also beside a FreeRTOS image and
+  a target binary. It needs clang.
+- `qemu_linux_aarch64` and `qemu_linux_riscv64` boot Alpine Linux beside a
+  FreeRTOS machine, five times each: once alone, then four at once beside a
+  busy process per CPU. All traces must be the same. They need the images:
+  `tests/qemu/fetch_images.sh DIR`, then `-DCOSTAR_QEMU_IMAGES=DIR`.
+- Without QEMU, or with one older than 9.0, they are all skipped, and say so. CI
+  has a job with a newer one.
+- **No QNX image has been run.** [QNX.md](QNX.md) says what to expect.

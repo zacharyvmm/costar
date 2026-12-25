@@ -94,6 +94,11 @@ tag: make a patch release.
 
 ## Not published
 
+- **The QEMU plugin** (`costar-qemu-clock.so`), which machines that QEMU emulates
+  need. It is under the GPL, unlike the rest of costar, and whether to ship it is
+  undecided. The release workflow and the Dockerfile build with
+  `-DCOSTAR_QEMU_PLUGIN=OFF`; users can
+  [compile it themselves](ARCHITECTURE.md#what-it-needs).
 - **PyPI.** The name `costar` there is another project's, so the client is
   installed from the release's wheel, or from `python/`.
 - **Other platforms.** The tarballs are for Ubuntu 24.04 (its glibc,

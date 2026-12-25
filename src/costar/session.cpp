@@ -27,7 +27,7 @@ const char* cpu_state_name(const Machine& machine) {
     case Cpu::State::Awake: return "awake";
     case Cpu::State::Halted: return "halted";
     case Cpu::State::Busy: return "busy";
-    case Cpu::State::Exited: return machine.powered() && machine.has_image() ? "stopped" : "off";
+    case Cpu::State::Exited: return machine.powered() && machine.has_firmware() ? "stopped" : "off";
   }
   return "?";
 }

@@ -25,7 +25,11 @@ constexpr Time after(Time until) { return time_add(until, 1); }
 Machine& World::add(const std::optional<std::filesystem::path>& image, const std::vector<DeviceSpec>& devices,
                     std::optional<target::TargetSpec> target) {
   const auto id = static_cast<uint32_t>(machines_.size());
-  auto built = std::make_unique<Machine>(id, image, devices, std::move(target), now_, trace_, touched_);
+  return add(std::make_unique<Machine>(id, image, devices, std::move(target), now_, trace_, touched_));
+}
+
+Machine& World::add(std::unique_ptr<Machine> built) {
+  const uint32_t id = built->id();
   Machine& machine = *machines_.emplace_back(std::move(built));
   machine.set_stall_limit(stall_limit_);
   if (machine.fibers() != nullptr) machine.set_stack_check(stack_check_);
@@ -48,6 +52,10 @@ Machine& World::add_machine(const std::filesystem::path& image, const std::vecto
 
 Machine& World::add_machine(const std::filesystem::path& firmware, target::TargetSpec target) {
   return add(firmware, {}, std::move(target));
+}
+
+Machine& World::add_machine(const MakeCpu& make_cpu) {
+  return add(std::make_unique<Machine>(static_cast<uint32_t>(machines_.size()), make_cpu, now_, trace_, touched_));
 }
 
 Machine& World::add_passive_machine(const std::vector<DeviceSpec>& devices) {
@@ -92,8 +100,8 @@ void World::add_model(Endpoint endpoint, std::unique_ptr<Model> model) {
   for (const uint32_t id : touched) {
     if (machine(id).cpu().runs_ahead()) {
       throw std::invalid_argument("a device model can't be on machine " + std::to_string(id) +
-                                  ", which runs a target binary: put it on a machine without an image, and wire its bus "
-                                  "to this one's");
+                                  ", whose CPU keeps its own time (a target binary, or a QEMU machine): put it on a "
+                                  "machine without an image, and wire its bus to this one's");
     }
     if (id != endpoint.machine) touches_.emplace_back(endpoint.machine, id);
   }

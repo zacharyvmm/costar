@@ -1,0 +1,47 @@
+# Alpine Linux on RV64, wired to a FreeRTOS machine: it boots through OpenSBI
+# to a shell, asks the FreeRTOS machine three things over a UART, and powers
+# off.
+#
+# The kernel and initramfs come from tests/qemu/fetch_images.sh; OpenSBI from
+# QEMU (Debian's and Ubuntu's `opensbi` package).
+name = "linux-riscv64"
+duration_ms = 4000
+
+[[machine]]
+name = "linux"
+devices = [
+  { name = "console", kind = "channel", qemu = "serial", console = true },
+  { name = "uart", kind = "channel", qemu = "pci-serial" },  # `virt` has one UART of its own
+]
+[machine.qemu]
+system = "riscv64"
+machine = "virt"
+memory_mb = 256
+ns_per_instruction = 2
+kernel = "riscv64/Image"
+initrd = "riscv64/initramfs-lts"
+append = "console=ttyS0 quiet rdinit=/bin/sh"
+
+[[machine]]
+name = "rtos"
+image = "freertos_echo.so"
+devices = [{ name = "uart", kind = "channel", irq = 1 }]
+
+[[wire]]
+endpoints = ["linux.uart", "rtos.uart"]
+bits_per_second = 115200
+
+[[input]]
+at_ms = 2000
+target = "linux.console"
+deliver = "b() { /bin/busybox \"$@\"; }; b mount -t devtmpfs dev /dev; b stty -F /dev/ttyS1 raw -echo; exec 3<>/dev/ttyS1; for i in 1 2 3; do echo hello $i >&3; read x <&3; echo got $x; done; b poweroff -f\n"
+
+[expect]
+[[expect.event]]
+label = "log"
+machine = "linux"
+text = "got HELLO 3"
+[[expect.event]]
+label = "stop"
+machine = "linux"
+after_ms = 2000

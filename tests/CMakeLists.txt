@@ -350,6 +350,52 @@ if(COSTAR_GDB AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR 
   set_tests_properties(${gdb_tests} PROPERTIES TIMEOUT 120 ENVIRONMENT "DEBUGINFOD_URLS=;ASAN_OPTIONS=detect_leaks=0")
 endif()
 
+# Machines that QEMU emulates.  Skipped without qemu-system-aarch64
+# ($COSTAR_QEMU_DIR or $PATH), or if it is too old; the guest needs clang.
+set(no_qemu "QEMU 9[.]0 or later")  # what costar says it needs then
+find_program(COSTAR_CLANG clang)
+if(COSTAR_QEMU_PLUGIN AND COSTAR_CLANG AND CMAKE_OBJCOPY)
+  set(standin ${CMAKE_CURRENT_BINARY_DIR}/qemu/standin.bin)
+  add_custom_command(OUTPUT ${standin}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/qemu
+    COMMAND ${COSTAR_CLANG} --target=aarch64-none-elf -c ${CMAKE_CURRENT_SOURCE_DIR}/qemu/standin.S -o ${standin}.o
+    # Host binutils don't know AArch64, but can take a section out of any ELF file.
+    COMMAND ${CMAKE_OBJCOPY} -I elf64-little -O binary --only-section=.text ${standin}.o ${standin}
+    DEPENDS qemu/standin.S VERBATIM)
+  add_executable(costar_qemu_tests qemu/qemu_test.cpp ${standin})
+  target_link_libraries(costar_qemu_tests PRIVATE costar doctest::doctest)
+  target_compile_definitions(costar_qemu_tests PRIVATE STANDIN_IMAGE="${standin}")
+  costar_instrument(costar_qemu_tests)
+  target_include_directories(costar_qemu_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/target)  # toy.hpp
+  target_compile_definitions(costar_qemu_tests PRIVATE ECHO_IMAGE="$<TARGET_FILE:freertos_echo>")
+  add_dependencies(costar_qemu_tests costar_qemu_clock freertos_echo)
+  add_test(NAME qemu COMMAND costar_qemu_tests)
+  set_tests_properties(qemu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # The QNX example, with the stand-in as its image.
+  set(qnx_images ${CMAKE_CURRENT_BINARY_DIR}/qemu/qnx)
+  add_custom_command(TARGET costar_qemu_tests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${qnx_images}
+    COMMAND ${CMAKE_COMMAND} -E copy ${standin} ${qnx_images}/ifs.bin
+    COMMAND ${CMAKE_COMMAND} -E copy ${standin} ${qnx_images}/disk.raw VERBATIM)
+  add_test(NAME qemu_qnx_example
+    COMMAND costar-cli run ${PROJECT_SOURCE_DIR}/examples/qemu/qnx.toml --until-ms 100 --format console
+            --images ${qnx_images} --images ${image_dir})
+  set_tests_properties(qemu_qnx_example PROPERTIES
+    PASS_REGULAR_EXPRESSION "stand-in: gic v2, device tree" SKIP_REGULAR_EXPRESSION "${no_qemu}" TIMEOUT 120)
+endif()
+# Linux, given its images (tests/qemu/fetch_images.sh).
+set(COSTAR_QEMU_IMAGES "" CACHE PATH "Linux images for the qemu_linux_* tests, from tests/qemu/fetch_images.sh")
+if(COSTAR_QEMU_PLUGIN AND COSTAR_QEMU_IMAGES AND Python3_FOUND)
+  foreach(system aarch64 riscv64)
+    add_test(NAME qemu_linux_${system}
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/qemu/repeat.py $<TARGET_FILE:costar-cli>
+              ${CMAKE_CURRENT_SOURCE_DIR}/qemu/linux_${system}.toml
+              --images ${COSTAR_QEMU_IMAGES} --images ${image_dir})
+    set_tests_properties(qemu_linux_${system} PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE
+                         SKIP_REGULAR_EXPRESSION "${no_qemu}")
+  endforeach()
+endif()
+
 # Images have the data model of the build: ILP32 in a 32-bit one
 # (cmake/toolchains/linux-i686.cmake), LP64 in a 64-bit one.  Only the
 # build's own expectations hold, so only those are registered.

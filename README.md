@@ -13,6 +13,9 @@ RTOSes run on it through their normal port contracts:
 - **No RTOS:** a `main()` and interrupt handlers
   ([`ports/bare`](ports/bare/costar_bare.h)).
 
+Machines that run Linux or QNX join them, emulated by QEMU and held to the same
+virtual time ([below](#linux-and-qnx-machines)).
+
 The RTOS makes every scheduling decision. Read
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the design.
 
@@ -163,6 +166,22 @@ with an allowance for bigger host frames (`stack_check` in a scenario).
 `costar run --stacks` reports each thread's stack use.
 
 See [ARCHITECTURE.md §2](docs/ARCHITECTURE.md#2-execution-model-an-infinitely-fast-cpu).
+
+## Linux and QNX machines
+
+A machine can run a whole operating system in QEMU, wired to RTOS machines and
+just as repeatable. This one boots Linux, which asks a FreeRTOS machine
+something over a UART:
+
+```bash
+tests/qemu/fetch_images.sh images     # Alpine Linux, 80 MB
+build/costar run examples/qemu/linux.toml --images images --images build/firmware --format console
+```
+
+It needs QEMU 9.0 or later (`qemu-system-arm`, `qemu-system-riscv`). The
+devices, the limits and how it works are in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#16-machines-that-qemu-emulates).
+For QNX, bring your own image: [`docs/QNX.md`](docs/QNX.md).
 
 ## Zephyr test suites with twister
 

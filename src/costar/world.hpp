@@ -64,6 +64,8 @@ class World {
   Machine& add_machine(const std::filesystem::path& image, const std::vector<DeviceSpec>& devices = {});
   // A machine that runs a target binary on a board, whose devices it has.
   Machine& add_machine(const std::filesystem::path& firmware, target::TargetSpec target);
+  // A machine on any other CPU that runs ahead (a QEMU guest, say).
+  Machine& add_machine(const MakeCpu& make_cpu);
   // A machine with devices but no firmware: an endpoint the host drives.
   Machine& add_passive_machine(const std::vector<DeviceSpec>& devices);
   void connect(Wire wire);
@@ -177,6 +179,7 @@ class World {
 
   Machine& add(const std::optional<std::filesystem::path>& image, const std::vector<DeviceSpec>& devices,
                std::optional<target::TargetSpec> target);
+  Machine& add(std::unique_ptr<Machine> built);
 
   // Do everything that starts before `limit`, in at most `count` steps.
   // Returns the limit, or the time run_to_breakpoint()'s machine stopped at.
