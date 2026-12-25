@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 /* Bump whenever the table below changes, so stale images are rejected. */
-#define COSTAR_HOST_VERSION 6
+#define COSTAR_HOST_VERSION 7
 
 struct costar_host {
     uint32_t version;
@@ -48,6 +48,8 @@ struct costar_host {
     int (*mem_erase)(void *machine, int dev, uint32_t offset, size_t length);
     void (*trace)(void *machine, const char *label, uint32_t value);
     void (*log)(void *machine, const char *text, size_t length);
+    /* Another number for each machine of a scenario, the same in every run. */
+    uint64_t (*serial)(void *machine);
 };
 
 /* Exported by every image.  Returns 0 on success. */

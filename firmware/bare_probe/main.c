@@ -14,13 +14,21 @@
  *   8  uses libc functions that costar refuses
  *   9  writes to standard output and standard error, and finishes
  *  10  calendar time, 1.5 s after the reset
+ *  11  draws from the host's sources of entropy, if it has them
+ *  12  shows its time zone
  *
  * Used by tests/cpu_test.cpp and tests/cli.
  */
+#ifdef _WIN32
+    #define _CRT_RAND_S /* rand_s() */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
+    #include <sys/random.h>
+#endif
 
 #include "costar.h"
 
@@ -147,6 +155,36 @@ static void calendar_time(void)
     costar_trace("ms", (uint32_t)(now.tv_sec * 1000 + now.tv_nsec / 1000000));
 }
 
+static void entropy(void)
+{
+    for (int i = 0; i < 2; i++) {
+        unsigned int value = 0;
+#ifdef _WIN32
+        const int drawn = rand_s(&value) == 0;
+#elif defined(__APPLE__)
+        const int drawn = getentropy(&value, sizeof(value)) == 0;
+#else
+        const int drawn = getrandom(&value, sizeof(value), 0) == sizeof(value);
+#endif
+        costar_trace(drawn ? "entropy" : "no_entropy", value);
+    }
+}
+
+static void time_zone(void)
+{
+    const time_t start_of_1971 = 86400 * 365;
+    const struct tm unknown = { .tm_year = 71, .tm_mday = 1 };
+    char text[64];
+
+    tzset();
+    costar_log(text, strftime(text, sizeof(text), "%Y %s %012s %%s", localtime(&start_of_1971)));
+    costar_log(text, strftime(text, sizeof(text), "%Z %z", &unknown));
+#ifndef _WIN32
+    costar_trace("timezone", (uint32_t)timezone);
+    costar_log(tzname[0], strlen(tzname[0]));
+#endif
+}
+
 void costar_image_reset(void)
 {
     costar_cpu_init(isr, switch_context);
@@ -175,6 +213,8 @@ void costar_image_reset(void)
         fprintf(stderr, "warned by firmware\n");
         break;
     case 10: calendar_time(); break;
+    case 11: entropy(); break;
+    case 12: time_zone(); break;
     default: costar_cpu_stop(1);
     }
     costar_cpu_stop(0);

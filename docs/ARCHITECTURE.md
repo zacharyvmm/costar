@@ -359,16 +359,19 @@ the image.
 | `strtok`, and the buffers of `gmtime`, `localtime`, `asctime`, `ctime` | per image |
 | `time`, `clock`, `gettimeofday`, `clock_gettime`, `timespec_get` | the virtual clock: 1970-01-01 at time 0 |
 | `localtime`, `ctime_r`, `mktime` | UTC, whatever the host's time zone |
+| `tzset`, `timezone`, `tzname`, and `%s`, `%z` and `%Z` in `strftime` | UTC too (named `GMT`) |
+| `getrandom`, `getentropy`, `arc4random` and its family, `rand_s` | numbers that differ between machines and between resets, as a noise source's would, but not between runs |
 | `setlocale` | only `"C"` and `"POSIX"` |
 | `initstate`, `setstate` | not supported: the machine stops with a message |
 
 On Windows, `image_libc_windows.h` adds the names that MinGW-w64's headers
 turn some of these calls into. The definitions are weak, so an application's
-own `rand()` wins. What
-isn't covered is still the host's: state such as `getopt()`'s and the
-environment, random numbers from `getrandom()`, `getentropy()` and
-`arc4random()`, and the time zone of `tzset()` and `strftime("%s")`. In `costar test` it at least doesn't pass from one scenario to the
-next, because each has its own process (§7).
+own `rand()` wins.
+
+What isn't covered is still the host's: state such as `getopt()`'s, the
+environment, `/dev/urandom`, C++'s `std::random_device`, and `wcsftime()`'s time
+zone. In `costar test` it at least doesn't pass from one scenario to the next,
+because each has its own process (§7).
 
 ## 5. RTOS adapters
 

@@ -53,6 +53,7 @@ const costar_host kHost = {
     .mem_erase = [](void* m, int dev, uint32_t offset, size_t length) { return on(m).mem_erase(dev, offset, length); },
     .trace = [](void* m, const char* label, uint32_t value) { on(m).trace(label, value); },
     .log = [](void* m, const char* text, size_t length) { on(m).log({text, length}); },
+    .serial = [](void* m) -> uint64_t { return on(m).id(); },
 };
 
 }  // namespace
