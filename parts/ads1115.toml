@@ -1,0 +1,82 @@
+# ADS1115: a 16-bit converter with four inputs, an amplifier and a comparator, on
+# I2C.  Its device has the inputs in microvolts.
+
+name = "ADS1115"
+
+[i2c]
+address = 0x48
+increment = false
+
+[quantity]
+ain0 = { register = 0, per_unit = 1000000, unit = "volts" }
+ain1 = { register = 1, per_unit = 1000000, unit = "volts" }
+ain2 = { register = 2, per_unit = 1000000, unit = "volts" }
+ain3 = { register = 3, per_unit = 1000000, unit = "volts" }
+
+[variable]
+result = 0
+beyond = 0   # conversions in a row beyond the threshold
+alerted = 0
+
+[timer.conversion]
+run = [
+  "result = clamp(round(input / range * 32768), -32768, 32767)",
+  "beyond = outside ? beyond + 1 : 0",
+  "alerted = alerted && (config.lat || !back) || beyond >= needed",
+  "if ready_mode: alerted = 1",
+  "if !config.single: start(conversion, 1000000 / rate)",
+  "if ready_mode && !config.single: start(pulse, 8)",
+]
+
+# In continuous mode the conversion-ready pulse is this long.
+[timer.pulse]
+run = "alerted = 0"
+
+[register.conversion_result]
+address = 0
+bytes = 2
+value = "result"
+on_read = "if config.lat && !ready_mode: alerted = 0"
+
+[register.config]
+address = 1
+bytes = 2
+reset = 0x8583
+writable = 0x7FFF
+fields = { mux = "14:12", pga = "11:9", single = 8, dr = "7:5", window = 4, pol = 3, lat = 2, que = "1:0" }
+value = "config & 0x7FFF | !running(conversion) << 15"
+# In single-shot mode it first wakes up, for 25 us.
+on_write = [
+  "if config.single && !(previous & 0x100): stop(conversion)",
+  "if config.single && written & 0x8000 && !running(conversion): alerted = ready_mode ? 0 : alerted",
+  "if config.single && written & 0x8000 && !running(conversion): start(conversion, 25 + 1000000 / rate)",
+  "if !config.single: start(conversion, 1000000 / rate)",
+]
+
+[register.lo_thresh]
+address = 2
+bytes = 2
+reset = 0x8000
+writable = 0xFFFF
+
+[register.hi_thresh]
+address = 3
+bytes = 2
+reset = 0x7FFF
+writable = 0xFFFF
+
+[value]
+positive = "config.mux == 1 || config.mux == 0 || config.mux == 4 ? ain0 : config.mux == 2 || config.mux == 5 ? ain1 : config.mux == 3 || config.mux == 6 ? ain2 : ain3"
+negative = "config.mux == 0 ? ain1 : config.mux < 4 ? ain3 : 0.0"
+input = "positive - negative"
+range = "config.pga == 0 ? 6.144 : config.pga == 1 ? 4.096 : config.pga == 2 ? 2.048 : config.pga == 3 ? 1.024 : config.pga == 4 ? 0.512 : 0.256"
+rate = "config.dr < 5 ? 8 << config.dr : config.dr == 5 ? 250 : config.dr == 6 ? 475 : 860"
+low = "signed(lo_thresh, 16)"
+high = "signed(hi_thresh, 16)"
+ready_mode = "config.que != 3 && hi_thresh & 0x8000 && !(lo_thresh & 0x8000)"
+outside = "result > high || config.window && result < low"
+back = "config.window ? !outside : result < low"
+needed = "config.que == 3 || ready_mode ? 1 << 30 : 1 << config.que"
+
+[pin.alert]
+level = "config.que == 3 || alerted == config.pol"

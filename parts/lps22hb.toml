@@ -1,0 +1,140 @@
+# LPS22HB: a pressure and temperature sensor, on I2C or SPI.
+#
+# Not modelled: its FIFO, the pressure thresholds and AUTOZERO.  INT_DRDY tells
+# that there is new data (CTRL_REG3's DRDY).
+
+name = "LPS22HB"
+
+[i2c]
+address = 0x5C
+increment = "ctrl_reg2.if_add_inc"
+
+[spi]
+read = 0x80
+increment = "ctrl_reg2.if_add_inc"
+
+[quantity.pressure]
+register = 0  # of the part's device, in thousandths
+per_unit = 1000
+initial = 1013.25
+unit = "hectopascals"
+
+[quantity.temperature]
+register = 1
+per_unit = 1000
+initial = 25
+unit = "degrees Celsius"
+
+[variable]
+p = 0  # the last conversion
+t = 0
+status = 0  # overruns (5 T_OR, 4 P_OR) and new data (1 T_DA, 0 P_DA)
+
+[timer.sample]
+run = [
+  "p = clamp(round((pressure - signed(rpds, 16) / 16) * 4096), -0x800000, 0x7FFFFF)",
+  "t = clamp(round(temperature * 100), -32768, 32767)",
+  "status = status << 4 & 0x30 | 3",
+  "ctrl_reg2.one_shot = 0",
+  "if ctrl_reg1.odr: start(sample, period)",
+]
+
+[register.interrupt_cfg]
+address = 0x0B
+writable = 0xFF
+
+[register.ths_p]
+address = 0x0C
+bytes = 2
+order = "little"
+writable = 0xFFFF
+next = 0x0E
+
+[register.who_am_i]
+address = 0x0F
+value = 0xB1
+
+[register.ctrl_reg1]
+address = 0x10
+writable = 0x7F
+fields = { odr = "6:4", bdu = 1 }
+on_write = [
+  "if ctrl_reg1.odr && (written ^ previous) & 0x70: start(sample, period)",
+  "if !ctrl_reg1.odr && previous & 0x70: stop(sample)",
+]
+
+[register.ctrl_reg2]
+address = 0x11
+reset = 0x10
+writable = 0xF9
+fields = { boot = 7, if_add_inc = 4, swreset = 2, one_shot = 0 }
+on_write = [
+  "ctrl_reg2.boot = 0",
+  "if written & 1 && !ctrl_reg1.odr: start(sample, 13000)",
+  "if ctrl_reg1.odr: ctrl_reg2.one_shot = 0",
+  "if written & 4: reset()",
+]
+
+[register.ctrl_reg3]
+address = 0x12
+writable = 0xFF
+fields = { active_low = 7, drdy = 2 }
+
+[register.fifo_ctrl]
+address = 0x14
+writable = 0xFF
+
+[register.ref_p_xl]
+address = 0x15
+writable = 0xFF
+
+[register.ref_p_l]
+address = 0x16
+writable = 0xFF
+
+[register.ref_p_h]
+address = 0x17
+writable = 0xFF
+
+[register.rpds]  # an offset, in sixteenths of a hectopascal
+address = 0x18
+bytes = 2
+order = "little"
+writable = 0xFFFF
+next = 0x1A
+
+[register.res_conf]
+address = 0x1A
+writable = 0x03
+
+[register.status_out]
+address = 0x27
+value = "status"
+
+[register.press_out_xl]
+address = 0x28
+value = "p"
+
+[register.press_out_l]
+address = 0x29
+value = "p >> 8"
+
+[register.press_out_h]
+address = 0x2A
+value = "p >> 16"
+on_read = "status = status & ~0x11"
+
+[register.temp_out_l]
+address = 0x2B
+value = "t"
+
+[register.temp_out_h]
+address = 0x2C
+value = "t >> 8"
+on_read = "status = status & ~0x22"
+
+[value]
+period = "ctrl_reg1.odr == 1 ? 1000000 : ctrl_reg1.odr == 2 ? 100000 : ctrl_reg1.odr == 3 ? 40000 : ctrl_reg1.odr == 4 ? 20000 : 1000000 / 75"
+
+[pin.int_drdy]
+level = "(ctrl_reg3.drdy && status & 1) != ctrl_reg3.active_low"

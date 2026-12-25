@@ -75,6 +75,13 @@ class World {
   // endpoint nor what the model touches may be on a machine that runs ahead:
   // put the model on a passive one, and wire that to it.
   void add_model(Endpoint endpoint, std::unique_ptr<Model> model);
+  // For models: have Model::wake() called at `at`, before the frames that arrive
+  // then are answered.
+  void start_model_timer(uint32_t model, uint32_t part, uint32_t timer, uint64_t start, Time at);
+  // For models: set the bits `mask` of a register to those of `value`: a pin that
+  // the model drives.  A machine that runs ahead sees it at the next multiple of
+  // the quantum, as a frame on a wire that takes no time.
+  void change_register(const Endpoint& to, uint32_t reg, uint32_t mask, uint32_t value);
   // Step `plant` now and then every `period`.
   void add_plant(std::unique_ptr<Plant> plant, Time period);
   // Run a host action at `at` (for example, inject a frame or set a sensor).
@@ -152,6 +159,7 @@ class World {
   bool quiescent() const { return !next_event_time().has_value(); }
   size_t machine_count() const { return machines_.size(); }
   Machine& machine(uint32_t id) { return *machines_.at(id); }
+  const Machine& machine(uint32_t id) const { return *machines_.at(id); }
   // Whether any machine runs ahead.
   bool runs_ahead() const { return !ahead_.empty(); }
   // The last instant of the quantum that `at` is in.
@@ -217,6 +225,7 @@ class World {
   void run_models();
   void step_ahead(Time at);
   void route_outputs(Machine& sender);
+  void apply(const HostEvent::RegisterChange& change);
   void record_frame(const Endpoint& endpoint, Frame frame);
   // Let machines that run ahead do so, as far as nothing can reach them.
   // `limit`: as advance()'s.
@@ -265,7 +274,7 @@ class World {
   mutable NextEvents instants_;    // those that don't run ahead: 0 if a frame waits to be routed or answered
   mutable NextEvents ahead_times_;  // those that do: when they next execute something
   mutable NextEvents ahead_sends_;  // and when the first of their frames to route was sent
-  mutable std::set<size_t> models_waiting_;  // models with a frame to answer
+  mutable std::set<size_t> models_waiting_;  // models with a frame to answer, or a change to look at
   std::vector<std::vector<size_t>> models_on_;  // each machine's
   std::vector<uint32_t> ahead_;    // machines that run ahead
   std::vector<uint32_t> active_;   // machines that take part in the current step

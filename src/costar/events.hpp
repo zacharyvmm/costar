@@ -24,7 +24,21 @@ struct HostEvent {
   struct PlantStep {
     uint32_t plant;
   };
-  using What = std::variant<Action, Delivery, PlantStep>;
+  // Model::wake().
+  struct ModelTimer {
+    uint32_t model;
+    uint32_t part;
+    uint32_t timer;
+    uint64_t start;
+  };
+  // Set the bits `mask` of a register to those of `value`.
+  struct RegisterChange {
+    Endpoint to;
+    uint32_t reg;
+    uint32_t mask;
+    uint32_t value;
+  };
+  using What = std::variant<Action, Delivery, PlantStep, ModelTimer, RegisterChange>;
 
   Time at;
   uint64_t sequence;

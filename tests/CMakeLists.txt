@@ -5,7 +5,7 @@ FetchContent_Declare(doctest
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(doctest)
 
-add_executable(costar_tests main.cpp cpu_test.cpp freertos_test.cpp devices_test.cpp host_test.cpp models_test.cpp pcap_test.cpp scenario_test.cpp
+add_executable(costar_tests main.cpp cpu_test.cpp freertos_test.cpp devices_test.cpp host_test.cpp models_test.cpp parts_test.cpp pcap_test.cpp scenario_test.cpp
   session_test.cpp trace_test.cpp wires_test.cpp)
 target_link_libraries(costar_tests PRIVATE costar doctest::doctest)
 if(NOT WIN32)
@@ -14,6 +14,7 @@ endif()
 costar_instrument(costar_tests)
 costar_optimize_by_default(costar_tests)
 target_compile_definitions(costar_tests PRIVATE
+  COSTAR_PARTS_DIR="${PROJECT_SOURCE_DIR}/parts"
   BARE_PROBE="$<TARGET_FILE:bare_probe>"
   PING_PONG_1="$<TARGET_FILE:freertos_ping_pong_1>"
   PING_PONG_3="$<TARGET_FILE:freertos_ping_pong_3>"

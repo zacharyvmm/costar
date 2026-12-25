@@ -1,0 +1,181 @@
+# DS3231: a real-time clock with two alarms and a thermometer, on I2C.
+#
+# It starts at 2000-01-01 00:00:00 (a Saturday; day 1 of its week), stopped-flag
+# set, as one without a battery does.  Not modelled: the 32 kHz output.
+
+name = "DS3231"
+on_reset = ["counts = round(temperature / 0.25)", "start(tick, 1000000)"]
+# What a transaction wrote of the time takes effect together.
+on_stop = [
+  "if dirty && set_weekday < 0: set_weekday = weekday_code",  # a count of its own
+  "if set_seconds >= 0: since = time_us()",
+  "if set_seconds < 0 && dirty: since = since + div(time_us() - since, 1000000) * 1000000",
+  "if dirty: base = date(2000 + 100 * (set_month < 0 ? div(year(shown) - 2000, 100) : century) + (set_year < 0 ? year(shown) % 100 : set_year), set_month < 0 ? month(shown) : set_month, set_day < 0 ? day(shown) : set_day, set_hours < 0 ? hour(shown) : set_hours, set_minutes < 0 ? minute(shown) : set_minutes, set_seconds < 0 ? second(shown) : set_seconds)",
+  "if set_weekday >= 0: weekday_from = set_weekday - div(base, 86400)",
+  "if dirty: start(tick, 1000000 - (time_us() - since))",
+  "dirty = 0",
+  "set_seconds = -1", "set_minutes = -1", "set_hours = -1", "set_weekday = -1",
+  "set_day = -1", "set_month = -1", "set_year = -1",
+]
+
+[i2c]
+address = 0x68
+
+[quantity.temperature]
+register = 0  # of the part's device, in thousandths
+per_unit = 1000
+initial = 25
+unit = "degrees Celsius"
+
+[variable]
+base = 0           # the time, in seconds since 2000, when it was `since`
+since = 0          # in microseconds of virtual time
+shown = 0          # the time when the transaction's first write came
+weekday_from = 1   # the day of the week of 2000-01-01
+half_days = 0      # 12-hour mode
+century = 0        # as last written with the month
+counts = 0         # the temperature, in quarters of a degree
+ticks_left = 64  # ticks until it is measured again
+wave = 1           # the square wave
+dirty = 0
+set_seconds = -1
+set_minutes = -1
+set_hours = -1
+set_weekday = -1
+set_day = -1
+set_month = -1
+set_year = -1
+
+[timer.tick]
+run = [
+  "start(tick, 1000000)",
+  "if match1: status.a1f = 1",
+  "if match2: status.a2f = 1",
+  "ticks_left = ticks_left - 1",
+  "if ticks_left == 0: counts = round(temperature / 0.25)",
+  "if ticks_left == 0: ticks_left = 64",
+]
+
+[timer.convert]
+run = "counts = round(temperature / 0.25)"
+
+[timer.square]
+run = ["wave = !wave", "if !control.intcn: start(square, half_wave)"]
+
+[register.seconds]
+address = 0x00
+value = "bcd(second(now))"
+on_write = ["if !dirty: shown = now", "dirty = 1", "set_seconds = unbcd(written & 0x7F)"]
+
+[register.minutes]
+address = 0x01
+value = "bcd(minute(now))"
+on_write = ["if !dirty: shown = now", "dirty = 1", "set_minutes = unbcd(written & 0x7F)"]
+
+[register.hours]
+address = 0x02
+value = "hour_code"
+on_write = [
+  "if !dirty: shown = now",
+  "dirty = 1",
+  "half_days = written >> 6 & 1",
+  "set_hours = half_days ? unbcd(written & 0x1F) % 12 + (written & 0x20 ? 12 : 0) : unbcd(written & 0x3F)",
+]
+
+[register.weekday]
+address = 0x03
+value = "weekday_code"
+on_write = ["if !dirty: shown = now", "dirty = 1", "set_weekday = written & 7"]
+
+[register.day]
+address = 0x04
+value = "bcd(day(now))"
+on_write = ["if !dirty: shown = now", "dirty = 1", "set_day = unbcd(written & 0x3F)"]
+
+[register.month]
+address = 0x05
+value = "bcd(month(now)) | (year(now) >= 2100) << 7"
+on_write = ["if !dirty: shown = now", "dirty = 1", "set_month = unbcd(written & 0x1F)", "century = written >> 7"]
+
+[register.year]
+address = 0x06
+value = "bcd((year(now) - 2000) % 100)"
+on_write = ["if !dirty: shown = now", "dirty = 1", "set_year = unbcd(written)"]
+
+# Bit 7 of each: any value matches.
+[register.alarm1_seconds]
+address = 0x07
+writable = 0xFF
+
+[register.alarm1_minutes]
+address = 0x08
+writable = 0xFF
+
+[register.alarm1_hours]
+address = 0x09
+writable = 0xFF
+
+[register.alarm1_day]
+address = 0x0A
+writable = 0xFF
+
+[register.alarm2_minutes]
+address = 0x0B
+writable = 0xFF
+
+[register.alarm2_hours]
+address = 0x0C
+writable = 0xFF
+
+[register.alarm2_day]
+address = 0x0D
+writable = 0xFF
+
+[register.control]
+address = 0x0E
+reset = 0x1C
+writable = 0xDF
+fields = { rs = "4:3", intcn = 2, a2ie = 1, a1ie = 0 }
+value = "control | running(convert) << 5"
+on_write = [
+  "if written & 0x20: start(convert, 125000)",
+  "if !control.intcn && !running(square): start(square, half_wave)",
+]
+
+[register.status]
+address = 0x0F
+reset = 0x88
+writable = 0x08
+fields = { osf = 7, a2f = 1, a1f = 0 }
+on_write = "status = status & (written | 0x7C)"
+
+[register.aging]
+address = 0x10
+writable = 0xFF
+
+[register.temperature_high]
+address = 0x11
+value = "counts >> 2"
+
+[register.temperature_low]
+address = 0x12
+value = "counts << 6"
+next = 0x00
+
+[value]
+now = "base + div(time_us() - since, 1000000)"
+hour_code = "half_days ? 0x40 | (hour(now) >= 12) << 5 | bcd((hour(now) + 11) % 12 + 1) : bcd(hour(now))"
+weekday_code = "((weekday_from + div(now, 86400) - 1) % 7 + 7) % 7 + 1"
+minute1 = "alarm1_minutes & 0x80 || alarm1_minutes == bcd(minute(now))"
+hour1 = "alarm1_hours & 0x80 || alarm1_hours == hour_code"
+day1 = "alarm1_day & 0x80 || (alarm1_day & 0x40 ? (alarm1_day & 0x0F) == weekday_code : alarm1_day == bcd(day(now)))"
+match1 = "(alarm1_seconds & 0x80 || alarm1_seconds == bcd(second(now))) && minute1 && hour1 && day1"
+minute2 = "alarm2_minutes & 0x80 || alarm2_minutes == bcd(minute(now))"
+hour2 = "alarm2_hours & 0x80 || alarm2_hours == hour_code"
+day2 = "alarm2_day & 0x80 || (alarm2_day & 0x40 ? (alarm2_day & 0x0F) == weekday_code : alarm2_day == bcd(day(now)))"
+match2 = "second(now) == 0 && minute2 && hour2 && day2"
+half_wave = "control.rs == 0 ? 500000 : control.rs == 1 ? 488.28125 : control.rs == 2 ? 122.0703125 : 61.03515625"
+
+# INT/SQW, which is only pulled low.
+[pin.int]
+level = "control.intcn ? !(status.a1f && control.a1ie || status.a2f && control.a2ie) : wave"

@@ -16,7 +16,10 @@
 #include <toml++/toml.hpp>
 
 #include "costar.h"
+#include "costar/csv.hpp"
 #include "costar/qemu/guest_cpu.hpp"
+#include "costar/part_file.hpp"
+#include "costar/part_model.hpp"
 #include "costar/target/board_file.hpp"
 #include "costar/world.hpp"
 
@@ -72,7 +75,11 @@ class Parser {
     for_each_table(root, "machine", [&](const toml::table& t) { scenario_.machines.push_back(machine(t)); });
     for_each_table(root, "wire", [&](const toml::table& t) { scenario_.wires.push_back(wire(t)); });
     for_each_table(root, "model", [&](const toml::table& t) { scenario_.models.push_back(model(t)); });
-    for_each_table(root, "input", [&](const toml::table& t) { scenario_.inputs.push_back(input(t)); });
+    size_t inputs = 0;
+    for_each_table(root, "input", [&](const toml::table& t) {
+      const std::string what = "input " + std::to_string(++inputs);
+      t.contains("csv") ? recorded_inputs(t, what) : scenario_.inputs.push_back(input(t, what));
+    });
     for_each_table(root, "plant", [&](const toml::table& t) { scenario_.plants.push_back(plant(t)); });
     for_each_table(root, "bridge", [&](const toml::table& t) { scenario_.bridges.push_back(bridge(t)); });
     if (const toml::node* expect = root.get("expect")) {
@@ -507,12 +514,17 @@ class Parser {
     return spec;
   }
 
-  target::BoardSpec load_board(const std::string& board, const std::string& what) const {
+  // Where boards and parts are looked for, before those that costar ships.
+  std::vector<fs::path> search_dirs() const {
     std::vector<fs::path> dirs{dir_};
     dirs.insert(dirs.end(), other_dirs_.begin(), other_dirs_.end());
     dirs.insert(dirs.end(), image_dirs_.begin(), image_dirs_.end());
+    return dirs;
+  }
+
+  target::BoardSpec load_board(const std::string& board, const std::string& what) const {
     try {
-      return boards_.load(board, dirs);
+      return boards_.load(board, search_dirs());
     } catch (const std::exception& failure) {
       fail(what + ": board '" + board + "': " + failure.what());
     }
@@ -680,25 +692,25 @@ class Parser {
       part.program_time = time(t, "program_time", what).value_or(0);
       part.erase_time = time(t, "erase_time", what).value_or(0);
       spec.part = std::move(part);
+    } else if (type == "part") {
+      spec.part = part(t, bus, what);
     } else {
-      fail(what + ": type must be i2c-registers, i2c-eeprom or spi-nor");
+      fail(what + ": type must be i2c-registers, i2c-eeprom, spi-nor or part");
     }
     // The other models on its bus are of its kind, and answer other
     // addresses or chip selects.
     const auto [first, count] = addresses(spec);
     for (const ModelSpec& other : scenario_.models) {
       if (other.bus != spec.bus) continue;
-      if (is_spi(other) != is_spi(spec)) fail(what + ": I2C and SPI models can't share " + bus);
+      if (other.is_spi() != spec.is_spi()) fail(what + ": I2C and SPI models can't share " + bus);
       const auto [other_first, other_count] = addresses(other);
       if (first < other_first + other_count && other_first < first + count) {
-        fail(what + ": another model on " + bus + " answers " + (is_spi(spec) ? "chip select " : "I2C address ") +
+        fail(what + ": another model on " + bus + " answers " + (spec.is_spi() ? "chip select " : "I2C address ") +
              std::to_string(std::max(first, other_first)));
       }
     }
     return spec;
   }
-
-  static bool is_spi(const ModelSpec& spec) { return std::holds_alternative<SpiNorSpec>(spec.part); }
 
   // The I2C addresses (or SPI chip selects) a model answers: the first, and
   // how many.
@@ -706,8 +718,85 @@ class Parser {
     if (const auto* part = std::get_if<I2cEepromSpec>(&spec.part)) {
       return {part->address, i2c_eeprom_address_count(*part, device_of(part->memory).size)};
     }
-    if (const auto* part = std::get_if<SpiNorSpec>(&spec.part)) return {part->chip_select, 1};
-    return {std::get<I2cRegistersSpec>(spec.part).address, 1};
+    return {spec.address(), 1};
+  }
+
+  // A part that a file describes.
+  PartSpec part(const toml::table& t, const std::string& bus, const std::string& what) const {
+    allow_keys(t, what, {"type", "part", "bus", "address", "chip_select", "device", "pins", "initial", "faults"});
+    const std::string name = required_string(t, "part", what);
+    PartSpec spec;
+    try {
+      spec.type = load_part(find_part(name, search_dirs()));
+    } catch (const std::exception& failure) {
+      fail(what + ": " + failure.what());
+    }
+    const auto chip_select = optional_integer(t, "chip_select", what, 0, 255);
+    const auto address = optional_integer(t, "address", what, 0, 0x7f);
+    if (chip_select && address) fail(what + ": give its address (on I2C) or its chip_select (on SPI)");
+    spec.spi = chip_select || !spec.type->i2c;
+    if (spec.spi) {
+      if (!chip_select) fail(what + " needs its chip_select");
+      spec.address = static_cast<uint8_t>(*chip_select);
+    } else {
+      const std::optional<uint8_t> usual = spec.type->i2c->address;
+      if (!address && !usual) fail(what + " needs its 7-bit I2C address");
+      spec.address = address ? static_cast<uint8_t>(*address) : *usual;
+    }
+    spec.device = endpoint(required_string(t, "device", what), DeviceKind::Registers, what);
+    if (spec.device.machine != endpoint(bus, DeviceKind::Channel, what).machine) {
+      fail(what + ": its device must be on the same machine as its bus " + bus);
+    }
+    if (const toml::node* pins = t.get("pins")) {
+      if (!pins->is_table()) fail(what + ": pins must be a table");
+      for (const auto& [pin, to] : *pins->as_table()) {
+        if (!to.is_string()) fail(what + ": pin " + std::string(pin.str()) + " must be a string");
+        spec.pins.push_back(part_pin(std::string(pin.str()), *to.value<std::string>(), what));
+      }
+    }
+    if (const toml::node* initial = t.get("initial")) {
+      if (!initial->is_table()) fail(what + ": initial must be a table");
+      for (const auto& [quantity, value] : *initial->as_table()) {
+        if (!value.is_number()) fail(what + ": initial " + std::string(quantity.str()) + " must be a number");
+        spec.initial.emplace(quantity.str(), *value.value<double>());
+      }
+    }
+    spec.nacks = nacks(t, what);
+    if (spec.spi && !spec.nacks.empty()) fail(what + ": only a part on I2C can NACK its address");
+    try {
+      PartModel{spec};
+    } catch (const std::exception& failure) {
+      fail(what + ": " + failure.what());
+    }
+    return spec;
+  }
+
+  // Where a part's pin goes: "machine.gpio.9", pin 9 of a GPIO device, or
+  // "machine.device[41]", a register that is 1 while the pin is high.
+  PartPin part_pin(const std::string& pin, const std::string& to, const std::string& what) const {
+    if (to.ends_with(']')) {
+      const auto [device, reg] = register_place(to, what + ": pin " + pin);
+      return {pin, device, reg, 1};
+    }
+    const size_t split = to.rfind('.');
+    uint32_t number = 0;
+    const char* end = to.data() + to.size();
+    const char* start = split == std::string::npos ? end : to.data() + split + 1;
+    const auto [stop, error] = std::from_chars(start, end, number);
+    if (error != std::errc() || stop != end) {
+      fail(what + ": pin " + pin + " goes to '" + to + "', which should be machine.gpio.pin or machine.device[register]");
+    }
+    const Endpoint device = endpoint(to.substr(0, split), DeviceKind::Registers, what);
+    if (!scenario_.machines[device.machine].target) {
+      if (number > 31) fail(what + ": pin " + pin + ": a GPIO device has pins 0 to 31");
+      return {pin, device, 0, 1u << number};
+    }
+    // A board's pins each have a register that drives them: STM32 ports have 16
+    // pins, from register 16, and SiFive's have 32, from 32.
+    const bool stm32 = device.device.size() == 5 && device.device.starts_with("gpio") && std::isalpha(static_cast<unsigned char>(device.device[4]));
+    const uint32_t pins = stm32 ? 16 : 32;
+    if (number >= pins) fail(what + ": pin " + pin + ": " + device.device + " has pins 0 to " + std::to_string(pins - 1));
+    return {pin, device, pins + number, 1};
   }
 
   // A model's `faults`: windows in which it NACKs its address.
@@ -727,8 +816,7 @@ class Parser {
     return out;
   }
 
-  Input input(const toml::table& t) const {
-    const std::string what = "input " + std::to_string(scenario_.inputs.size() + 1);
+  Input input(const toml::table& t, const std::string& what) const {
     allow_keys(t, what, {"at_ms", "at_us", "at_ns", "target", "deliver", "deliver_hex", "send", "send_hex", "write",
                          "write_hex", "offset", "register", "value", "power", "symbol"});
     const std::string target = required_string(t, "target", what);
@@ -791,6 +879,87 @@ class Parser {
       fail(what + ": offset goes with write");
     }
     return in;
+  }
+
+  // [[input]] with `csv`: a file's columns, each played into a register.  A row
+  // whose value is the same as before, or isn't there, writes nothing.
+  void recorded_inputs(const toml::table& t, const std::string& what) {
+    allow_keys(t, what, {"csv", "at_ms", "at_us", "at_ns", "time", "time_unit", "columns"});
+    struct Column {
+      size_t place;
+      std::string name;
+      Endpoint target;
+      uint32_t reg;
+      double scale = 1;
+      double offset = 0;
+      std::optional<uint32_t> last = {};
+    };
+    const std::map<std::string, double> units{{"s", 1e9}, {"ms", 1e6}, {"us", 1e3}, {"ns", 1}};
+    const auto unit = units.find(optional_string(t, "time_unit", what).value_or("ms"));
+    if (unit == units.end()) fail(what + ": time_unit must be s, ms, us or ns");
+    const Time start = time(t, "at", what).value_or(0);
+    const toml::table* columns = t["columns"].as_table();
+    if (columns == nullptr || columns->empty()) fail(what + ": needs columns: { name = \"machine.device[register]\" }");
+    try {
+      const CsvFile file(dir_ / required_string(t, "csv", what));
+      const size_t when = file.column(optional_string(t, "time", what).value_or("time"));
+      std::vector<Column> all;
+      for (const auto& [name, node] : *columns) {
+        const std::string column = what + " column '" + std::string(name.str()) + "'";
+        const toml::table* more = node.as_table();
+        if (more != nullptr) allow_keys(*more, column, {"target", "scale", "offset"});
+        const auto target = more != nullptr ? required_string(*more, "target", column) : node.value<std::string>();
+        if (!target) fail(column + " must be \"machine.device[register]\", or a table with that as its target");
+        const auto [device, reg] = register_place(*target, column);
+        all.push_back({.place = file.column(name.str()), .name = std::string(name.str()), .target = device, .reg = reg});
+        if (more != nullptr) {
+          all.back().scale = optional_number(*more, "scale", column).value_or(1);
+          all.back().offset = optional_number(*more, "offset", column).value_or(0);
+        }
+      }
+      Time last = start;
+      for (const CsvFile::Row& row : file.rows()) {
+        const double at = std::round(file.number(row, when) * unit->second);
+        if (!(at >= 0) || at >= 9e18) file.fail(row, "its time must be positive, and fit in 64-bit nanoseconds");
+        const Time now = time_add(start, static_cast<Time>(at));
+        if (now < last) file.fail(row, "times go backwards");
+        last = now;
+        for (Column& column : all) {
+          if (row.fields[column.place].empty()) continue;
+          const double value = std::round(file.number(row, column.place) * column.scale + column.offset);
+          if (!(value >= INT32_MIN && value <= UINT32_MAX)) {
+            file.fail(row, "column '" + column.name + "' gives " + std::to_string(value) + ", which doesn't fit in a register");
+          }
+          const auto written = static_cast<uint32_t>(static_cast<int64_t>(value));
+          if (column.last == written) continue;
+          column.last = written;
+          scenario_.inputs.push_back({.kind = Input::Kind::SetRegister, .at = now, .target = column.target,
+                                      .reg = column.reg, .value = written});
+        }
+      }
+    } catch (const std::runtime_error& error) {
+      const std::string text = error.what();
+      if (text.starts_with(source_.string() + ": ")) throw;
+      fail(what + ": " + text);
+    }
+  }
+
+  // "machine.device[41]": a register of a registers device.
+  std::pair<Endpoint, uint32_t> register_place(const std::string& text, const std::string& what) const {
+    const size_t open = text.rfind('[');
+    uint32_t reg = 0;
+    const char* const end = text.data() + text.size() - 1;
+    if (open == std::string::npos || text.back() != ']') fail(what + ": '" + text + "' should be machine.device[register]");
+    const auto [stop, error] = std::from_chars(text.data() + open + 1, end, reg);
+    if (error != std::errc() || stop != end) fail(what + ": '" + text + "' should be machine.device[register]");
+    return {endpoint(text.substr(0, open), DeviceKind::Registers, what), reg};
+  }
+
+  std::optional<double> optional_number(const toml::table& t, std::string_view key, const std::string& what) const {
+    const toml::node* node = t.get(key);
+    if (node == nullptr) return std::nullopt;
+    if (!node->is_number()) fail(what + ": " + std::string(key) + " must be a number");
+    return node->value<double>();
   }
 
   BridgeSpec bridge(const toml::table& t) const {

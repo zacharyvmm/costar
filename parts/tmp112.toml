@@ -1,0 +1,82 @@
+# TMP112: a temperature sensor on I2C (also a TMP102, whose registers are the same).
+#
+# It converts for 26 ms, 0.25 to 8 times a second, or once in shutdown when asked.
+# The ALERT pin is a comparator or an interrupt, after the fault queue's count.
+
+name = "TMP112"
+on_reset = "start(conversion, 26000)"
+
+[i2c]
+address = 0x48
+increment = false
+
+[quantity.temperature]
+register = 0  # of the part's device, in thousandths
+per_unit = 1000
+initial = 25
+unit = "degrees Celsius"
+
+[variable]
+counts = 0     # the last conversion, in sixteenths of a degree
+faults = 0     # conversions in a row beyond the limit
+tripped = 0    # beyond the high limit, and not below the low one since
+flagged = 0    # interrupt mode: since then nothing was read
+
+[timer.conversion]
+run = [
+  "counts = clamp(round(temperature / 0.0625), -2048, config.em ? 2400 : 2047)",
+  "faults = beyond ? faults + 1 : 0",
+  "if faults >= needed: flagged = config.tm",
+  "if faults >= needed: tripped = !tripped",
+  "if beyond == 0: faults = 0",
+  "if !config.sd: start(pause, period - 26000)",
+]
+
+[timer.pause]
+run = "start(conversion, 26000)"
+
+[register.temperature_out]
+address = 0
+bytes = 2
+value = "config.em ? counts << 3 | 1 : counts << 4"
+on_read = "flagged = 0"
+
+[register.config]
+address = 1
+bytes = 2
+reset = 0x60A0
+writable = 0x1FD0
+fields = { f = "12:11", pol = 10, tm = 9, sd = 8, cr = "7:6", em = 4 }
+# Bit 15 says that a conversion asked for in shutdown is done, and bit 5 is the
+# comparator's, whatever the mode.
+value = "config & 0x7FDF | (config.sd && !running(conversion)) << 15 | (tripped == config.pol) << 5"
+on_read = "flagged = 0"
+on_write = [
+  "if config.sd: stop(pause)",
+  "if written & 0x8000 && config.sd: start(conversion, 26000)",
+  "if !config.sd && !running(conversion) && !running(pause): start(conversion, 26000)",
+]
+
+[register.t_low]
+address = 2
+bytes = 2
+reset = 0x4B00  # 75 degrees
+writable = 0xFFF8
+on_read = "flagged = 0"
+
+[register.t_high]
+address = 3
+bytes = 2
+reset = 0x5000  # 80 degrees
+writable = 0xFFF8
+on_read = "flagged = 0"
+
+[value]
+low = "config.em ? signed(t_low >> 3, 13) : signed(t_low >> 4, 12)"
+high = "config.em ? signed(t_high >> 3, 13) : signed(t_high >> 4, 12)"
+beyond = "tripped ? counts < low : counts >= high"
+needed = "config.f == 0 ? 1 : 2 * config.f"
+period = "config.cr == 0 ? 4000000 : config.cr == 1 ? 1000000 : config.cr == 2 ? 250000 : 125000"
+
+[pin.alert]
+level = "(config.tm ? flagged : tripped) == config.pol"
