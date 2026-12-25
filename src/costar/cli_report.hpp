@@ -32,6 +32,9 @@ class HostRecording {
   HostRecording(std::filesystem::path file, const Scenario& scenario, const std::vector<Override>& overrides);
 
   void add(Time at, const Endpoint& endpoint, const Frame& frame);
+  // Where the trace of a recording in `file` goes.
+  static std::filesystem::path golden_of(std::filesystem::path file) { return file.replace_extension(".trace"); }
+
   // The run ended.  Writes both files.
   void write(const Run& run);
 

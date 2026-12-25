@@ -264,6 +264,12 @@ def record(tools):
     check("PASS" in tools.run("test", recorded).stdout, "costar test")
     useless = tools.run("run", alone, "--record", recorded, status=1)
     check("nothing comes from the host" in useless.stderr, useless.stderr)
+    # Neither the trace nor the scenario that runs may be overwritten.
+    before = alone.read_text()
+    for taken, why in [(tools.out / "session.trace", "is where the trace would go"), (alone, "is the scenario that runs")]:
+        refused = tools.run("run", alone, "--console", "node.uart0", "--record", taken, status=2)
+        check(why in refused.stderr, refused.stderr)
+    check(alone.read_text() == before and recorded.read_text() == text, "a refused recording changed a file")
 
 
 def packets_of(file):
