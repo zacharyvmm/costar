@@ -38,6 +38,9 @@ bool debugger_attached();
 // Stop in the debugger that is attached.
 void break_into_debugger();
 
+// This program's own file; empty if the system won't say.
+std::filesystem::path program_file();
+
 // The stack that this host thread runs on (AddressSanitizer needs to know).
 std::span<const char> thread_stack();
 

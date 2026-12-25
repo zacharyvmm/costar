@@ -1,0 +1,319 @@
+// USART and UART (RM0090 ch. 30), on a costar channel device of the same name.
+//
+// A byte is a one-byte frame, sent when its start bit goes out: the wire models
+// the line.  Bytes that arrive in one frame are received one after the other at
+// the receiver's own bit rate, the first at once.  Bit times come from BRR and
+// the bus clock.
+//
+// Frames carry bytes, so 9-bit data (without parity), breaks, smartcard and
+// synchronous modes are unsupported.  CTS is always asserted.
+//
+// Board: `irqs` = the interrupt.  Parameters:
+//   loopback      TX is wired to RX
+//   line_errors   adds a registers device `<name>-line`: writing register 0
+//                 makes the next byte arrive with errors: 1 parity, 2 framing,
+//                 4 noise
+#include <algorithm>
+#include <deque>
+#include <format>
+
+#include "costar/target/stm32/dma.hpp"
+#include "costar/target/stm32/types.hpp"
+
+namespace costar::target::stm32 {
+
+namespace {
+
+enum : uint32_t { SR = 0x00, DR = 0x04, BRR = 0x08, CR1 = 0x0C, CR2 = 0x10, CR3 = 0x14, GTPR = 0x18 };
+
+// SR
+constexpr uint32_t kParityError = bit(0), kFramingError = bit(1), kNoise = bit(2), kOverrun = bit(3), kIdle = bit(4),
+                   kReceived = bit(5), kComplete = bit(6), kEmpty = bit(7), kBreak = bit(8), kCts = bit(9);
+// Cleared by reading SR, then DR.
+constexpr uint32_t kReadToClear = kParityError | kFramingError | kNoise | kOverrun | kIdle;
+// CR1
+constexpr uint32_t kSendBreak = bit(0), kMute = bit(1), kReceiverOn = bit(2), kTransmitterOn = bit(3), kIdleIe = bit(4),
+                   kReceivedIe = bit(5), kCompleteIe = bit(6), kEmptyIe = bit(7), kParityIe = bit(8), kOddParity = bit(9),
+                   kParity = bit(10), kWakeOnAddress = bit(11), k9Bits = bit(12), kOn = bit(13), kOversample8 = bit(15);
+// CR2
+constexpr uint32_t kBreakIe = bit(6), kClockOut = bit(11);
+// CR3
+constexpr uint32_t kErrorIe = bit(0), kHalfDuplex = bit(3), kSmartcard = bit(5), kDmaReceive = bit(6),
+                   kDmaTransmit = bit(7), kRtsFlow = bit(8), kCtsIe = bit(10);
+
+class Usart final : public Model {
+ public:
+  Usart(Chip& chip, const PeripheralSpec& spec)
+      : Model(chip, spec,
+              {{SR, "SR", kEmpty | kComplete}, {DR, "DR"}, {BRR, "BRR"}, {CR1, "CR1"}, {CR2, "CR2"}, {CR3, "CR3"},
+               {GTPR, "GTPR"}}),
+        loopback_(flag_param(spec, "loopback", false)),
+        line_errors_(flag_param(spec, "line_errors", false)) {}
+
+  std::vector<DeviceSpec> devices() const override {
+    std::vector<DeviceSpec> all{{.name = name(), .kind = DeviceKind::Channel}};
+    if (line_errors_) all.push_back({.name = name() + "-line", .kind = DeviceKind::Registers});
+    return all;
+  }
+
+  void receive(std::string_view, Frame frame) override {
+    if (line_.empty()) next_receive_ = std::max(next_receive_, chip_.now());
+    line_.insert(line_.end(), frame.begin(), frame.end());
+    take_from_line();
+  }
+
+  void input(std::string_view, uint32_t reg, uint32_t value) override {
+    if (reg == 0) next_errors_ = value & (kParityError | kFramingError | kNoise);
+  }
+
+ private:
+  void connect() override {
+    transmit_dma_.connect(chip_, name() + "_tx");
+    receive_dma_.connect(chip_, name() + "_rx");
+  }
+
+  void on_reset() override {
+    status_read_ = 0;
+    shifting_ = false;
+    sent_at_ = kNever;
+    holding_ = 0;
+    received_ = 0;
+    next_receive_ = 0;
+    idle_at_ = kNever;
+    held_back_ = false;
+    transmit_dma_.reset();
+    receive_dma_.reset();
+  }
+
+  void on_state(StateIo& io) override {
+    io(line_, next_errors_, status_read_, holding_, shift_, received_, shifting_, sent_at_, next_receive_, idle_at_,
+       held_back_);
+    transmit_dma_.state(io);
+    receive_dma_.state(io);
+  }
+
+  // ── Registers ───────────────────────────────────────────────────────
+
+  uint32_t value(uint32_t reg) const override { return reg == DR ? received_ : reg_(reg); }
+
+  uint32_t on_read(uint32_t reg) override {
+    if (reg == SR) {
+      status_read_ = reg_(SR);
+    } else if (reg == DR) {
+      reg_(SR) &= ~(status_read_ & kReadToClear) & ~kReceived;
+      status_read_ &= ~kReadToClear;
+      const uint32_t data = received_;
+      update();
+      if (held_back_) {
+        next_receive_ = std::max(next_receive_, chip_.now());
+        take_from_line();
+      }
+      return data;
+    }
+    return reg_(reg);
+  }
+
+  void on_write(uint32_t reg, uint32_t value) override {
+    switch (reg) {
+      case SR: reg_(SR) &= value | ~(kReceived | kComplete | kBreak | kCts); break;
+      case DR: write_data(static_cast<uint8_t>(value)); break;
+      case CR1: write_control(value); break;
+      case CR2:
+        if ((value & kClockOut) != 0) return unsupported("synchronous mode (CR2.CLKEN)");
+        reg_(CR2) = value;
+        break;
+      case CR3:
+        if ((value & kSmartcard) != 0) return unsupported("smartcard mode (CR3.SCEN)");
+        reg_(CR3) = value;
+        break;
+      default: reg_(reg) = value & 0xFFFF;
+    }
+    update();
+  }
+
+  void write_control(uint32_t value) {
+    const uint32_t before = reg_(CR1);
+    reg_(CR1) = value & ~kSendBreak;
+    if ((value & kSendBreak) != 0) return unsupported("a break (CR1.SBK): frames carry only bytes");
+    const bool on = (value & kOn) != 0 && (value & (kTransmitterOn | kReceiverOn)) != 0;
+    if (on && (value & k9Bits) != 0 && (value & kParity) == 0) return unsupported("9-bit data without parity (CR1.M)");
+    if ((before & kOn) != 0 && (value & kOn) == 0) {
+      shifting_ = false;
+      sent_at_ = kNever;
+      idle_at_ = kNever;
+      reg_(SR) |= kEmpty | kComplete;
+      schedule_next();
+    }
+  }
+
+  // ── Bit times ───────────────────────────────────────────────────────
+
+  // Half bits in a frame: start, data with parity, stop.
+  unsigned half_bits() const {
+    static constexpr unsigned kStop[] = {2, 1, 4, 3};
+    return 2 + 2 * ((reg_(CR1) & k9Bits) != 0 ? 9 : 8) + kStop[bits(reg_(CR2), 12, 2)];
+  }
+
+  // Clock cycles per bit.
+  uint32_t divisor() const {
+    const uint32_t brr = reg_(BRR);
+    return (reg_(CR1) & kOversample8) != 0 ? ((brr & ~0xFu) + ((brr & 7) << 1)) / 2 : brr;
+  }
+
+  Time frame_time() const {
+    if (clock_hz() == 0 || divisor() == 0) return 0;
+    return ticks_to_ns(uint64_t{half_bits()} * divisor(), 2 * clock_hz());
+  }
+
+  // ── Transmitting ────────────────────────────────────────────────────
+
+  bool transmitting() const { return (~reg_(CR1) & (kOn | kTransmitterOn)) == 0; }
+  bool receiving() const { return (~reg_(CR1) & (kOn | kReceiverOn)) == 0; }
+
+  // With 7 data bits, the 8th is the parity.
+  uint8_t data_mask() const { return (reg_(CR1) & (k9Bits | kParity)) == kParity ? 0x7F : 0xFF; }
+
+  void write_data(uint8_t data) {
+    if ((status_read_ & kComplete) != 0) reg_(SR) &= ~kComplete;
+    status_read_ &= ~kComplete;
+    if (!transmitting()) return warn_once(DR | 1, "DR is written while the transmitter is off: the byte is lost");
+    if ((reg_(SR) & kEmpty) == 0) warn_once(DR | 2, "DR is written before the last byte was taken (TXE): that one is lost");
+    holding_ = data;
+    reg_(SR) &= ~kEmpty;
+    if (!shifting_) start_frame(chip_.now());
+  }
+
+  void start_frame(Time at) {
+    if (frame_time() == 0) return unsupported("sends without a bit rate (BRR is 0)");
+    shift_ = holding_ & data_mask();
+    shifting_ = true;
+    reg_(SR) = (reg_(SR) | kEmpty) & ~kComplete;
+    sent_at_ = at + frame_time();
+    chip_.send(name(), {shift_});
+    schedule_next();
+  }
+
+  void frame_sent() {
+    const Time end = sent_at_;
+    sent_at_ = kNever;
+    shifting_ = false;
+    if (loopback_ || (reg_(CR3) & kHalfDuplex) != 0) receive_byte(shift_, 0);
+    if ((reg_(SR) & kEmpty) == 0 && transmitting()) {
+      start_frame(end);  // back to back
+    } else {
+      reg_(SR) |= kComplete;
+    }
+  }
+
+  // ── Receiving ───────────────────────────────────────────────────────
+
+  // Receive what is due of the bytes that have arrived.
+  void take_from_line() {
+    held_back_ = false;
+    while (!line_.empty() && next_receive_ <= chip_.now()) {
+      if ((reg_(CR3) & kRtsFlow) != 0 && (reg_(SR) & kReceived) != 0) {
+        held_back_ = true;  // RTS tells the sender to wait
+        break;
+      }
+      const uint8_t data = line_.front();
+      line_.pop_front();
+      next_receive_ += frame_time();
+      receive_byte(data, next_errors_);
+      next_errors_ = 0;
+    }
+    schedule_next();
+    update();
+  }
+
+  void receive_byte(uint8_t data, uint32_t errors) {
+    if (!receiving()) return warn_once(CR1 | 1, "a byte arrives while the receiver is off: it is lost");
+    idle_at_ = chip_.now() + frame_time();
+    if ((reg_(CR1) & kMute) != 0 && !wakes(data)) return;
+    if ((reg_(SR) & kReceived) != 0) {
+      reg_(SR) |= kOverrun;  // DR keeps the older byte
+      return;
+    }
+    received_ = data & data_mask();
+    if (data_mask() == 0x7F) received_ |= parity_bit(received_) << 7;
+    if ((reg_(CR1) & (k9Bits | kParity)) == (k9Bits | kParity)) received_ |= parity_bit(received_) << 8;
+    reg_(SR) |= kReceived | errors;
+  }
+
+  uint32_t parity_bit(uint32_t data) const {
+    const bool odd_ones = __builtin_parity(data) != 0;
+    return odd_ones != ((reg_(CR1) & kOddParity) != 0) ? 1 : 0;
+  }
+
+  // In mute mode, an address byte (MSB set) with this node's address ends it.
+  bool wakes(uint8_t data) {
+    const bool addressed = (reg_(CR1) & kWakeOnAddress) != 0 && (data & 0x80) != 0 && (data & 0xF) == bits(reg_(CR2), 0, 4);
+    if (addressed) reg_(CR1) &= ~kMute;
+    return addressed;
+  }
+
+  void line_idle() {
+    idle_at_ = kNever;
+    if ((reg_(CR1) & kMute) != 0) {
+      if ((reg_(CR1) & kWakeOnAddress) == 0) reg_(CR1) &= ~kMute;
+      return;  // waking up doesn't set IDLE
+    }
+    reg_(SR) |= kIdle;
+  }
+
+  // ── Time and interrupts ─────────────────────────────────────────────
+
+  void schedule_next() {
+    const Time receive_at = line_.empty() || held_back_ ? kNever : std::max(next_receive_, chip_.now());
+    chip_.schedule(*this, std::min({sent_at_, receive_at, idle_at_}));
+  }
+
+  void on_time() override {
+    const Time now = chip_.now();
+    if (sent_at_ <= now) frame_sent();
+    const bool more = !line_.empty() && !held_back_;
+    if (more && next_receive_ <= now) take_from_line();
+    if (idle_at_ <= now) line_idle();
+    schedule_next();
+    update();
+  }
+
+  void on_clock() override { update(); }
+
+  void update() {
+    const uint32_t status = reg_(SR);
+    const uint32_t control = reg_(CR1);
+    const auto active = [&](uint32_t flags, uint32_t enable) { return (status & flags) != 0 && (control & enable) != 0; };
+    const bool errors = (status & (kFramingError | kNoise | kOverrun)) != 0 &&
+                        (~reg_(CR3) & (kErrorIe | kDmaReceive)) == 0;
+    const bool line = active(kEmpty, kEmptyIe) || active(kComplete, kCompleteIe) || active(kIdle, kIdleIe) ||
+                      active(kReceived | kOverrun, kReceivedIe) || active(kParityError, kParityIe) || errors ||
+                      ((status & kBreak) != 0 && (reg_(CR2) & kBreakIe) != 0) ||
+                      ((status & kCts) != 0 && (reg_(CR3) & kCtsIe) != 0);
+    set_irq(0, line && (control & kOn) != 0);
+    transmit_dma_.set(transmitting() && (reg_(CR3) & kDmaTransmit) != 0 && (reg_(SR) & kEmpty) != 0);
+    receive_dma_.set((reg_(CR3) & kDmaReceive) != 0 && (reg_(SR) & kReceived) != 0);
+  }
+
+  const bool loopback_, line_errors_;
+  DmaRequest transmit_dma_, receive_dma_;
+
+  std::deque<uint8_t> line_;  // arrived, not yet received
+  uint32_t next_errors_ = 0;
+  uint32_t status_read_ = 0;  // SR as last read, for flags cleared by SR, then DR
+  uint8_t holding_ = 0;       // DR of the transmitter
+  uint8_t shift_ = 0;
+  uint32_t received_ = 0;     // DR of the receiver
+  bool shifting_ = false;
+  Time sent_at_ = kNever;
+  Time next_receive_ = 0;     // the next byte's end, at the earliest
+  Time idle_at_ = kNever;
+  bool held_back_ = false;    // by RTS
+};
+
+}  // namespace
+
+std::unique_ptr<Peripheral> make_usart(Chip& chip, const PeripheralSpec& spec) {
+  return std::make_unique<Usart>(chip, spec);
+}
+
+}  // namespace costar::target::stm32

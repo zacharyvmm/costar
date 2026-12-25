@@ -1,0 +1,48 @@
+# The ELF file of an STM32F401 (tests/target/arm/programs/stm32_boots.c) beside
+# a FreeRTOS image built for the host (firmware/freertos_echo), over a UART.
+# The STM32 counts its boots in flash and says which one this is; the echo
+# comes back in upper case and goes to its console.  The button resets the
+# chip, then it loses power: flash keeps the count through both.
+name = "stm32-and-freertos"
+duration_ms = 12
+
+[[machine]]
+name = "mcu"
+image = "stm32_boots.elf"
+board = "nucleo_f401re"
+devices = [{ name = "link", board_device = "usart1" }, { name = "console", board_device = "usart2" }]
+
+[[machine]]
+name = "echo"
+image = "freertos_echo.so"
+devices = [{ name = "uart", kind = "channel", irq = 1 }]
+
+[[wire]]
+endpoints = ["mcu.link", "echo.uart"]
+bits_per_second = 115200
+byte_stream = true
+
+[[input]]                # the button, PC13: down
+at_ms = 3
+target = "mcu.gpioc"
+register = 29
+value = 0
+
+[[input]]                # and up
+at_us = 3500
+target = "mcu.gpioc"
+register = 29
+value = 1
+
+[[input]]
+at_ms = 6
+target = "mcu"
+power = "off"
+
+[[input]]
+at_ms = 7
+target = "mcu"
+power = "on"
+
+[expect]
+trace = "stm32_and_freertos.trace"

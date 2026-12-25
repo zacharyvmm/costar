@@ -15,9 +15,7 @@
 #include <toml++/toml.hpp>
 
 #include "costar.h"
-#if __has_include("costar/target/board_file.hpp")
 #include "costar/target/board_file.hpp"
-#endif
 #include "costar/world.hpp"
 
 namespace costar {
@@ -337,12 +335,10 @@ class Parser {
   }
 
   target::BoardSpec load_board(const std::string& board, const std::string& what) const {
-    std::error_code error;
-    const fs::path beside = dir_ / board;
     std::vector<fs::path> dirs{dir_};
     dirs.insert(dirs.end(), image_dirs_.begin(), image_dirs_.end());
     try {
-      return boards_.load(fs::is_regular_file(beside, error) ? beside.string() : board, dirs);
+      return boards_.load(board, dirs);
     } catch (const std::exception& failure) {
       fail(what + ": board '" + board + "': " + failure.what());
     }
@@ -991,14 +987,7 @@ Override parse_override(std::string_view text) {
 
 const BoardSource& board_files() {
   static const BoardSource files{
-      .load = [](const std::string& name, const std::vector<fs::path>& dirs) -> target::BoardSpec {
-#if __has_include("costar/target/board_file.hpp")
-        return target::load_board(target::find_board(name, dirs));
-#else
-        (void)name, (void)dirs;
-        throw std::runtime_error("this costar can't read board files");
-#endif
-      },
+      .load = [](const std::string& name, const std::vector<fs::path>& dirs) { return target::load_board(target::find_board(name, dirs)); },
       .types = &target::catalog()};
   return files;
 }

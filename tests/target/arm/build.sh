@@ -42,6 +42,13 @@ freertos() {
     -semihosting-config enable=on,target=native </dev/null >"data/$name.txt" 2>&1
 }
 
+# stm32 NAME: firmware for an STM32F4 board, which QEMU doesn't have
+stm32() {
+  "${CROSS}gcc" -mcpu=cortex-m4 -mthumb -Os -s -ffreestanding -fno-common -nostdlib -Wall -Wextra \
+    -T programs/program.ld -Wl,--defsym,CODE=0x08000000,--defsym,RAM=0x20000000,--build-id=none,-n,--no-warn-rwx-segments \
+    "programs/$1.c" -o "data/$1.elf"
+}
+
 make_one() {
   case $1 in
     m0) corpus m0 100 1200 ;;
@@ -58,11 +65,12 @@ make_one() {
     trustzone-m33)
       program "$1" trustzone mps2-an505 0x10000000 0x38000000 -mcpu=cortex-m33 -mcmse -mfloat-abi=softfp -mfpu=fpv5-sp-d16 ;;
     freertos) freertos "$1" ;;
+    stm32_boots) stm32 "$1" ;;
     freertos-tickless) freertos "$1" -DconfigUSE_TICKLESS_IDLE=1 ;;
     *) echo "nothing called $1" >&2; exit 2 ;;
   esac
 }
 
 [ $# -gt 0 ] || set -- m0 m3 m4 m7 m33 exceptions-m0 exceptions-m3 exceptions-m4 exceptions-m7 exceptions-m33 trustzone-m33 \
-  freertos freertos-tickless
+  freertos freertos-tickless stm32_boots
 for name; do make_one "$name"; done

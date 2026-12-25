@@ -1,0 +1,361 @@
+#include "costar/target/board_file.hpp"
+
+#include <algorithm>
+#include <format>
+#include <iterator>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <toml++/toml.hpp>
+
+#include "costar/os.hpp"
+
+namespace costar::target {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+// A table of the board, merged from every file that has a part of it.
+struct Entry {
+  std::string name;
+  std::string where;  // "file:line" of its first part
+  std::vector<std::pair<std::string, toml::node_view<const toml::node>>> keys;
+  bool removed = false;
+};
+
+class Loader {
+ public:
+  BoardSpec load(const fs::path& file) {
+    read(file, "");
+    BoardSpec board{.name = name_, .core = core(), .memories = memories(), .aliases = aliases(), .peripherals = peripherals()};
+    check_overlaps(board);
+    return board;
+  }
+
+ private:
+  // ── Files ───────────────────────────────────────────────────────────
+
+  void read(const fs::path& path, const std::string& included_from) {
+    const fs::path file = path.lexically_normal();
+    if (std::ranges::find(open_, file) != open_.end()) {
+      throw std::runtime_error(included_from + ": " + file.string() + " includes itself");
+    }
+    toml::table root;
+    try {
+      std::error_code error;
+      if (!fs::is_regular_file(file, error)) {
+        throw std::runtime_error((included_from.empty() ? "" : included_from + ": ") + file.string() + ": no such board file");
+      }
+      root = toml::parse_file(file.string());
+    } catch (const toml::parse_error& error) {
+      throw std::runtime_error(std::format("{}:{}: {}", file.string(), error.source().begin.line, error.description()));
+    }
+    // Entries keep views into it.
+    const toml::table& table = *files_.emplace_back(std::make_unique<toml::table>(std::move(root)));
+    open_.push_back(file);
+    file_ = file.string();
+    if (const toml::node* include = table.get("include")) {
+      for (const std::string& name : include_names(*include)) {
+        read(file.parent_path() / name, at(*include));
+        file_ = file.string();
+      }
+    }
+    merge(table, file.stem().string());
+    open_.pop_back();
+  }
+
+  std::vector<std::string> include_names(const toml::node& include) const {
+    if (const auto name = include.value<std::string>()) return {*name};
+    std::vector<std::string> names;
+    if (const toml::array* list = include.as_array()) {
+      for (const toml::node& item : *list) {
+        const auto name = item.value<std::string>();
+        if (!name) fail(item, "include must be a file name or a list of them");
+        names.push_back(*name);
+      }
+      return names;
+    }
+    fail(include, "include must be a file name or a list of them");
+  }
+
+  std::string at(const toml::node& node) const { return std::format("{}:{}", file_, node.source().begin.line); }
+  [[noreturn]] void fail(const toml::node& node, const std::string& what) const { throw std::runtime_error(at(node) + ": " + what); }
+
+  void merge(const toml::table& root, const std::string& stem) {
+    name_ = stem;
+    for (const auto& [key, node] : in_order(root)) {
+      if (key == "include") continue;
+      if (key == "name") {
+        const auto name = node->value<std::string>();
+        if (!name) fail(*node, "name must be a string");
+        name_ = *name;
+      } else if (key == "core") {
+        merge(core_, "core", *node, "[core]");
+      } else if (key == "memory" || key == "alias" || key == "peripheral") {
+        if (!node->is_table()) fail(*node, std::format("{0} must be tables: [{0}.<name>]", key));
+        std::vector<Entry>& entries = key == "memory" ? memories_ : key == "alias" ? aliases_ : peripherals_;
+        for (const auto& [name, part] : in_order(*node->as_table())) {
+          auto entry = std::ranges::find(entries, name, &Entry::name);
+          if (entry == entries.end()) entry = entries.insert(entries.end(), Entry{});
+          merge(*entry, name, *part, std::format("[{}.{}]", key, name));
+        }
+      } else {
+        fail(*node, std::format("unknown key '{}'", key));
+      }
+    }
+  }
+
+  void merge(Entry& entry, const std::string& name, const toml::node& node, const std::string& what) {
+    if (!node.is_table()) fail(node, what + " must be a table");
+    const toml::table& table = *node.as_table();
+    if (const toml::node* remove = table.get("remove")) {
+      if (remove->value<bool>() != true || table.size() != 1) fail(*remove, what + ": remove must be true, with nothing else beside it");
+      if (entry.where.empty() || entry.removed) fail(*remove, what + ": there is nothing of that name to remove");
+      entry.removed = true;
+      entry.keys.clear();
+      return;
+    }
+    if (entry.where.empty() || entry.removed) entry = {.name = name, .where = at(node), .keys = {}};
+    for (const auto& [key, value] : in_order(table)) {
+      const auto old = std::ranges::find(entry.keys, key, [](const auto& pair) { return pair.first; });
+      const toml::node_view<const toml::node> view(*value);
+      if (old != entry.keys.end()) old->second = view; else entry.keys.emplace_back(key, view);
+      places_[value] = at(*value);
+    }
+  }
+
+  // A table's keys as they are written, not sorted.
+  static std::vector<std::pair<std::string, const toml::node*>> in_order(const toml::table& table) {
+    std::vector<std::pair<std::string, const toml::node*>> all;
+    std::vector<toml::source_position> positions;
+    for (const auto& [key, node] : table) {
+      const auto place = std::ranges::find_if(positions, [&](const auto& p) { return key.source().begin < p; });
+      const auto index = place - positions.begin();
+      positions.insert(place, key.source().begin);
+      all.emplace(all.begin() + index, std::string(key.str()), &node);
+    }
+    return all;
+  }
+
+  // ── Entries ─────────────────────────────────────────────────────────
+
+  // Reads an entry's keys; those left over are the type's parameters.
+  class Reader {
+   public:
+    Reader(const Loader& loader, const Entry& entry, std::string what)
+        : loader_(loader), entry_(entry), what_(std::move(what)), used_(entry.keys.size(), false) {}
+
+    std::string text(std::string_view key) {
+      const toml::node* node = take(key);
+      if (node == nullptr) missing(key);
+      if (const auto value = node->value_exact<std::string>()) return *value;
+      fail(*node, std::format("{} must be a string", key));
+    }
+
+    uint64_t number(std::string_view key, uint64_t most, std::optional<uint64_t> fallback = std::nullopt) {
+      const toml::node* node = take(key);
+      if (node == nullptr && !fallback) missing(key);
+      return node == nullptr ? *fallback : number(*node, key, most);
+    }
+
+    bool flag(std::string_view key, bool fallback) {
+      const toml::node* node = take(key);
+      if (node == nullptr) return fallback;
+      if (const auto value = node->value_exact<bool>()) return *value;
+      fail(*node, std::format("{} must be true or false", key));
+    }
+
+    std::vector<unsigned> numbers(std::string_view key) {
+      const toml::node* node = take(key);
+      if (node == nullptr) return {};
+      if (!node->is_array()) fail(*node, std::format("{} must be a list of numbers", key));
+      std::vector<unsigned> all;
+      for (const toml::node& item : *node->as_array()) {
+        all.push_back(static_cast<unsigned>(number(item, key, std::numeric_limits<unsigned>::max())));
+      }
+      return all;
+    }
+
+    Params params() {
+      Params all;
+      for (size_t i = 0; i < used_.size(); ++i) {
+        if (used_[i]) continue;
+        const auto& [key, view] = entry_.keys[i];
+        const toml::node& node = *view.node();
+        if (const auto text = node.value_exact<std::string>()) all[key] = *text;
+        else if (const auto number = node.value_exact<int64_t>()) all[key] = *number;
+        else if (const auto real = node.value_exact<double>()) all[key] = *real;
+        else if (const auto flag = node.value_exact<bool>()) all[key] = *flag;
+        else fail(node, std::format("{} must be a string, a number, true or false", key));
+      }
+      return all;
+    }
+
+    void finish() const {
+      for (size_t i = 0; i < used_.size(); ++i) {
+        if (!used_[i]) fail(*entry_.keys[i].second.node(), std::format("unknown key '{}'", entry_.keys[i].first));
+      }
+    }
+
+   private:
+    const toml::node* take(std::string_view key) {
+      for (size_t i = 0; i < used_.size(); ++i) {
+        if (entry_.keys[i].first != key) continue;
+        used_[i] = true;
+        return entry_.keys[i].second.node();
+      }
+      return nullptr;
+    }
+
+    uint64_t number(const toml::node& node, std::string_view key, uint64_t most) const {
+      const auto value = node.value_exact<int64_t>();
+      if (!value || *value < 0 || static_cast<uint64_t>(*value) > most) {
+        fail(node, std::format("{} must be a whole number from 0 to {}", key, most));
+      }
+      return static_cast<uint64_t>(*value);
+    }
+
+    [[noreturn]] void missing(std::string_view key) const {
+      throw std::runtime_error(std::format("{}: {} needs '{}'", entry_.where, what_, key));
+    }
+    [[noreturn]] void fail(const toml::node& node, const std::string& problem) const {
+      const auto place = loader_.places_.find(&node);
+      throw std::runtime_error(std::format("{}: {}: {}", place == loader_.places_.end() ? entry_.where : place->second, what_, problem));
+    }
+
+    const Loader& loader_;
+    const Entry& entry_;
+    const std::string what_;
+    std::vector<bool> used_;
+  };
+
+  static constexpr uint64_t kWord = std::numeric_limits<uint32_t>::max();
+
+  CoreSpec core() const {
+    if (core_.where.empty() || core_.removed) throw std::runtime_error(file_ + ": the board needs a [core]");
+    Reader reader(*this, core_, "[core]");
+    CoreSpec spec{.type = reader.text("type")};
+    spec.hz = reader.number("hz", 100'000'000'000, spec.hz);
+    spec.irq_lines = static_cast<unsigned>(reader.number("irq_lines", 4096, spec.irq_lines));
+    spec.params = reader.params();
+    if (spec.hz == 0) throw std::runtime_error(core_.where + ": [core]: hz must not be 0");
+    return spec;
+  }
+
+  std::vector<MemorySpec> memories() const {
+    std::vector<MemorySpec> all;
+    for (const Entry& entry : memories_) {
+      if (entry.removed) continue;
+      Reader reader(*this, entry, "[memory." + entry.name + "]");
+      all.push_back({.name = entry.name,
+                     .base = static_cast<uint32_t>(reader.number("base", kWord)),
+                     .size = static_cast<uint32_t>(reader.number("size", kWord)),
+                     .writable = reader.flag("writable", true),
+                     .persistent = reader.flag("persistent", false)});
+      reader.finish();
+      check_range(entry, "memory", all.back().base, all.back().size);
+    }
+    return all;
+  }
+
+  std::vector<AliasSpec> aliases() const {
+    std::vector<AliasSpec> all;
+    for (const Entry& entry : aliases_) {
+      if (entry.removed) continue;
+      Reader reader(*this, entry, "[alias." + entry.name + "]");
+      all.push_back({.base = static_cast<uint32_t>(reader.number("base", kWord)),
+                     .target = static_cast<uint32_t>(reader.number("target", kWord)),
+                     .size = static_cast<uint32_t>(reader.number("size", kWord))});
+      reader.finish();
+      check_range(entry, "alias", all.back().base, all.back().size);
+    }
+    return all;
+  }
+
+  std::vector<PeripheralSpec> peripherals() const {
+    std::vector<PeripheralSpec> all;
+    for (const Entry& entry : peripherals_) {
+      if (entry.removed) continue;
+      Reader reader(*this, entry, "[peripheral." + entry.name + "]");
+      all.push_back({.type = reader.text("type"),
+                     .name = entry.name,
+                     .base = static_cast<uint32_t>(reader.number("base", kWord)),
+                     .size = static_cast<uint32_t>(reader.number("size", kWord)),
+                     .irqs = reader.numbers("irqs"),
+                     .params = reader.params()});
+      check_range(entry, "peripheral", all.back().base, all.back().size);
+    }
+    return all;
+  }
+
+  static void check_range(const Entry& entry, const char* kind, uint32_t base, uint32_t size) {
+    if (size != 0 && uint64_t{base} + size <= uint64_t{1} << 32) return;
+    throw std::runtime_error(std::format("{}: [{}.{}]: 0x{:x} bytes at 0x{:08x} is no range of addresses", entry.where, kind, entry.name, size, base));
+  }
+
+  // Two memories or two peripherals can't answer at the same address.
+  void check_overlaps(const BoardSpec& board) const {
+    check_overlaps("memory", board.memories, memories_);
+    check_overlaps("peripheral", board.peripherals, peripherals_);
+  }
+  template <class Spec>
+  static void check_overlaps(const char* kind, std::vector<Spec> all, const std::vector<Entry>& entries) {
+    std::ranges::stable_sort(all, {}, &Spec::base);
+    for (size_t i = 1; i < all.size(); ++i) {
+      const Spec& low = all[i - 1];
+      const Spec& high = all[i];
+      if (uint64_t{low.base} + low.size <= high.base) continue;
+      const auto entry = std::ranges::find(entries, high.name, &Entry::name);
+      throw std::runtime_error(std::format("{}: [{}.{}] overlaps {}", entry->where, kind, high.name, low.name));
+    }
+  }
+
+  std::vector<std::unique_ptr<toml::table>> files_;
+  std::vector<fs::path> open_;  // the files being read, outermost first
+  std::string file_;            // the one being merged
+  std::map<const toml::node*, std::string> places_;  // only looked up, never iterated
+
+  std::string name_;
+  Entry core_;
+  std::vector<Entry> memories_, aliases_, peripherals_;
+};
+
+}  // namespace
+
+BoardSpec load_board(const fs::path& file) { return Loader().load(file); }
+
+namespace {
+
+// Where costar's own boards are: installed beside the program, or in the
+// source tree this was built from.
+std::vector<fs::path> own_boards() {
+  std::error_code error;
+  std::vector<fs::path> dirs;
+  const fs::path installed = os::program_file().parent_path().parent_path() / "share" / "costar" / "boards";
+  if (fs::is_directory(installed, error)) dirs.push_back(installed);
+  dirs.push_back(COSTAR_BOARDS_DIR);
+  return dirs;
+}
+
+}  // namespace
+
+fs::path find_board(std::string_view name, std::span<const fs::path> dirs) {
+  std::error_code error;
+  fs::path wanted(name);
+  if (wanted.extension() != ".toml") wanted += ".toml";
+  std::string searched;
+  std::vector<fs::path> all(dirs.begin(), dirs.end());
+  std::ranges::copy(own_boards(), std::back_inserter(all));
+  for (const fs::path& dir : all) {
+    const fs::path file = dir / wanted;
+    if (fs::is_regular_file(file, error)) return file;
+    searched += (searched.empty() ? "" : ", ") + dir.string();
+  }
+  throw std::runtime_error(std::format("no board '{}' (looked in {})", name, searched));
+}
+
+}  // namespace costar::target

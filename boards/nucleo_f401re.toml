@@ -1,0 +1,16 @@
+# ST's NUCLEO-F401RE.
+#
+# LED: PA5, green.  Button: PC13, low when pressed.  Console: usart2 (PA2, PA3).
+# The Arduino header's SPI is spi1 with its chip select on PB6 (D10), its I2C is
+# i2c1 (PB8, PB9).
+include = "chips/stm32f401xe.toml"
+
+[peripheral.rcc]
+hse_hz = 8_000_000  # from the ST-LINK
+lse_hz = 32_768
+
+[peripheral.gpioc]
+pulled_up = 0x2000  # the button
+
+[peripheral.spi1]
+cs = "gpiob.6"

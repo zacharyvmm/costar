@@ -1,0 +1,19 @@
+# STM32F407xG (RM0090): an F405 with Ethernet and a camera interface
+include = "stm32f405xg.toml"
+name = "stm32f407xg"
+
+[peripheral.dma2]
+stream1 = "- dcmi adc3 - - usart6_rx tim1_ch1 tim8_up"
+stream7 = "- dcmi - - usart1_tx usart6_tx - tim8_ch4+tim8_trig+tim8_com"
+
+[peripheral.eth]
+type = "stm32-eth"
+base = 0x40028000
+size = 0x1400
+irqs = [61]
+clock = "ahb1:25"
+
+[peripheral.dcmi]
+type = "stm32-not-modelled"
+base = 0x50050000
+size = 0x400

@@ -1,0 +1,348 @@
+# Zephyr's driver tests for the STM32F4 boards, unmodified, and what each needs
+# around it: a devicetree overlay and options (as the test's README asks of a
+# real board), and the wires between pins (options of costar_run_board).
+# run_suites.py builds and runs them; docs/ARCHITECTURE.md lists the results.
+#
+#   test      a directory under zephyr/, tests/drivers/ if it has no slash first
+#   until     what the console says at the end (default: ztest's success line)
+#   overlay       a devicetree overlay besides the test's own for the board
+#   test_overlay  one of the test's overlays, as its tests.yaml gives it
+#   fails     the cases that must fail, and why: a fault of the test or driver
+#   timeout   seconds a run may take, if it is long
+
+[[suite]]
+name = "hello"
+board = "stm32f4_disco"
+test = "/samples/hello_world"
+until = "Hello World! stm32f4_disco"
+
+[[suite]]
+name = "uart_basic"
+board = "stm32f4_disco"
+test = "uart/uart_basic_api"
+run = ["--type", "Please send characters to serial console=hello\r",
+       "--type", "Please send characters to serial console=hello\r",
+       "--type", "Please send characters to serial console=hello\r"]
+
+[[suite]]
+name = "uart_async"
+board = "stm32f4_disco"
+test = "uart/uart_async_api"
+overlay = """
+&dma2 { status = "okay"; };
+dut: &usart6 {
+  pinctrl-0 = <&usart6_tx_pc6 &usart6_rx_pc7>;
+  pinctrl-names = "default";
+  current-speed = <115200>;
+  dmas = <&dma2 7 5 0x28440 0x03>, <&dma2 2 5 0x28480 0x03>;
+  dma-names = "tx", "rx";
+  status = "okay";
+};
+"""
+run = ["--set", "usart6.loopback=true"]
+
+[[suite]]
+name = "uart_async"
+board = "nucleo_f429zi"
+test = "uart/uart_async_api"
+run = ["--console", "usart3", "--set", "usart6.loopback=true"]
+
+[[suite]]
+name = "uart_elementary"
+board = "stm32f4_disco"
+test = "uart/uart_elementary"
+overlay = """
+dut: &usart6 {
+  pinctrl-0 = <&usart6_tx_pc6 &usart6_rx_pc7>;
+  pinctrl-names = "default";
+  current-speed = <115200>;
+  status = "okay";
+};
+"""
+run = ["--set", "usart6.loopback=true"]
+
+[[suite]]
+name = "gpio_basic"
+board = "stm32f4_disco"
+test = "gpio/gpio_basic_api"
+overlay = """
+/ {
+  resources {
+    compatible = "test-gpio-basic-api";
+    out-gpios = <&gpioc 1 0>;
+    in-gpios = <&gpiob 2 0>;
+  };
+};
+"""
+run = ["--set", "gpioc.jumpers=1:gpiob.2"]
+
+[[suite]]
+name = "gpio_1pin"
+board = "stm32f4_disco"
+test = "gpio/gpio_api_1pin"
+
+[[suite]]
+name = "dma_blen"
+board = "stm32f4_disco"
+test = "dma/chan_blen_transfer"
+overlay = "tst_dma0: &dma2 { status = \"okay\"; };"
+config = ["CONFIG_DMA_TRANSFER_CHANNEL_NR_0=1", "CONFIG_DMA_TRANSFER_CHANNEL_NR_1=2"]
+
+[[suite]]
+name = "dma_loop"
+board = "stm32f4_disco"
+test = "dma/loop_transfer"
+overlay = "tst_dma0: &dma2 { status = \"okay\"; };"
+config = ["CONFIG_DMA_LOOP_TRANSFER_CHANNEL_NR=1"]
+
+[[suite]]
+name = "dma_blen"
+board = "nucleo_f429zi"
+test = "dma/chan_blen_transfer"
+run = ["--console", "usart3"]
+
+[[suite]]
+name = "spi_loopback"
+board = "stm32f4_disco"
+test = "spi/spi_loopback"
+overlay = """
+&dma2 { status = "okay"; };
+&spi1 {
+  pinctrl-0 = <&spi1_sck_pa5 &spi1_miso_pa6 &spi1_mosi_pa7>;
+  pinctrl-names = "default";
+  dmas = <&dma2 5 3 0x28440 0x03>, <&dma2 2 3 0x28480 0x03>;
+  dma-names = "tx", "rx";
+  status = "okay";
+  slow@0 { compatible = "test-spi-loopback-slow"; reg = <0>; spi-max-frequency = <500000>; };
+  fast@0 { compatible = "test-spi-loopback-fast"; reg = <0>; spi-max-frequency = <16000000>; };
+};
+"""
+run = ["--set", "spi1.loopback=true"]
+
+[[suite]]
+name = "spi_loopback"
+board = "nucleo_f411re"
+test = "spi/spi_loopback"
+run = ["--set", "spi1.loopback=true"]
+
+[[suite]]
+name = "spi_loopback_interrupt"
+board = "nucleo_f429zi"
+test = "spi/spi_loopback"
+config = ["CONFIG_SPI_STM32_INTERRUPT=y"]
+run = ["--console", "usart3", "--set", "spi1.loopback=true"]
+
+[[suite]]
+name = "spi_peripheral"
+board = "nucleo_f429zi"
+test = "spi/spi_controller_peripheral"
+config = ["CONFIG_SPI_STM32_INTERRUPT=y"]
+run = ["--console", "usart3", "--set", "spi2.cs=nss", "--link", "spi2=spi3"]
+
+[[suite]]
+name = "i2c_target"
+board = "nucleo_f429zi"
+test = "i2c/i2c_target_api"
+config = ["CONFIG_APP_DUAL_ROLE_I2C=y"]
+run = ["--console", "usart3", "--link", "i2c1=i2c2"]
+
+[[suite]]
+name = "i2c_target"
+board = "nucleo_f401re"
+test = "i2c/i2c_target_api"
+config = ["CONFIG_APP_DUAL_ROLE_I2C=y"]
+run = ["--link", "i2c1=i2c3"]
+
+[[suite]]
+name = "counter"
+board = "stm32f4_disco"
+test = "counter/counter_basic_api"
+
+[[suite]]
+name = "counter"
+board = "nucleo_f429zi"
+test = "counter/counter_basic_api"
+run = ["--console", "usart3", "--ms", "600000"]  # a hundred alarms of an RTC that counts seconds
+timeout = 900
+
+[[suite]]
+name = "can_api"
+board = "stm32f4_disco"
+test = "can/api"
+
+[[suite]]
+name = "can_api"
+board = "nucleo_f446re"
+test = "can/api"
+
+[[suite]]
+name = "can_timing"
+board = "stm32f4_disco"
+test = "can/timing"
+
+[[suite]]
+name = "adc"
+board = "stm32f4_disco"
+test = "adc/adc_api"
+# With the shortest sampling the second channel is done 60 cycles after the
+# first, while the interrupt that started them still runs: an overrun, for which
+# the driver advises longer sampling.
+overlay = """
+#include <zephyr/dt-bindings/adc/adc.h>
+&adc1 {
+  channel@1 { zephyr,acquisition-time = <ADC_ACQ_TIME_MAX>; };
+  channel@6 { zephyr,acquisition-time = <ADC_ACQ_TIME_MAX>; };
+};
+"""
+
+[[suite]]
+name = "adc_dma"
+board = "nucleo_f401re"
+test = "adc/adc_api"
+config = ["CONFIG_ADC_STM32_DMA=y", "CONFIG_TEST_USERSPACE=n"]
+# The test's own overlay for this board calls channel 1 channel@10, so it isn't found.
+overlay = """
+#include <zephyr/dt-bindings/adc/adc.h>
+&adc1 {
+  /delete-node/ channel@10;
+  channel@1 {
+    reg = <1>;
+    zephyr,gain = "ADC_GAIN_1";
+    zephyr,reference = "ADC_REF_INTERNAL";
+    zephyr,acquisition-time = <ADC_ACQ_TIME_MAX>;
+    zephyr,resolution = <12>;
+  };
+};
+"""
+
+[[suite]]
+name = "adc_vref"
+board = "nucleo_f429zi"
+test = "adc/adc_stm32_vref"
+run = ["--console", "usart3"]
+
+[[suite]]
+name = "dac"
+board = "nucleo_f429zi"
+test = "dac/dac_api"
+test_overlay = "dac1-channel1.overlay"
+run = ["--console", "usart3"]
+
+[[suite]]
+name = "dac_loopback"
+board = "nucleo_f429zi"
+test = "dac/dac_loopback"
+test_overlay = "dac1-channel1-adc1-channel0.overlay"
+run = ["--console", "usart3", "--analog", "dac1.0=adc1.0"]
+
+[[suite]]
+name = "flash"
+board = "stm32f4_disco"
+test = "flash/common"
+overlay = """
+&flash0 {
+  partitions {
+    compatible = "fixed-partitions";
+    #address-cells = <1>;
+    #size-cells = <1>;
+    ranges;
+    storage_partition: partition@80000 { label = "storage"; reg = <0x80000 0x40000>; };
+  };
+};
+"""
+
+[[suite]]
+name = "flash_protection"
+board = "nucleo_f429zi"
+test = "flash/stm32"
+config = ["CONFIG_FLASH_STM32_WRITE_PROTECT=y", "CONFIG_FLASH_STM32_READOUT_PROTECTION=y"]
+overlay = """
+&flash0 {
+  partitions {
+    compatible = "fixed-partitions";
+    #address-cells = <1>;
+    #size-cells = <1>;
+    ranges;
+    storage_partition: partition@80000 { label = "storage"; reg = <0x80000 0x40000>; };
+  };
+};
+"""
+run = ["--console", "usart3"]
+
+[[suite]]
+name = "watchdog_independent"
+board = "stm32f4_disco"
+test = "watchdog/wdt_basic_api"
+overlay_file = "boards/stm32_iwdg.overlay"
+
+[[suite]]
+name = "watchdog_window"
+board = "nucleo_f401re"
+test = "watchdog/wdt_basic_api"
+overlay_file = "boards/stm32_wwdg.overlay"
+
+[[suite]]
+name = "rtc"
+board = "nucleo_f429zi"
+test = "rtc/rtc_api"
+run = ["--console", "usart3", "--ms", "120000"]
+
+[[suite]]
+name = "rtc"
+board = "nucleo_f401re"
+test = "rtc/rtc_api"
+run = ["--set", "sdio.card_mb=64", "--ms", "120000"]
+
+[[suite]]
+name = "entropy"
+board = "stm32f4_disco"
+test = "entropy/api"
+overlay = "&rng { status = \"okay\"; };"
+
+[[suite]]
+name = "entropy"
+board = "nucleo_f429zi"
+test = "entropy/api"
+run = ["--console", "usart3"]
+
+[[suite]]
+name = "hwinfo"
+board = "stm32f4_disco"
+test = "hwinfo/api"
+
+[[suite]]
+name = "pwm_capture"
+board = "stm32f4_disco"
+test = "pwm/pwm_loopback"
+overlay = """
+#include <zephyr/dt-bindings/pwm/pwm.h>
+/ {
+  pwm_loopback_0 {
+    compatible = "test-pwm-loopback";
+    pwms = <&pwm2 1 0 PWM_POLARITY_NORMAL>, <&pwm3 1 0 PWM_POLARITY_NORMAL>;
+  };
+};
+&timers2 { st,prescaler = <839>; status = "okay"; };
+&timers3 {
+  st,prescaler = <839>;
+  status = "okay";
+  pwm3: pwm { status = "okay"; pinctrl-0 = <&tim3_ch1_pb4>; pinctrl-names = "default"; };
+};
+"""
+run = ["--pwm", "tim2.0=tim3.0", "--pwm", "tim3.0=tim2.0", "--ms", "60000"]
+
+[[suite]]
+name = "sd_card"
+board = "stm32f4_disco"
+test = "disk/disk_access"
+overlay = """
+&clk_hse { status = "okay"; };
+&dma2 { status = "okay"; };
+&sdmmc1 {
+  pinctrl-0 = <&sdio_d0_pc8 &sdio_d1_pc9 &sdio_d2_pc10 &sdio_d3_pc11 &sdio_ck_pc12 &sdio_cmd_pd2>;
+  pinctrl-names = "default";
+  status = "okay";
+};
+"""
+run = ["--set", "sdio.card_mb=64", "--ms", "120000"]
+fails = { test_erase = "the driver gives HAL_SD_Erase the block after the last one, which a card refuses at its end" }

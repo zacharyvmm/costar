@@ -223,9 +223,11 @@ void Machine::erase_memory(std::string_view device, uint32_t offset, size_t leng
 
 void Machine::set_register(std::string_view device, uint32_t reg, uint32_t value) {
   catch_up();
-  uint32_t& current = devices_.get<Registers>(device).values[reg];
-  if (current == value) return;
-  current = value;
+  const auto [current, first] = devices_.get<Registers>(device).values.try_emplace(reg, 0);
+  // A board's pin that nothing drives isn't at 0: driving it low is a change.
+  const bool undriven = first && fibers_ == nullptr;
+  if (current->second == value && !undriven) return;
+  current->second = value;
   trace_.record_write(now_, id_, "set", device, reg, value);
   if (fibers_ == nullptr) {
     cpu_->input(device, reg, value);

@@ -5,6 +5,7 @@ add_executable(costar_target_tests ../main.cpp
   arm/core_test.cpp
   arm/debug_test.cpp
   arm/freertos_test.cpp
+  board_file_test.cpp
   bus_test.cpp
   coverage_test.cpp
   elf_test.cpp
@@ -16,12 +17,19 @@ add_executable(costar_target_tests ../main.cpp
   riscv_peripherals_test.cpp
   riscv_replay_test.cpp
   session_test.cpp
+  stm32_bus_test.cpp
+  stm32_core_test.cpp
+  stm32_models_test.cpp
+  stm32_storage_net_test.cpp
+  stm32_timer_test.cpp
+  stm32_world_test.cpp
   system_test.cpp
   world_test.cpp)
 target_link_libraries(costar_target_tests PRIVATE costar doctest::doctest)
 target_include_directories(costar_target_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(costar_target_tests PRIVATE ECHO_IMAGE="$<TARGET_FILE:freertos_echo>"
-  COSTAR_TARGET_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}" ARM_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/arm/data")
+target_compile_definitions(costar_target_tests PRIVATE
+  COSTAR_TARGET_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}" ARM_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/arm/data"
+  COSTAR_BOARDS_DIR="${PROJECT_SOURCE_DIR}/boards" ECHO_IMAGE="$<TARGET_FILE:freertos_echo>")
 add_dependencies(costar_target_tests freertos_echo)
 set_source_files_properties(riscv_arithmetic_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-frounding-math")
 costar_instrument(costar_target_tests)
@@ -38,6 +46,10 @@ foreach(case IN ITEMS "freertos=arm: FreeRTOS keeps*" "instructions=arm: random 
 endforeach()
 add_test(NAME costar_target_tests COMMAND costar_target_tests "-tce=${long_cases}")
 set_tests_properties(costar_target_tests PROPERTIES TIMEOUT 300)
+# Boards in scenarios, through the costar command.
+costar_add_scenario_tests(target SCENARIOS scenarios
+                          IMAGES ${CMAKE_CURRENT_SOURCE_DIR}/arm/data $<TARGET_FILE_DIR:freertos_echo>
+                          ARTIFACTS ${PROJECT_BINARY_DIR}/scenario-artifacts)
 
 # Runs one ELF file on one of costar's boards.
 add_executable(costar_run_elf run_elf.cpp)
@@ -156,6 +168,54 @@ if(COSTAR_ARM_ZEPHYR_TESTS)
     set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77 LABELS zephyr-arm TIMEOUT 3600)
     if(COSTAR_ZEPHYR_BASE)
       set_tests_properties(${name} PROPERTIES ENVIRONMENT "ZEPHYR_BASE=${COSTAR_ZEPHYR_BASE}")
+    endif()
+  endforeach()
+endif()
+
+# The boards against their sources, where those are installed: Zephyr's
+# devicetrees, and ST's SVD files (-DCOSTAR_SVD_DIR=<directory with STM32F407.svd ...>).
+if(COSTAR_ZEPHYR_BASE AND COSTAR_ZEPHYR_PYTHON)
+  add_test(NAME boards_agree_with_devicetree COMMAND ${COSTAR_ZEPHYR_PYTHON}
+    ${CMAKE_CURRENT_SOURCE_DIR}/boards_devicetree_test.py ${COSTAR_ZEPHYR_BASE} ${COSTAR_HAL_STM32})
+  set_tests_properties(boards_agree_with_devicetree PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
+add_executable(costar_dump_registers dump_registers.cpp)
+target_link_libraries(costar_dump_registers PRIVATE costar)
+costar_instrument(costar_dump_registers)
+# Runs an ELF file on a board file, with wires, inputs and a second board.
+add_executable(costar_run_board run_board.cpp)
+target_link_libraries(costar_run_board PRIVATE costar)
+costar_instrument(costar_run_board)
+set(COSTAR_SVD_DIR "" CACHE PATH "Directory of ST's SVD files, to check the STM32 models against")
+if(COSTAR_SVD_DIR AND Python3_FOUND)
+  foreach(board IN ITEMS stm32f4_disco:STM32F407 nucleo_f401re:STM32F401 nucleo_f411re:STM32F411
+                         nucleo_f429zi:STM32F429 nucleo_f446re:STM32F446)
+    string(REPLACE ":" ";" board ${board})
+    list(GET board 0 name)
+    list(GET board 1 chip)
+    add_test(NAME registers_agree_with_svd_${name} COMMAND sh -c
+      "$<TARGET_FILE:costar_dump_registers> ${PROJECT_SOURCE_DIR}/boards/${name}.toml > ${name}.registers && ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/boards/svd.py ${COSTAR_SVD_DIR}/${chip}.svd --check ${name}.registers")
+  endforeach()
+endif()
+
+# Other people's firmware on the boards (drivers/run_suites.py).  Off by default:
+# they are 38 Zephyr builds and over a hundred of ST's examples.
+option(COSTAR_STM32_DRIVER_TESTS "Test the STM32 boards with Zephyr's driver tests and ST's examples" OFF)
+set(COSTAR_CUBE_F4 "" CACHE PATH "A clone of STM32CubeF4 with its submodules, for its examples")
+if(COSTAR_STM32_DRIVER_TESTS)
+  set(run_suites ${CMAKE_CURRENT_SOURCE_DIR}/drivers/run_suites.py)
+  set(suites_dir ${CMAKE_CURRENT_BINARY_DIR}/driver_suites)
+  if(COSTAR_ZEPHYR_BASE AND COSTAR_ZEPHYR_PYTHON)
+    add_test(NAME stm32_zephyr_drivers COMMAND ${COSTAR_ZEPHYR_PYTHON} ${run_suites} zephyr
+      ${COSTAR_ZEPHYR_BASE} $<TARGET_FILE:costar_run_board> ${suites_dir}/zephyr)
+  endif()
+  if(COSTAR_CUBE_F4 AND Python3_FOUND)
+    add_test(NAME stm32_cube_examples COMMAND ${Python3_EXECUTABLE} ${run_suites} cube
+      ${COSTAR_CUBE_F4} $<TARGET_FILE:costar_run_board> ${suites_dir}/cube)
+  endif()
+  foreach(test IN ITEMS stm32_zephyr_drivers stm32_cube_examples)
+    if(TEST ${test})
+      set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77 LABELS stm32-drivers TIMEOUT 7200)
     endif()
   endforeach()
 endif()

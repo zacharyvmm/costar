@@ -1,0 +1,20 @@
+# ST's STM32F4DISCOVERY (MB997), which Zephyr calls stm32f4_disco.
+#
+# LEDs: PD12 green, PD13 orange, PD14 red, PD15 blue.  Button: PA0, high when
+# pressed.  Motion sensor: spi1, chip select 0 (PE3).  Codec: i2c1, address 0x4A.
+include = "chips/stm32f407xg.toml"
+
+[peripheral.rcc]
+hse_hz = 8_000_000
+
+[peripheral.gpiob]
+pulled_up = 0x0240  # I2C1: PB6, PB9
+
+[peripheral.gpioe]
+pulled_up = 0x0008  # the motion sensor's chip select
+
+[peripheral.spi1]
+cs = "gpioe.3"
+
+[peripheral.sdio]
+card_mb = 0  # no slot on the board: give a size to connect a card

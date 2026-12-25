@@ -116,6 +116,24 @@ TEST_CASE("an I2C bus NACKs addresses no model answers") {
   CHECK(bus.reg(0) == 0);
 }
 
+TEST_CASE("a request with HOLD keeps the I2C bus: the next one goes on with its transaction") {
+  Bus bus(kSensor);
+  bus.world.machine(1).set_register("sensor", 5, 0x1234);
+  // As a register-level controller sends it: a start, each byte, a repeated start, each byte, a stop.
+  CHECK(bus.transfer(request(0x48, 1, {write({}, COSTAR_I2C_MSG_HOLD | COSTAR_I2C_MSG_RESTART)})) == reply(0x48, 1, 0));
+  CHECK(bus.transfer(request(0x48, 2, {write({0x05}, COSTAR_I2C_MSG_HOLD)})) == reply(0x48, 2, 0));
+  CHECK(bus.transfer(request(0x48, 3, {read(0, COSTAR_I2C_MSG_HOLD | COSTAR_I2C_MSG_RESTART)})) == reply(0x48, 3, 0));
+  CHECK(bus.transfer(request(0x48, 4, {read(1, COSTAR_I2C_MSG_HOLD)})) == reply(0x48, 4, 0, {0x12}));
+  CHECK(bus.transfer(request(0x48, 5, {read(1, COSTAR_I2C_MSG_HOLD)})) == reply(0x48, 5, 0, {0x34}));
+  CHECK(bus.transfer(request(0x48, 6, {read(0, COSTAR_I2C_MSG_STOP)})) == reply(0x48, 6, 0));
+  // A transaction left open ends when the controller turns to another part.
+  CHECK(bus.transfer(request(0x48, 7, {write({0x05, 0xAA}, COSTAR_I2C_MSG_HOLD)})) == reply(0x48, 7, 0));
+  CHECK(bus.transfer(request(0x49, 8, {read(1)})) == reply(0x49, 8, COSTAR_I2C_NACK_ADDRESS));
+  CHECK(bus.transfer(request(0x48, 9, {write({0xBB}, COSTAR_I2C_MSG_STOP)})) == reply(0x48, 9, 0));
+  // So 0xAA is all that was written, and 0xBB began a new one, as a register address.
+  CHECK(bus.reg(5) == 0xAA34);
+}
+
 TEST_CASE("an i2c-registers model writes and reads registers through its register address") {
   Bus bus(kSensor);
   // Write register 1 (two bytes, MSB first), then read it back after a repeated start.

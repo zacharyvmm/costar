@@ -1,0 +1,129 @@
+# STM32F446xE (RM0390)
+include = "stm32f405xg.toml"
+name = "stm32f446xe"
+
+[core]
+irq_lines = 97
+
+[memory.ccm]
+remove = true
+
+[memory.flash]
+size = 0x80000
+
+[alias.boot]
+size = 0x80000
+
+[peripheral.gpioi]
+remove = true
+
+[peripheral.rng]
+remove = true
+
+[peripheral.i2s2_ext]
+remove = true
+
+[peripheral.i2s3_ext]
+remove = true
+
+[peripheral.rcc]
+max_hclk_mhz = 180
+reset_AHB1LPENR = 0x606190FF
+reset_AHB2LPENR = 0x00000081
+reset_APB1LPENR = 0x3FFFC9FF
+reset_APB2LPENR = 0x00C77F33
+pllsai = true
+dckcfgr = true
+ck48_mux = true
+
+[peripheral.pwr]
+reset_CR = 0x0000C000
+over_drive = true
+
+[peripheral.flash]
+size_kb = 512
+
+[peripheral.flash_array]
+size = 0x80000
+
+[peripheral.syscfg]
+fm_plus = true
+
+[peripheral.dma1]
+stream1 = "spdifrx1_rx i2c3_rx - tim2_up+tim2_ch3 usart3_rx - tim5_ch4+tim5_trig tim6_up"
+stream2 = "spi3_rx tim7_up fmpi2c1_rx i2c3_rx uart4_rx tim3_ch4+tim3_up tim5_ch1 i2c2_rx"
+stream5 = "spi3_tx i2c1_rx fmpi2c1_tx tim2_ch1 usart2_rx tim3_ch2 - dac1_ch1"
+stream6 = "spdifrx1_rx i2c1_tx tim4_up tim2_ch2+tim2_ch4 usart2_tx - tim5_up dac1_ch2"
+
+[peripheral.dma2]
+stream0 = "adc1 - adc3 spi1_rx spi4_rx - tim1_trig -"
+stream1 = "sai1_a dcmi adc3 - spi4_tx usart6_rx tim1_ch1 tim8_up"
+stream3 = "sai1_a adc2 - spi1_tx sdio spi4_rx tim1_ch1 tim8_ch2"
+stream4 = "adc1 sai1_b - sai2_a - spi4_tx tim1_ch4+tim1_trig+tim1_com tim8_ch3"
+stream5 = "sai1_b - - spi1_tx usart1_rx - tim1_up -"
+stream6 = "tim1_ch1+tim1_ch2+tim1_ch3 - - sai2_b sdio usart6_tx tim1_ch3 -"
+stream7 = "sai2_b dcmi - quadspi usart1_tx usart6_tx - tim8_ch4+tim8_trig+tim8_com"
+
+[peripheral.spi4]
+type = "stm32-spi"
+base = 0x40013400
+size = 0x400
+irqs = [84]
+clock = "apb2:13"
+
+[peripheral.i2c1]
+fltr = true
+
+[peripheral.i2c2]
+fltr = true
+
+[peripheral.i2c3]
+fltr = true
+
+[peripheral.adc1]
+temperature_channel = 18
+vbat_divider = 4
+
+[peripheral.dbgmcu]
+idcode = 0x10006421
+
+[peripheral.device_info]
+flash_kb = 512
+
+[peripheral.dcmi]
+type = "stm32-not-modelled"
+base = 0x50050000
+size = 0x400
+
+[peripheral.spdifrx]
+type = "stm32-not-modelled"
+base = 0x40004000
+size = 0x400
+
+[peripheral.fmpi2c1]
+type = "stm32-not-modelled"
+base = 0x40006000
+size = 0x400
+
+[peripheral.cec]
+type = "stm32-not-modelled"
+base = 0x40006C00
+size = 0x400
+
+[peripheral.sai1]
+type = "stm32-not-modelled"
+base = 0x40015800
+size = 0x400
+
+[peripheral.sai2]
+type = "stm32-not-modelled"
+base = 0x40015C00
+size = 0x400
+
+[peripheral.quadspi]
+type = "stm32-not-modelled"
+base = 0xA0001000
+size = 0x400
+
+[peripheral.rtc]
+af2 = "gpioa.0"             # its second tamper pin

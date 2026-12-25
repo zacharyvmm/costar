@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cerrno>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 
 #include "costar/os.hpp"
@@ -70,6 +71,12 @@ std::from_chars_result read_number(const char* first, const char* last, double& 
 bool debugger_attached() { return IsDebuggerPresent() != 0; }
 
 void break_into_debugger() { DebugBreak(); }
+
+std::filesystem::path program_file() {
+  std::wstring path(32768, L'\0');  // as long as a path can be
+  path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
+  return path;
+}
 
 std::span<const char> thread_stack() {
   ULONG_PTR low = 0, high = 0;

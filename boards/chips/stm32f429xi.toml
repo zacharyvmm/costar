@@ -1,0 +1,128 @@
+# STM32F429xI (RM0090)
+include = "stm32f407xg.toml"
+name = "stm32f429xi"
+
+[core]
+irq_lines = 91
+
+[memory.flash]
+size = 0x200000
+
+[memory.sram]
+size = 0x30000
+
+[alias.boot]
+size = 0x200000
+
+[peripheral.rcc]
+max_hclk_mhz = 180
+reset_AHB1LPENR = 0x7E6797FF
+reset_APB1LPENR = 0xF6FEC9FF
+reset_APB2LPENR = 0x04777F33
+pllsai = true
+dckcfgr = true
+
+[peripheral.pwr]
+reset_CR = 0x0000C000
+over_drive = true
+
+[peripheral.flash]
+size_kb = 2048
+
+[peripheral.flash_array]
+size = 0x200000
+
+[peripheral.gpioj]
+type = "stm32-gpio"
+base = 0x40022400
+size = 0x400
+clock = "ahb1:9"
+
+[peripheral.gpiok]
+type = "stm32-gpio"
+base = 0x40022800
+size = 0x400
+clock = "ahb1:10"
+
+[peripheral.dma1]
+stream0 = "spi3_rx i2c1_rx tim4_ch1 - uart5_rx uart8_tx tim5_ch3+tim5_up -"
+stream1 = "- - - tim2_up+tim2_ch3 usart3_rx uart7_tx tim5_ch4+tim5_trig tim6_up"
+stream3 = "spi2_rx - tim4_ch2 - usart3_tx uart7_rx tim5_ch4+tim5_trig i2c2_rx"
+stream6 = "- i2c1_tx tim4_up tim2_ch2+tim2_ch4 usart2_tx uart8_rx tim5_up dac1_ch2"
+
+[peripheral.dma2]
+stream0 = "adc1 - adc3 spi1_rx spi4_rx - tim1_trig -"
+stream1 = "sai1_a dcmi adc3 - spi4_tx usart6_rx tim1_ch1 tim8_up"
+stream3 = "sai1_a adc2 spi5_rx spi1_tx sdio spi4_rx tim1_ch1 tim8_ch2"
+stream4 = "adc1 sai1_b spi5_tx - - spi4_tx tim1_ch4+tim1_trig+tim1_com tim8_ch3"
+stream5 = "sai1_b spi6_tx - spi1_tx usart1_rx - tim1_up spi5_rx"
+stream6 = "tim1_ch1+tim1_ch2+tim1_ch3 spi6_rx - - sdio usart6_tx tim1_ch3 spi5_tx"
+
+[peripheral.uart7]
+type = "stm32-usart"
+base = 0x40007800
+size = 0x400
+irqs = [82]
+clock = "apb1:30"
+
+[peripheral.uart8]
+type = "stm32-usart"
+base = 0x40007C00
+size = 0x400
+irqs = [83]
+clock = "apb1:31"
+
+[peripheral.spi4]
+type = "stm32-spi"
+base = 0x40013400
+size = 0x400
+irqs = [84]
+clock = "apb2:13"
+
+[peripheral.spi5]
+type = "stm32-spi"
+base = 0x40015000
+size = 0x400
+irqs = [85]
+clock = "apb2:20"
+
+[peripheral.spi6]
+type = "stm32-spi"
+base = 0x40015400
+size = 0x400
+irqs = [86]
+clock = "apb2:21"
+
+[peripheral.i2c1]
+fltr = true
+
+[peripheral.i2c2]
+fltr = true
+
+[peripheral.i2c3]
+fltr = true
+
+[peripheral.adc1]
+temperature_channel = 18
+vbat_divider = 4
+
+[peripheral.dbgmcu]
+idcode = 0x20036419
+
+[peripheral.device_info]
+flash_kb = 2048
+
+[peripheral.sai1]
+type = "stm32-not-modelled"
+base = 0x40015800
+size = 0x400
+
+[peripheral.ltdc]
+type = "stm32-not-modelled"
+base = 0x40016800
+size = 0x400
+
+[peripheral.dma2d]
+type = "stm32-not-modelled"
+base = 0x4002B000
+size = 0xC00

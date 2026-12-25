@@ -1,0 +1,34 @@
+# STM32F411xE (RM0383)
+include = "stm32f401xe.toml"
+name = "stm32f411xe"
+
+[core]
+irq_lines = 86
+
+[memory.sram]
+size = 0x20000
+
+[peripheral.rcc]
+max_hclk_mhz = 100
+reset_APB2LPENR = 0x00177930
+
+[peripheral.dma1]
+stream1 = "i2c1_tx i2c3_rx - tim2_ch3+tim2_up - - tim5_ch4+tim5_trig -"
+stream7 = "spi3_tx i2c1_tx tim4_ch3 tim2_ch4+tim2_up - tim3_ch3 usart2_rx i2c2_tx"
+
+[peripheral.dma2]
+stream2 = "- - spi1_tx spi1_rx usart1_rx usart6_rx tim1_ch2 -"
+stream3 = "- - spi5_rx spi1_tx sdio spi4_rx tim1_ch1 -"
+stream4 = "adc1 - spi5_tx - spi4_rx spi4_tx tim1_ch4+tim1_trig+tim1_com -"
+stream5 = "- - - spi1_tx usart1_rx spi5_tx tim1_up spi5_rx"
+stream6 = "tim1_ch1+tim1_ch2+tim1_ch3 - - - sdio usart6_tx tim1_ch3 spi5_tx"
+
+[peripheral.spi5]
+type = "stm32-spi"
+base = 0x40015000
+size = 0x400
+irqs = [85]
+clock = "apb2:20"
+
+[peripheral.dbgmcu]
+idcode = 0x10006431

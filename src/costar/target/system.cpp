@@ -132,9 +132,10 @@ void System::reset() {
   rebase();
   for (Part& part : parts_) part.deadline = kNever;
   next_deadline_ = kNever;
+  for (Part& part : parts_) part.peripheral->reset();
+  // Last: it reads the reset vector through what the parts just put at address 0.
   core_->reset(firmware_.entry);
   base_cycles_ = core_->cycles();
-  for (Part& part : parts_) part.peripheral->reset();
 }
 
 // ── The outside ───────────────────────────────────────────────────────

@@ -35,6 +35,12 @@ class Chip {
   // Bus accesses by a bus master other than the core.  False on a bus error.
   virtual bool dma_read(uint32_t address, std::span<uint8_t> to) = 0;
   virtual bool dma_write(uint32_t address, std::span<const uint8_t> from) = 0;
+  // Replace bytes of memory, also where stores can't (flash): for a flash
+  // controller, which first decides what is programmed or erased.  False if
+  // there is no memory there.
+  virtual bool program(uint32_t address, std::span<const uint8_t> bytes) { return (void)address, (void)bytes, false; }
+  // Show `size` bytes of memory from `target` at `base` too (Bus::map_alias).
+  virtual void map_alias(uint32_t base, uint32_t target, uint32_t size) { (void)base, (void)target, (void)size; }
 
   // The peripheral of this name on the board, or nullptr: for wiring that the
   // chip has inside (DMA requests, clocks, EXTI lines).

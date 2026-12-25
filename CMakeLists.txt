@@ -64,6 +64,7 @@ add_library(costar
   src/costar/target/arm/stellaris.cpp
   src/costar/target/arm/system_registers.cpp
   src/costar/target/arm/systick.cpp
+  src/costar/target/board_file.cpp
   src/costar/target/bus.cpp
   src/costar/target/catalog.cpp
   src/costar/target/coverage.cpp
@@ -85,6 +86,28 @@ add_library(costar
   src/costar/target/riscv/semihosting.cpp
   src/costar/target/riscv/sifive.cpp
   src/costar/target/riscv/uart.cpp
+  src/costar/target/stm32/adc.cpp
+  src/costar/target/stm32/can.cpp
+  src/costar/target/stm32/dac.cpp
+  src/costar/target/stm32/dma.cpp
+  src/costar/target/stm32/eth.cpp
+  src/costar/target/stm32/eth_frame.cpp
+  src/costar/target/stm32/exti.cpp
+  src/costar/target/stm32/flash.cpp
+  src/costar/target/stm32/gpio.cpp
+  src/costar/target/stm32/i2c.cpp
+  src/costar/target/stm32/model.cpp
+  src/costar/target/stm32/pwr.cpp
+  src/costar/target/stm32/rcc.cpp
+  src/costar/target/stm32/rtc.cpp
+  src/costar/target/stm32/sd_card.cpp
+  src/costar/target/stm32/sdio.cpp
+  src/costar/target/stm32/small.cpp
+  src/costar/target/stm32/spi.cpp
+  src/costar/target/stm32/tim.cpp
+  src/costar/target/stm32/types.cpp
+  src/costar/target/stm32/usart.cpp
+  src/costar/target/stm32/watchdog.cpp
   src/costar/target/system.cpp
   src/costar/target/target_cpu.cpp
   src/costar/trace.cpp
@@ -127,6 +150,9 @@ costar_optimize_by_default(costar -O3)  # as in a Release build
 # Target arithmetic is defined operation by operation: the host's compiler must
 # not fuse a multiplication with the addition behind it.
 set_source_files_properties(src/costar/target/riscv/hart.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+# Where an uninstalled costar finds its boards.
+set_source_files_properties(src/costar/target/board_file.cpp PROPERTIES
+                            COMPILE_DEFINITIONS COSTAR_BOARDS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/boards")
 costar_instrument(costar)
 
 # ── The costar command ────────────────────────────────────────────────
@@ -211,8 +237,9 @@ if(COSTAR_INSTALL)
     install(EXPORT costarGrpcTargets NAMESPACE costar:: DESTINATION ${config_dir})
   endif()
 
-  install(DIRECTORY cmake include ports tools/gdb DESTINATION ${data_dir})
   install(FILES LICENSE THIRD_PARTY_LICENSES.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
+  install(DIRECTORY boards cmake include ports tools/gdb DESTINATION ${data_dir})
+  install(DIRECTORY tools/boards DESTINATION ${data_dir}/tools)
   set(kernel ${COSTAR_FREERTOS_KERNEL_DIR})
   install(DIRECTORY ${kernel}/include DESTINATION ${data_dir}/third_party/FreeRTOS-Kernel)
   install(DIRECTORY ${kernel}/portable/MemMang DESTINATION ${data_dir}/third_party/FreeRTOS-Kernel/portable)

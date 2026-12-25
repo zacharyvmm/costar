@@ -4,12 +4,14 @@
 #include "costar/target/arm/stellaris.hpp"
 #include "costar/target/board.hpp"
 #include "costar/target/riscv/hart.hpp"
+#include "costar/target/stm32/model.hpp"
 
 namespace costar::target {
 
 const Catalog& catalog() {
   static const Catalog all = [] {
     Catalog types;
+    stm32::add_types(types.peripherals);
     arm::add_core_types(types.cores);
     arm::add_stellaris_types(types.peripherals);
     riscv::add_types(types);
