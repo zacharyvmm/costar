@@ -40,9 +40,48 @@ run(${CMAKE_COMMAND} -E env CMAKE_PREFIX_PATH=${prefix_path}
 run(${CMAKE_COMMAND} --build ${DIR}/build ${config})
 run(${CMAKE_CTEST_COMMAND} --test-dir ${DIR}/build --output-on-failure ${test_config})
 
-# The installed command finds the boards installed with it.  This one is only
-# there, not in the source tree.
+# Scenario tests with a program of the project's own find the boards and parts
+# installed with costar, though it is somewhere else.  These two are only there,
+# not in the source tree, which the library would look in too.
 file(COPY_FILE ${DIR}/prefix/share/costar/boards/nucleo_f401re.toml ${DIR}/prefix/share/costar/boards/installed_only.toml)
+file(COPY_FILE ${DIR}/prefix/share/costar/parts/tmp112.toml ${DIR}/prefix/share/costar/parts/installed_part.toml)
+file(MAKE_DIRECTORY ${DIR}/own/scenarios)
+file(WRITE ${DIR}/own/scenarios/shipped.toml [=[
+duration_ms = 5
+[[machine]]
+name = "mcu"
+image = "stm32_boots.elf"
+board = "installed_only"
+[[machine]]
+name = "bench"
+devices = [{ name = "bus", kind = "channel" }, { name = "climate", kind = "registers" }]
+[[wire]]
+endpoints = ["mcu.i2c1", "bench.bus"]
+protocol = "i2c"
+[[model]]
+type = "part"
+part = "installed_part"
+bus = "bench.bus"
+device = "bench.climate"
+[[expect.event]]
+machine = "mcu"
+label = "tx"
+]=])
+file(WRITE ${DIR}/own/CMakeLists.txt [=[
+cmake_minimum_required(VERSION 3.28)
+project(costar_own LANGUAGES C CXX)
+find_package(costar 0.2 REQUIRED)
+add_executable(own_costar ${CONSUMER}/main.cpp)
+target_link_libraries(own_costar PRIVATE costar::costar)
+enable_testing()
+costar_add_scenario_tests(own SCENARIOS scenarios IMAGES ${CONSUMER}/../../tests/target/arm/data COMMAND own_costar)
+]=])
+run(${CMAKE_COMMAND} -E env CMAKE_PREFIX_PATH=${prefix_path}
+    ${CMAKE_COMMAND} -S ${DIR}/own -B ${DIR}/own/build -G ${GENERATOR} -DCONSUMER=${SOURCE} ${consumer_args})
+run(${CMAKE_COMMAND} --build ${DIR}/own/build ${config})
+run(${CMAKE_CTEST_COMMAND} --test-dir ${DIR}/own/build --output-on-failure --no-tests=error ${test_config})
+
+# So does the installed command.
 file(WRITE ${DIR}/board.toml "duration_ms = 1\n[[machine]]\nname = \"mcu\"\nimage = \"stm32_boots.elf\"\nboard = \"installed_only\"\n")
 run(${DIR}/prefix/bin/costar run ${DIR}/board.toml --images ${SOURCE}/../../tests/target/arm/data)
 

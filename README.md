@@ -118,6 +118,12 @@ Zephyr's `ti,tmp112` and `atmel,at24` drivers read a temperature and log it
 to an EEPROM, and [`spi.toml`](tests/scenarios/zephyr/spi.toml), where its
 `jedec,spi-nor` driver erases, programs and reads a flash.
 
+Other parts are data files, with no code to write: registers, scaling, status bits,
+interrupts and FIFOs. [`parts/`](parts) has seven (TMP112, SHT31, LPS22HB, LIS3DH,
+DS3231, ADS1115, TCA9534), and
+[ARCHITECTURE.md §7](docs/ARCHITECTURE.md#7-scenarios-and-the-costar-command) the
+format for your own. An `[[input]]` can play a CSV file of recorded data into them.
+
 In CI, use `costar test -j` as above, or register scenarios with CTest, one
 test per scenario, so `ctest -j` runs them in parallel and `ctest
 --output-junit` writes a report:
@@ -239,6 +245,16 @@ gdb -x tools/gdb/costar.py --args build/costar run tests/scenarios/link_nodes.to
 See [`docs/DEBUGGING.md`](docs/DEBUGGING.md) for recipes and a VS Code
 configuration.
 
+A machine that runs a target binary (an ELF file for Arm or RISC-V) has tools of its
+own, in any scenario. While GDB holds it, time stands still for all machines:
+
+```bash
+costar run scenario.toml --gdb 3333 --gdb-machine mcu     # then: target remote :3333
+costar run scenario.toml --coverage firmware.info         # lcov; also `costar test --coverage`
+costar run scenario.toml --execution-trace firmware.txt   # functions and lines, as they ran
+costar run scenario.toml --pcap wires.pcapng              # any machine's wires, for Wireshark
+```
+
 ## 32-bit builds
 
 Most MCUs, Cortex-M included, are 32-bit: pointers, `long` and `size_t` have
@@ -290,6 +306,10 @@ Zephyr version 4.5.0
   starts, as a board does, so wait for it: `(sleep 1; printf ...) | ...`.
   If the program reading the output exits (`| head`), the run ends.
 - **The trace.** It goes only to `--trace FILE`.
+
+`--record session.toml` keeps what came from the host, over a console or a bridge,
+as a scenario with its golden trace. `costar test session.toml` repeats the live
+session from then on, in virtual time.
 
 Other ways in:
 - **A pty bridge** (`kind = "pty"`): `screen`, `picocom` or `minicom` attach
@@ -354,10 +374,19 @@ def test_echo(costar_session):
 - `run_until(t)`, `write`/`deliver`, `send`, `set_register`, `write_memory`,
   `power`, `inspect()` (devices, and each thread's stack use), `trace()`,
   `seek(t)` and `clone()` map onto the API.
-- `read_variable(machine, name)`, `read_int(...)` and `write_variable(...)`
-  work on a global or static variable of the firmware. For a target binary,
-  `name` can be an address, and `run_to(machine, symbol)` stops where the
-  firmware is about to execute a function.
+- **Consoles:** `session.console("mcu.uart0", prompt="> ").command("version")` types
+  a line and returns the answer; `wait_line(regex)` waits for one.
+- **Variables:** `session.read("mcu", "settings.offsets[1].x")` and `set(...)`, with
+  their types from the debug information. For a target binary, `registers()` has the
+  CPU's, and `run_to(machine, symbol)` stops where the firmware is about to execute
+  a function.
+- **Pins:** `session.led("mcu.gpioa", 5).expect_blinking(period=ms(500))`, buttons,
+  pulses and PWM outputs.
+- **Buses:** expect I2C and SPI transactions; send and receive CAN frames, ISO-TP
+  messages and UDS requests.
+- **Parts in Python** answer the firmware's I2C, SPI or CAN frames.
+- `save()` and `restore(point)` go back to an exact point as often as wanted. A
+  failing test shows the last trace records.
 - **Plants in Python:** `session.lockstep(period, until, step)` calls
   `step` every `period` of virtual time, with the devices as they are just
   before then; the inputs it makes take effect at that instant, as a

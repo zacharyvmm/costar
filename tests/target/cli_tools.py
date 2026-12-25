@@ -3,7 +3,9 @@
 
   cli_tools.py --costar COSTAR_BOARDS --data DIR --out DIR TEST
 
-`--costar` has the hifive1 board built in (costar_boards.cpp); `--data` holds tooling.elf.
+`--costar` has the hifive1 board built in (costar_boards.cpp); `--data` holds tooling.elf.  The tests
+of Arm boards take the costar command itself, which has them in files, and stm32_boots.elf with
+debugging information.
 Exits with 77 (skipped) if TEST needs a program that isn't here, 1 if a check fails.
 """
 import argparse
@@ -47,6 +49,26 @@ board = "hifive1"
 """
 
 
+ARM = """
+name = "boots"
+duration_ms = 30
+[[machine]]
+name = "node"
+image = "stm32_boots.elf"
+board = "nucleo_f401re"
+[[machine]]
+name = "tester"
+devices = [{ name = "port", kind = "channel" }]
+[[wire]]
+endpoints = ["node.usart1", "tester.port"]
+protocol = "uart"
+[[input]]
+at_ms = 20
+target = "tester.port"
+send = "hi\\n"
+"""
+
+
 class Tools:
     def __init__(self, args):
         self.costar = args.costar
@@ -67,6 +89,20 @@ class Tools:
         if done.returncode != status:
             raise AssertionError(f"status {done.returncode} of {args}, not {status}:\n{done.stdout}{done.stderr}")
         return done
+
+    def debug(self, scenario, machine, commands, elf):
+        """The trace of a run with GDB on `machine`, and what GDB said."""
+        server = subprocess.Popen([self.costar, "run", str(scenario), "--images", str(self.data), "--gdb", "0",
+                                   "--gdb-machine", machine], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            port = re.search(r":(\d+)", server.stderr.readline())[1]
+            options = [word for command in commands.replace("PORT", port).splitlines() for word in ("-ex", command)]
+            output = subprocess.run([self.gdb, "-nx", "-batch", *options, str(elf)], capture_output=True, text=True,
+                                    timeout=60, stdin=subprocess.DEVNULL)
+            traced, errors = server.communicate(timeout=30)
+        finally:
+            server.kill()
+        return traced, output.stdout + output.stderr + errors
 
 
 def check(condition, what):
@@ -104,19 +140,8 @@ def gdb(tools):
     scenario = tools.scenario("tools", SCENARIO)
     alone = tools.run("run", scenario).stdout
     check(" stop 0" not in alone, "the firmware ran")
-    server = subprocess.Popen([tools.costar, "run", str(scenario), "--images", str(tools.data), "--gdb", "0", "--gdb-machine",
-                               "node"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        line = server.stderr.readline()
-        port = re.search(r":(\d+)", line)[1]
-        options = [word for command in GDB_COMMANDS.replace("PORT", port).splitlines() for word in ("-ex", command)]
-        output = subprocess.run([tools.gdb, "-nx", "-batch", *options, str(tools.data / "tooling.elf")], capture_output=True,
-                                text=True, timeout=60, stdin=subprocess.DEVNULL)
-        traced, errors = server.communicate(timeout=30)
-    finally:
-        server.kill()
-    text = output.stdout + output.stderr
-    check("stopped: 10 1\n" in text, f"no stop in measure():\n{text}\n{errors}")
+    traced, text = tools.debug(scenario, "node", GDB_COMMANDS, tools.data / "tooling.elf")
+    check("stopped: 10 1\n" in text, f"no stop in measure():\n{text}")
     check(re.search(r"#1 .*\bcommand \(", text), f"no backtrace:\n{text}")
     check(re.search(r"^ticked: \d+$", text, re.MULTILINE), f"no watchpoint:\n{text}")
     check("back: 1\n" in text, f"no step back:\n{text}")
@@ -241,7 +266,71 @@ def record(tools):
     check("nothing comes from the host" in useless.stderr, useless.stderr)
 
 
-TESTS = {test.__name__: test for test in (gdb, gdb_errors, coverage, execution_trace, pcap, record)}
+def packets_of(file):
+    """The bytes of each packet of a pcapng file."""
+    data, packets = file.read_bytes(), []
+    while data:
+        kind, length = struct.unpack_from("<II", data)
+        if kind == 6:
+            packets.append(data[28:28 + struct.unpack_from("<I", data, 20)[0]])
+        data = data[length:]
+    return packets
+
+
+def arm(tools):
+    """A board that comes with costar: coverage, execution trace and pcap leave the run as it is."""
+    scenario = tools.scenario("boots", ARM)
+    plain = tools.run("run", scenario).stdout
+    info, trace, wire = tools.out / "boots.info", tools.out / "boots.txt", tools.out / "boots.pcapng"
+    traced = tools.run("run", scenario, "--coverage", info, "--execution-trace", trace, "--pcap", wire).stdout
+    check(traced == plain, f"the tools changed the trace:\n{plain}\n{traced}")
+    calls = functions(info.read_text())
+    # Three bytes came, each with an interrupt.
+    expected = {"reset": 1, "main": 1, "count_boot": 1, "start_usart": 2, "usart1_interrupt": 3, "button_interrupt": 0}
+    check({name: calls.get(name) for name in expected} == expected, f"{calls}")
+    check("usart1_interrupt" in trace.read_text(), "no interrupt in the execution trace")
+    sent = b"".join(packets_of(wire))
+    check(sent == b"boot 1\nhi\n", f"the wire carried {sent}")
+
+
+ARM_GDB_COMMANDS = """
+set pagination off
+set confirm off
+set width 0
+target remote :PORT
+break count_boot
+continue
+backtrace
+finish
+break usart1_interrupt
+continue
+set $before = $pc
+stepi
+reverse-stepi
+printf "back %d\\n", $pc == $before
+info registers xpsr
+delete
+continue
+""".strip()
+
+
+def arm_gdb(tools):
+    """GDB on a board that comes with costar."""
+    if shutil.which(tools.gdb) is None:
+        return 77
+    scenario = tools.scenario("boots", ARM)
+    alone = tools.run("run", scenario).stdout
+    traced, text = tools.debug(scenario, "node", ARM_GDB_COMMANDS, tools.data / "stm32_boots.elf")
+    check(re.search(r"^#1 .*\bmain \(", text, re.MULTILINE), f"no backtrace:\n{text}")
+    check(re.search(r"^Value returned is \$\d+ = 1$", text, re.MULTILINE), f"no finish:\n{text}")
+    check("back 1\n" in text, f"no step back:\n{text}")
+    # In the handler of interrupt 37, exception 53.
+    status = re.search(r"^xpsr\s+0x([0-9a-f]+)", text, re.MULTILINE)
+    check(status and int(status[1], 16) & 0x1FF == 53, f"not in the interrupt:\n{text}")
+    check(traced == alone, f"debugging changed the trace\n--- alone\n{alone}\n--- with GDB\n{traced}\n{text}")
+
+
+TESTS = {test.__name__: test for test in (gdb, gdb_errors, coverage, execution_trace, pcap, record, arm, arm_gdb)}
 
 
 def main():

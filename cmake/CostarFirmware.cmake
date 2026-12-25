@@ -50,18 +50,23 @@ set(COSTAR_SANITIZE "" CACHE STRING "Sanitizers for costar and its images, e.g. 
 option(COSTAR_COVERAGE "Build costar and its images with gcov coverage" OFF)
 
 function(costar_instrument target)
+  set(scope PRIVATE)
+  get_target_property(type ${target} TYPE)
+  if(type STREQUAL STATIC_LIBRARY)
+    set(scope PUBLIC)  # what links it needs the runtime
+  endif()
   if(COSTAR_SANITIZE)
     # Every finding is fatal, so a test fails on it.
     target_compile_options(${target} PRIVATE -fsanitize=${COSTAR_SANITIZE} -fno-sanitize-recover=all
                                              -fno-omit-frame-pointer)
-    target_link_options(${target} PRIVATE -fsanitize=${COSTAR_SANITIZE})
+    target_link_options(${target} ${scope} -fsanitize=${COSTAR_SANITIZE})
   endif()
   if(COSTAR_COVERAGE)
     # Atomic counters: sessions, bridges and tests run costar code on several
     # host threads, and racing increments corrupt the counts (gcov then shows
     # negative ones).
     target_compile_options(${target} PRIVATE --coverage -fprofile-update=atomic)
-    target_link_options(${target} PRIVATE --coverage)
+    target_link_options(${target} ${scope} --coverage)
   endif()
 endfunction()
 
