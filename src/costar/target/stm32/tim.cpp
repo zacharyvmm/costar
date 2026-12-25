@@ -135,7 +135,7 @@ uint32_t Timer::on_read(uint32_t reg) {
   sync();
   if (reg == DMAR) {
     const uint32_t offset = 4 * (bits(reg_(DCR), 0, 5) + burst_index_);
-    const uint32_t result = has(offset) ? on_read(offset) : 0;
+    const uint32_t result = has(offset) && offset != DMAR ? on_read(offset) : 0;
     continue_burst();
     return result;
   }
@@ -151,8 +151,17 @@ uint32_t Timer::on_read(uint32_t reg) {
 }
 
 void Timer::on_write(uint32_t reg, uint32_t value) {
+  // These say which of its masters' triggers it listens to.
+  const bool listens = reg == SMCR || reg == DIER || reg == CCMR1 || reg == CCMR2 || reg == DMAR;
+  const auto masters = [&](void (Timer::*tell)()) {
+    for (Timer* master : triggers_) {
+      if (listens && master != nullptr) (master->*tell)();
+    }
+  };
+  masters(&Timer::listeners_change);
   sync();
   write_register(reg, value);
+  masters(&Timer::listeners_changed);
   show_outputs();
   follow_references();
   update_interrupts();
@@ -241,9 +250,6 @@ void Timer::write_slave_mode(uint32_t value) {
       warn_once(SMCR | 1, std::format("follows ITR{}, which the board connects to nothing", selected));
     }
   }
-  for (Timer* master : triggers_) {
-    if (master != nullptr) master->listeners_changed();
-  }
 }
 
 // A DMA burst through DMAR visits the registers from DBA on, one request each.
@@ -324,7 +330,7 @@ void Timer::sync() {
     // Nobody saw the periods in between, so only the last ones need their
     // events.  (Whole pairs, for channels that toggle, and whole repetitions.)
     const uint64_t unit = counts_per_period() * 2 * (has(RCR) ? reg_(RCR) + 1 : 1);
-    const bool repeats = settled() && noticed() == 0 && (reg_(CR1) & kOnePulse) == 0;
+    const bool repeats = count_ <= reload_ && settled() && noticed() == 0 && (reg_(CR1) & kOnePulse) == 0;
     if (repeats && counts > 2 * unit) {
       ticks_ += static_cast<int64_t>((counts / unit - 1) * unit * ticks_per_count);
       continue;
@@ -377,8 +383,9 @@ uint64_t Timer::counts_to(uint32_t events) const {
 void Timer::step(uint64_t counts) {
   bool ended = false;
   if (centre_aligned()) {
-    count_ = static_cast<uint32_t>(down() ? count_ - std::min<uint64_t>(counts, count_) : count_ + counts);
-    ended = down() ? count_ == 0 : count_ == reload_ || count_ > max_;
+    const uint64_t up = uint64_t{count_} + counts;
+    count_ = static_cast<uint32_t>(down() ? count_ - std::min<uint64_t>(counts, count_) : std::min<uint64_t>(up, max_));
+    ended = down() ? count_ == 0 : up == reload_ || up > max_;  // beyond a lowered ARR it turns at its maximum
   } else if (down()) {
     ended = counts > count_;
     count_ = ended ? reload_ : static_cast<uint32_t>(count_ - counts);

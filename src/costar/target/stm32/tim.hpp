@@ -48,6 +48,7 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
 
   bool listens(const TriggerSource& source, Trigger what, unsigned line) const override;
   void triggered(const TriggerSource& source, Trigger what, unsigned line) override;
+  void listeners_change() override { sync(); }
   void listeners_changed() override;
 
  private:

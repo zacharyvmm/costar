@@ -222,6 +222,23 @@ TEST_CASE("stm32 flash: errors") {
   }
 }
 
+TEST_CASE("stm32 flash: option bytes protect sectors; modes that aren't modelled stop the machine") {
+  TestBoard board;
+  const auto program = [&](uint32_t options) {
+    board.write("flash.OPTKEYR", 0x0819'2A3B);
+    board.write("flash.OPTKEYR", 0x4C5D'6E7F);
+    board.write("flash.OPTCR", options);
+    board.write("flash.OPTCR", options | 2);  // OPTSTRT
+  };
+  program(0x0FFE'AAEC);  // sector 0
+  CHECK_FALSE(board.unsupported("option bytes"));
+  CHECK((board.read("flash.OPTCR") >> 16 & 0xFFF) == 0xFFE);
+  SUBCASE("a hardware watchdog") { program(0x0FFF'AACC); }
+  SUBCASE("a boot from bank 2") { program(0x0FFF'AAFC); }
+  SUBCASE("read-out protection of sectors") { program(0x8FFF'AAEC); }
+  CHECK(board.unsupported("option bytes"));
+}
+
 TEST_CASE("stm32 flash: a sector erase sets the whole sector to 1s, and only it") {
   TestBoard board;
   unlock_flash(board);
@@ -394,6 +411,38 @@ TEST_CASE("stm32 dma: double buffer mode changes target") {
   // The buffer that isn't in use may be moved.
   board.write("dma1.S5M0AR", 0x2000'0200);
   CHECK(board.read("dma1.S5M0AR") == 0x2000'0200);
+}
+
+TEST_CASE("stm32 dma: a request that its transfers never end stops the machine") {
+  TestBoard board;
+  board.clock({"dma2", "usart1"});
+  board.write("dma2.S7PAR", 0x2000'0100);  // not USART1_DR: TXE stays
+  board.write("dma2.S7M0AR", 0x2000'0000);
+  board.write("dma2.S7NDTR", 16);
+  board.write("dma2.S7CR", 4u << 25 | 1u << 10 | 1u << 8 | 1u << 6 | 1);  // channel 4, circular, to the peripheral
+  board.write("usart1.BRR", 139);
+  board.write("usart1.CR3", 1u << 7);  // DMAT
+  board.write("usart1.CR1", 1u << 13 | 1u << 3);
+  board.run_us(1);
+  CHECK(board.unsupported("dma2: stream 7"));
+}
+
+TEST_CASE("stm32 dma: a copy goes on when its clock comes back") {
+  TestBoard board;
+  board.clock({"dma2"});
+  board.write(0x2000'0000, 0x1234'5678);
+  board.write("dma2.S0PAR", 0x2000'0000);
+  board.write("dma2.S0M0AR", 0x2000'1000);
+  board.write("dma2.S0NDTR", 256);
+  board.write("dma2.S0FCR", 7);
+  board.write("dma2.S0CR", 2u << 13 | 2u << 11 | 1u << 10 | 1u << 9 | 2u << 6 | 1);
+  board.clear("rcc.AHB1ENR", 1u << 22);
+  board.run_us(100);
+  CHECK(board.read(0x2000'1000) == 0);
+  board.clock({"dma2"});
+  board.run_us(100);
+  CHECK(board.read(0x2000'1000) == 0x1234'5678);
+  CHECK((board.read("dma2.LISR") & 1u << 5) != 0);
 }
 
 TEST_CASE("stm32 dma: an address where nothing answers is a transfer error") {

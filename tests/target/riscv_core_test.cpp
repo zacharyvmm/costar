@@ -343,3 +343,20 @@ TEST_CASE("an observer sees every instruction and changes nothing") {
   CHECK(path.count == observed.system.core().cycles());
   CHECK(path.broken == 0);
 }
+
+TEST_CASE("a breakpoint that a debugger steps over, taking it away meanwhile, stops the next time round") {
+  Program program;
+  program({addi(s0, s0, 1), kNop, beq(zero, zero, -8)});
+  Machine machine(program);
+  Core& core = machine.system.core();
+  for (uint32_t round = 1; round <= 4; ++round) {
+    CAPTURE(round);
+    core.set_breakpoint(kCode, true);
+    CHECK(machine.system.run(kNever) == System::Stop::Breakpoint);
+    CHECK(core.pc() == kCode);
+    CHECK(machine.x(s0) == round - 1);
+    core.set_breakpoint(kCode, false);
+    machine.run(machine.system.now() + 1);
+    CHECK(core.pc() == kCode + 4);
+  }
+}

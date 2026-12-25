@@ -61,7 +61,10 @@ class Dma final : public Model {
   void on_write(uint32_t reg, uint32_t value) override;
   void on_reset() override;
   void on_time() override;
-  void on_clock() override { serve(); }
+  void on_clock() override {
+    schedule_copy();
+    serve();
+  }
   void on_state(StateIo& io) override {
     for (Stream& s : streams_) {
       io(s.reload, s.peripheral, s.memory, s.fifo, s.fill, s.requested, s.pulsed, s.moved, s.last_item);

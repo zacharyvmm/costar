@@ -168,17 +168,17 @@ run = ["--watch", "gpiob.23", "--until", "gpiob.23 = 1 ", "--steady", "2500", "-
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_OCToggle"
 sees = "runs"
-run = ["--ms", "1000"]
+run = ["--expect", "uhCapture=1:65535", "--ms", "1000"]  # the last match's
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_OnePulse"
 sees = "runs"
-run = ["--ms", "1000"]
+run = ["--at", "100:tim3.17=1", "--watch", "tim3.1", "--until", "tim3.1 = 2730723 "]  # 49152 counts at 18 MHz
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_PWMOutput"
 sees = "runs"
-run = ["--watch", "tim3.1", "--watch", "tim3.4", "--ms", "100"]
+run = ["--watch", "tim3.1", "--watch", "tim3.4", "--until", "tim3.4 = 16600 "]
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/UART/UART_Printf"
@@ -400,7 +400,7 @@ press = [1500]
 example = "STM32F411RE-Nucleo/Examples_LL/RTC/RTC_TimeStamp"
 sees = "runs"
 press = [1500]
-run = ["--ms", "3000"]
+run = ["--expect", "aShowTimeStamp=893006129:893006129", "--ms", "3000"]  # "11:5", of 11:59:5x
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/SPI/SPI_OneBoard_HalfDuplex_DMA"
@@ -423,7 +423,7 @@ run = ["--set", "spi1.cs=low", "--link", "spi1=spi2"]
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_BreakAndDeadtime"
 sees = "runs"
-run = ["--watch", "tim1.1", "--ms", "100"]
+run = ["--watch", "tim1.1", "--until", "tim1.1 = 49800 "]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_DMA"
@@ -439,13 +439,13 @@ run = ["--pwm", "tim2.0=tim3.0", "--expect", "uwMeasuredFrequency=1990:2010", "-
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_OnePulse"
 sees = "runs"
 press = [100]
-run = ["--ms", "500"]
+run = ["--expect", "uwMeasuredDelay=49:51", "--expect", "uwMeasuredPulseLength=49:51", "--ms", "500"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_OutputCompare"
 sees = "runs"
 press = [100]
-run = ["--ms", "1000"]
+run = ["--expect", "iOCMode=1:1", "--expect", "uwCompareMatchCount=1:1000000", "--ms", "1000"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_PWMOutput"
@@ -476,7 +476,8 @@ run = ["--console", "usart2", "--type", "@1000=S"]
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Rx_IT_Continuous"
 sees = "runs"
-run = ["--console", "usart1", "--type", "@1000=costar", "--ms", "2000"]
+press = [100]
+run = ["--type", "reception buffers.=costar has it", "--until", "costar has i"]  # its buffer holds 12
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Tx"
@@ -510,7 +511,7 @@ press = [1000]
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/UTILS/UTILS_ReadDeviceInfo"
 sees = "runs"
-run = ["--ms", "100"]
+run = ["--expect", "aShowLotNumber=544501580:544501580", "--ms", "100"]  # "Lot ", the last it writes
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/WWDG/WWDG_RefreshUntilUserEvent"
@@ -545,17 +546,17 @@ run = ["--watch", "tim1.0", "--until", "(#4)"]
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/TIM/TIM_PWMInput"
 sees = "runs"
-run = ["--pwm", "tim2.0=tim3.1", "--ms", "100"]
+run = ["--pwm", "tim2.0=tim3.1", "--expect", "uwFrequency=1980:2020", "--expect", "uwDutyCycle=49:51", "--ms", "100"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/UART/UART_HyperTerminal_IT"
 sees = "says"
-run = ["--type", "message=0123456789"]
+run = ["--type", "keyboard :=0123456789", "--until", "Example Finished"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/UART/UART_HyperTerminal_TxPolling_RxIT"
 sees = "says"
-run = ["--type", "message=0123456789"]
+run = ["--type", "keyboard ...=0123456789", "--until", "0123456789"]
 
 [[suite]]
 example = "STM32F401RE-Nucleo/Examples/GPIO/GPIO_Demo"

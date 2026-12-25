@@ -22,7 +22,8 @@ constexpr uint32_t kErrors = kOperationError | kProtected | kAlignment | kParall
 constexpr uint32_t kProgram = bit(0), kSectorErase = bit(1), kMassErase = bit(2), kMassErase2 = bit(15),
                    kStart = bit(16), kDoneInterrupt = bit(24), kErrorInterrupt = bit(25), kLock = bit(31);
 // OPTCR
-constexpr uint32_t kOptionLock = bit(0), kOptionStart = bit(1);
+constexpr uint32_t kOptionLock = bit(0), kOptionStart = bit(1), kSoftwareWatchdog = bit(5);
+constexpr uint32_t kOtherModes = bit(4) | bit(30) | bit(31);  // BFB2, DB1M, SPRMOD: reserved where a chip lacks them
 
 constexpr uint32_t kKiB = 1024;
 
@@ -183,7 +184,7 @@ const Flash::Sector* Flash::sector_at(uint32_t address) const {
 
 void Flash::program(uint32_t address, uint32_t value, unsigned width) {
   if ((reg_(CR) & (kLock | kProgram)) != kProgram) {
-    warn_once(CR | 4 << 8, std::format("a store to flash at 0x{:08x} without PG set, or locked: nothing is programmed", address));
+    warn_once(SR | 1, std::format("a store to flash at 0x{:08x} without PG set, or locked: nothing is programmed", address));
     return fail(kSequence);
   }
   const uint32_t parallelism = bits(reg_(CR), 8, 2);
@@ -232,6 +233,9 @@ void Flash::write_options(uint32_t reg, uint32_t value) {
   const uint32_t protection = bits(value, 8, 8);
   if (reg == OPTCR && protection != 0xAA && (value & kOptionStart) != 0) {
     return unsupported("read protection (option byte RDP) is not modelled");
+  }
+  if (reg == OPTCR && (value & kOptionStart) != 0 && ((value & kSoftwareWatchdog) == 0 || (value & kOtherModes) != 0)) {
+    return unsupported("a hardware watchdog (WDG_SW), BFB2, DB1M and SPRMOD (option bytes) are not modelled");
   }
   reg_(reg) = value & ~kOptionStart;
   if (reg == OPTCR && (value & kOptionStart) != 0) begin(program_time_);

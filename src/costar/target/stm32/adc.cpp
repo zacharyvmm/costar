@@ -177,6 +177,7 @@ class Adc final : public Model, public TriggerListener {
   }
 
   void on_write(uint32_t reg, uint32_t value) override {
+    if (reg == CR2) tell_timers(&Timer::listeners_change);
     switch (reg) {
       case SR: reg_(SR) &= value; break;
       case CR2: write_control(value); break;
@@ -184,7 +185,7 @@ class Adc final : public Model, public TriggerListener {
       default:
         if (reg < JDR1) reg_(reg) = value;
     }
-    if (reg == CR1 || reg == CR2) listen_again();
+    if (reg == CR2) tell_timers(&Timer::listeners_changed);
     update();
   }
 
@@ -241,9 +242,9 @@ class Adc final : public Model, public TriggerListener {
     return dynamic_cast<const Peripheral&>(source).name() == selection.part;
   }
 
-  void listen_again() {
+  void tell_timers(void (Timer::*what)()) {
     for (const char* timer : {"tim1", "tim2", "tim3", "tim4", "tim5", "tim8"}) {
-      if (Timer* t = part<Timer>(timer)) t->listeners_changed();
+      if (Timer* t = part<Timer>(timer)) (t->*what)();
     }
   }
 
@@ -288,7 +289,8 @@ class Adc final : public Model, public TriggerListener {
     }
     const unsigned channel = converting_injected_ ? injected_channel(injected_.position) : regular_channel(regular_.position);
     static constexpr unsigned kSampling[] = {3, 15, 28, 56, 84, 112, 144, 480};
-    const uint32_t time = channel >= 10 ? bits(reg_(SMPR1), 3 * (channel - 10), 3) : bits(reg_(SMPR2), 3 * channel, 3);
+    const uint32_t time = channel >= kChannels ? 0  // convert() warns
+                          : channel >= 10 ? bits(reg_(SMPR1), 3 * (channel - 10), 3) : bits(reg_(SMPR2), 3 * channel, 3);
     const uint64_t cycles = kSampling[time] + resolution();
     sample_ = convert(channel);
     done_at_ = at + ticks_to_ns(cycles * prescaler(), std::max<uint64_t>(clock_hz(), 1));

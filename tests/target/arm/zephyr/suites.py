@@ -145,6 +145,10 @@ def check(board, suite, arguments):
                  f"{sum(t for _, t in there.values()):.3f} s on QEMU")
     # QEMU's own failures don't count: without -icount its time is the host's, and some cases need a quiet one.
     worse = [n for n in differing if there.get(n, ("", 0))[0] == "PASS"]
+    for where, found in (("here", here), ("on QEMU", there)):
+        if not any(verdict == "PASS" for verdict, _ in found.values()):
+            good = False
+            lines.append(f"  no case passed {where}: nothing was compared")
     return lines, good and not worse
 
 

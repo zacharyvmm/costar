@@ -2407,6 +2407,7 @@ knows in the SVD files, with the reason for each.
 | An offset without a register | The same |
 | An address where there is nothing | A bus fault, from the core |
 | A mode the model doesn't have | `unsupported`: the machine stops and says what was asked for |
+| A circular DMA stream that its request never leaves alone, as when `PAR` isn't the register that ends it | `unsupported`: on the chip it would copy for ever |
 | A part the model doesn't have (`stm32-not-modelled`: USB OTG, FMC, LTDC, DCMI, SAI, ...) | The first access stops the machine |
 
 ### The outside
@@ -2457,7 +2458,8 @@ the HAL and LL drivers. The wires a test asks for are in
 the Nucleo F411RE, 34 on the F429ZI, 24 on the Discovery and 7 on the F401RE.
 They cover ADC, CRC, DAC, DMA, EXTI, flash, GPIO, I2C, the watchdogs, power, RCC,
 RNG, RTC, SPI, timers and UARTs. An example passes when its LED, output or pins say
-what its readme promises, so this checks what the example checks. Left out are
+what its readme promises, so this checks what the example checks; the runner refuses one
+that says neither. Left out are
 standby mode (3), synchronous USART (2) and DMA2D (2), which aren't modelled, two SPI
 examples made of a project for each board, one for an add-on board, and 12 that are
 listed for another of these boards.
