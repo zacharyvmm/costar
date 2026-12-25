@@ -1,0 +1,42 @@
+priorities
+ shpr2=c0000000 shpr3=c0c00000 ipr=c0 aircr=fa050000 ccr=208 cpuid=c20
+ icsr=10429000 primask=1
+  irq n=1 ret=fffffff9 icsr=1042a029 pending=c000000
+  irq done n=1
+  irq n=2 ret=fffffff9 icsr=1042b02a pending=8000000
+  irq done n=2
+  irq n=3 ret=fffffff9 icsr=1000e02b pending=0
+  irq done n=3
+  pendsv ret=fffffff9 icsr=e
+preemption
+  irq n=1 ret=fffffff9 icsr=29 pending=0
+  irq n=2 ret=fffffff1 icsr=42802a pending=1000000
+  irq done n=2
+  irq n=3 ret=fffffff1 icsr=42802b pending=1000000
+  irq done n=3
+  irq done n=1
+  irq n=0 ret=fffffff9 icsr=28 pending=0
+  irq done n=0
+cleared and disabled
+ ispr=2000000 iser=d000000
+svc
+  svc ret=fffffff9 r0=1 xpsr=21000000 icsr=40000b control=0
+ returned=100
+  svc ret=fffffff9 r0=2 xpsr=21000000 icsr=40000b control=0
+  svc done
+  pendsv ret=fffffff9 icsr=40000e
+  svc ret=fffffff9 r0=0 xpsr=61000200 icsr=40000b control=0
+the process stack
+  svc ret=fffffffd r0=0 xpsr=61000000 icsr=40000b control=0
+faults
+  fault ipsr=3 ret=fffffff9 pc=196 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 pc=1bc xpsr=61000000
+  fault ipsr=3 ret=fffffff9 pc=1d8 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 pc=1f4 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 pc=210 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 pc=22c xpsr=61000000
+  fault ipsr=3 ret=fffffff9 pc=248 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 pc=278 xpsr=60000000
+  fault ipsr=3 ret=fffffff9 pc=60000000 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 pc=29e xpsr=61000000
+done

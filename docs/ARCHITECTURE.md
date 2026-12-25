@@ -1356,6 +1356,7 @@ src/costar/                         the engine (namespace costar)
   debug.*     costar_debug_worlds and breaks, for debuggers
   target/     binaries built for a microcontroller, on a simulated chip (§15)
     system.*, bus.*, elf.*, board.hpp, core.hpp, peripheral.hpp, catalog.cpp
+    arm/      the Cortex-M cores, and the Stellaris UART
     riscv/    the RV32 core, its interrupt controllers, SiFive's peripherals
     gdb.*, history.*, debug_target.hpp      GDB server, going back in time
     coverage.*, line_table.*                coverage and traces of a binary
@@ -1849,6 +1850,39 @@ from bit 16. The PLIC and the CLINT drive bits of `mip` by lines above 1024.
 Boards are functions in `boards.hpp`: `qemu_virt()`, QEMU's `virt` without
 flash, PCI and virtio, and `hifive1()`, without I2C and SPI.
 
+### The Cortex-M cores
+
+`target/arm/` has `cortex-m0`, `m0plus`, `m3`, `m4`, `m7`, `m23` and `m33`, with
+the options a chip maker has (`Config` in
+[`cortex_m.hpp`](../src/costar/target/arm/cortex_m.hpp)): FPU, MPU regions, SAU
+and IDAU, priority bits, interrupt lines, bit-banding.
+
+- **Time.** Every instruction takes one cycle, whether its condition passes or
+  not, and entering an exception takes none. Caches, wait states and the
+  pipeline have no effect. SysTick and DWT's cycle counter count these cycles
+  exactly. Results don't depend on the slices `run()` is called with.
+- **One definition per instruction.** `decode()` turns code into a plain
+  `Insn`, and `ops.hpp` has what each operation does as inline functions over a
+  plain `State`. The interpreter calls them; code generated from an ELF can
+  call the same ones, and the top of `ops.hpp` says how.
+- **Speed.** Code is decoded once a page. Loads, stores and fetches go straight
+  to host memory while a page is known to be accessible in the current mode;
+  changing the MPU or SAU forgets that. Stores to decoded code, DMA and
+  remapping make it decode again. A breakpoint is checked only where one was
+  set.
+- **SysTick is computed, not counted.** Its value is worked out when read, and
+  the core stops at the cycle it reaches 0.
+- **Exceptions** follow the Armv8-M pseudocode with v6-M's and v7-M's
+  differences: escalation, derived faults, late arrival, tail-chaining, lazy
+  floating-point stacking and the Security Extension.
+- **What isn't there says so.** A lockup, an unpredictable instruction, or a
+  register that would need something not modelled stops the machine with a
+  message: single-stepping by DebugMonitor, AIRCR's `VECTRESET`, the Cortex-M7's
+  TCM and cache control registers. Cache maintenance does nothing. SysTick also
+  runs in deep sleep. Peripherals can't see whether an access was Secure.
+- **Consoles.** Semihosting (console, clock, exit; no host files) and ITM's
+  stimulus ports.
+
 ### Debugging
 
 `GdbServer` speaks GDB's remote protocol for a system of any architecture:
@@ -1866,11 +1900,17 @@ costar_run_elf --board qemu-virt --gdb 3333 firmware.elf
 riscv-none-elf-gdb firmware.elf -ex 'target remote :3333'
 ```
 
+`--board` also takes `lm3s6965evb`, and `cortex-m0` to `cortex-m33` for such a
+core with nothing but memory. On the Cortex-M cores a watchpoint sees what an
+exception does to the stack too. It stops after the handler's first instruction,
+because entering an exception takes no time of its own.
+
 ### Coverage and traces
 
 `Core::observe()` takes an `InstructionObserver`, which is told about every
-instruction. The core has a second copy of its loop for this, so it costs
-nothing when there is no observer. `coverage.hpp` has two:
+instruction. It costs nothing when there is no observer: the RISC-V core has a
+second copy of its loop for this, and the Cortex-M cores run one instruction at a
+time. `coverage.hpp` has two:
 
 - `Coverage` counts how often each instruction ran and each conditional branch
   was taken. With the ELF file's DWARF line table (versions 2 to 5) it writes
@@ -1893,14 +1933,16 @@ defaults say that it can't; GDB then falls back to stepping for watchpoints.
 
 `costar_target_tests` needs no tools and no firmware. It replays a committed
 program of random instructions with the state that QEMU ended in. The other
-tests are registered in CTest, with the label `riscv`, if CMake finds their
-tools:
+tests are registered in CTest, with the label `riscv` or `arm`, if CMake finds
+their tools:
 
 | Tests | Compare with | Needs |
 |---|---|---|
 | `riscv_freertos` | the kernel's own demands | `COSTAR_RISCV_GCC` |
 | `riscv_gdb` | what a real GDB shows | and `COSTAR_RISCV_GDB` |
 | `riscv_coverage` | `addr2line` | `COSTAR_RISCV_GCC` |
+| `arm_gdb` | what a real GDB shows | `COSTAR_ARM_GCC` and `COSTAR_ARM_GDB` |
+| `arm_coverage` | `addr2line` | `COSTAR_ARM_GCC` |
 | `riscv_random`, `riscv_time` | QEMU: states, and virtual time with `-icount` | `COSTAR_QEMU_RISCV32` |
 | `riscv_tests` | riscv-tests | `COSTAR_RISCV_TESTS`, a checkout |
 | `riscv_arch_test_0` to `_7` | riscv-arch-test, with Sail as the reference | `COSTAR_RISCV_ARCH_TEST`, `COSTAR_SAIL_RISCV` |
@@ -1908,3 +1950,32 @@ tools:
 QEMU differs from the specification in places, where costar follows the
 specification: a misaligned AMO raises cause 6 (QEMU: 4). A timer interrupt is
 taken as soon as `mtime` reaches `mtimecmp`; QEMU takes it one instruction later.
+
+For the Cortex-M cores, [`tests/target/arm/`](../tests/target/arm/) compares with QEMU 10.2.
+
+- `conformance/generate.py` makes random programs for each architecture, and
+  compares registers, flags and memory block by block. `data/` has a corpus
+  with QEMU's results, so the tests need neither QEMU nor a compiler;
+  `build.sh` makes it again.
+- `programs/` are exception, fault, MPU and TrustZone programs, compared by what
+  they print. `freertos/` is FreeRTOS with its own `ARM_CM4F` port, with and
+  without tickless idle.
+- `core_test.cpp` checks what QEMU can't show: the cycle of each interrupt,
+  lines, breakpoints, code that changes, snapshots.
+- `zephyr/suites.py` builds Zephyr's kernel suites for the micro:bit,
+  LM3S6965EVB, MPS2 AN386 and AN521, and compares each case's verdict and
+  duration with QEMU's `-icount`. `-DCOSTAR_ARM_ZEPHYR_TESTS=ON` adds it to
+  ctest.
+
+Where QEMU 10.2 differs from the architecture, the cores follow the latter, and
+the generator avoids it:
+
+- STREX also compares address, size and value with the LDREX; one with the
+  monitor clear doesn't fault if unaligned.
+- A trapping SDIV or UDIV undoes an earlier write to its destination.
+- It executes CBZ on Armv6-M, DSP instructions on a Cortex-M3, and LDAEXD and
+  STLEXD on Armv8-M.
+- CCR.BFHFNMIGN isn't implemented. A Non-secure access to Secure memory doesn't
+  set SFAR.
+- MSR CONTROL_NS doesn't write FPCA; FPCCR has v8-M's UFRDY on v7-M; ICSR has
+  RETTOBASE on v6-M.

@@ -1,0 +1,152 @@
+vector table
+ vtor=10000000 masked=0
+implemented priority bits
+ shpr1=ffffff shpr2=ff000000 shpr3=ffff0000 ipr=ff basepri=ff max=40 max=40 max=40
+the lowest number first
+ icsr=10429800
+  irq n=1 ret=ffffffe9 icsr=1042a829 active=2000000 pending=c000000
+  irq done n=1
+  irq n=2 ret=ffffffe9 icsr=1042b82a active=4000000 pending=8000000
+  irq done n=2
+  irq n=3 ret=ffffffe9 icsr=1000e82b active=8000000 pending=0
+  irq done n=3
+  pendsv ret=ffffffe9 icsr=80e shcsr=400
+the most urgent first, and preemption
+  irq n=2 ret=ffffffe9 icsr=42982a active=4000000 pending=3000000
+  irq done n=2
+  irq n=3 ret=ffffffe9 icsr=42982b active=8000000 pending=3000000
+  irq done n=3
+  irq n=1 ret=ffffffe9 icsr=428829 active=2000000 pending=1000000
+  irq n=2 ret=fffffff1 icsr=42802a active=6000000 pending=1000000
+  irq done n=2
+  irq done n=1
+  irq n=0 ret=ffffffe9 icsr=828 active=1000000 pending=0
+  irq done n=0
+priority grouping
+  irq n=0 ret=ffffffe9 icsr=828 active=1000000 pending=0
+  irq done n=0
+  irq n=2 ret=ffffffe9 icsr=42982a active=4000000 pending=2000000
+  irq done n=2
+  irq n=1 ret=ffffffe9 icsr=829 active=2000000 pending=0
+  irq done n=1
+masks
+  irq n=1 ret=ffffffe9 icsr=428829 active=2000000 pending=1000000
+  irq done n=1
+ lower basepri
+  irq n=0 ret=ffffffe9 icsr=828 active=1000000 pending=0
+  irq done n=0
+ faultmask=1
+  nmi ret=ffffffe9 icsr=429802 faultmask=1
+ faultmask=1
+  irq n=1 ret=ffffffe9 icsr=829 active=2000000 pending=0
+  irq done n=1
+ primask
+ disabled
+ icsr=400800
+  irq n=2 ret=ffffffe9 icsr=82a active=4000000 pending=0
+  irq done n=2
+ software trigger
+  irq n=4 ret=ffffffe9 icsr=82c active=10000000 pending=0
+  irq done n=4
+ raised while pending
+  irq n=5 ret=ffffffe9 icsr=82d active=20000000 pending=0
+  irq done n=5
+svc
+  svc number=0 ret=ffffffe9 r0=1234 xpsr=21100000 icsr=80b shcsr=80 control=0
+ returned=100
+  pendsv ret=ffffffe9 icsr=80e shcsr=400
+  svc number=2 ret=ffffffe9 r0=0 xpsr=61100000 icsr=80b shcsr=80 control=0
+  svc done
+  pendsv ret=ffffffe9 icsr=80e shcsr=400
+svc from the same priority
+  svc number=3 ret=ffffffe9 r0=0 xpsr=61100000 icsr=80b shcsr=80 control=0
+  fault ipsr=3 ret=fffffff1 cfsr=0 hfsr=40000000 shcsr=84 pc=100004aa xpsr=6100000b
+svc from an interrupt that is more urgent
+  irq n=0 ret=ffffffe9 icsr=828 active=1000000 pending=0
+  fault ipsr=3 ret=fffffff1 cfsr=0 hfsr=40000000 shcsr=4 pc=10000606 xpsr=81000028
+  irq done n=0
+svc masked
+  fault ipsr=3 ret=ffffffe9 cfsr=0 hfsr=40000000 shcsr=4 pc=10000a70 xpsr=21100000
+an unaligned stack
+  svc number=0 ret=ffffffe9 r0=0 xpsr=61100200 icsr=80b shcsr=80 control=0
+unprivileged
+  fault ipsr=3 ret=fffffffd cfsr=8200 hfsr=40000000 bfar=e000ed00 shcsr=4 pc=10000b70 xpsr=21000000
+  fault ipsr=3 ret=fffffffd cfsr=8200 hfsr=40000000 bfar=e000e100 shcsr=4 pc=10000b8e xpsr=61000000
+  svc number=1 ret=fffffffd r0=0 xpsr=61000000 icsr=80b shcsr=80 control=1
+ control=3 primask=0 ipsr=0 psp=0
+ primask=0 basepri=0 control=2
+faults
+  fault ipsr=6 ret=fffffff9 cfsr=10000 hfsr=0 shcsr=70008 pc=10000c0e xpsr=21000000
+  fault ipsr=6 ret=fffffff9 cfsr=10000 hfsr=0 shcsr=70008 pc=10000c22 xpsr=21000000
+  fault ipsr=6 ret=fffffff9 cfsr=1000000 hfsr=0 shcsr=70008 pc=10000c3c xpsr=21000000
+  fault ipsr=6 ret=fffffff9 cfsr=1000000 hfsr=0 shcsr=70008 pc=10000c58 xpsr=21000000
+  fault ipsr=6 ret=fffffff9 cfsr=1000000 hfsr=0 shcsr=70008 pc=10000c9c xpsr=21000000
+  fault ipsr=6 ret=fffffff9 cfsr=1000000 hfsr=0 shcsr=70008 pc=10000cb8 xpsr=21000000
+  fault ipsr=6 ret=fffffff9 cfsr=2000000 hfsr=0 shcsr=70008 pc=10000cd4 xpsr=61000000
+  fault ipsr=6 ret=fffffff9 cfsr=2000000 hfsr=0 shcsr=70008 pc=10000cec xpsr=61000000
+  fault ipsr=6 ret=fffffff9 cfsr=20000 hfsr=0 shcsr=70008 pc=10000d24 xpsr=60000000
+  fault ipsr=5 ret=fffffff9 cfsr=8200 hfsr=0 bfar=7ff00004 shcsr=70002 pc=10000d2c xpsr=61000000
+  fault ipsr=5 ret=fffffff9 cfsr=8200 hfsr=0 bfar=7ff00001 shcsr=70002 pc=10000d48 xpsr=61000000
+  fault ipsr=5 ret=fffffff9 cfsr=100 hfsr=0 shcsr=70002 pc=7ff00000 xpsr=61000000
+  fault ipsr=4 ret=fffffff9 cfsr=1 hfsr=0 shcsr=70001 pc=e0000000 xpsr=61000000
+  fault ipsr=5 ret=fffffff9 cfsr=8200 hfsr=0 bfar=7ff00000 shcsr=70002 pc=10000d9c xpsr=61000000
+  fault ipsr=6 ret=fffffff9 cfsr=80000 hfsr=0 shcsr=70008 pc=10000db6 xpsr=61000000
+  fault ipsr=6 ret=fffffff9 cfsr=10000 hfsr=0 shcsr=70008 pc=10000dd4 xpsr=61000800
+  svc number=0 ret=fffffff9 r0=f0f0 xpsr=61000000 icsr=80b shcsr=70080 control=0
+faults, escalated
+  fault ipsr=3 ret=fffffff9 cfsr=10000 hfsr=40000000 shcsr=4 pc=10000c0e xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=10000 hfsr=40000000 shcsr=4 pc=10000c22 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=1000000 hfsr=40000000 shcsr=4 pc=10000c3c xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=1000000 hfsr=40000000 shcsr=4 pc=10000c58 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=1000000 hfsr=40000000 shcsr=4 pc=10000c9c xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=1000000 hfsr=40000000 shcsr=4 pc=10000cb8 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=2000000 hfsr=40000000 shcsr=4 pc=10000cd4 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=2000000 hfsr=40000000 shcsr=4 pc=10000cec xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=20000 hfsr=40000000 shcsr=4 pc=10000d24 xpsr=60000000
+  fault ipsr=3 ret=fffffff9 cfsr=8200 hfsr=40000000 bfar=7ff00004 shcsr=4 pc=10000d2c xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=8200 hfsr=40000000 bfar=7ff00001 shcsr=4 pc=10000d48 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=100 hfsr=40000000 shcsr=4 pc=7ff00000 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=1 hfsr=40000000 shcsr=4 pc=e0000000 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=8200 hfsr=40000000 bfar=7ff00000 shcsr=4 pc=10000d9c xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=80000 hfsr=40000000 shcsr=4 pc=10000db6 xpsr=61000000
+  fault ipsr=3 ret=fffffff9 cfsr=10000 hfsr=40000000 shcsr=4 pc=10000dd4 xpsr=61000800
+  svc number=0 ret=fffffff9 r0=f0f0 xpsr=61000000 icsr=80b shcsr=80 control=0
+stacking faults
+  stacking fault ipsr=5 ret=fffffffd cfsr=1000 hfsr=0 psp=7ff000e0
+  svc number=0 ret=fffffffd r0=0 xpsr=1000000 icsr=80b shcsr=70080 control=0
+  svc without a frame ret=fffffffd icsr=580b shcsr=74080
+  stacking fault ipsr=5 ret=fffffffd cfsr=1000 hfsr=0 psp=7ff000e0
+bad exception returns
+events
+  irq n=0 ret=fffffff9 icsr=828 active=1000000 pending=0
+  irq done n=0
+  irq n=1 ret=fffffff9 icsr=829 active=2000000 pending=0
+  unmasked
+  irq done n=1
+ awake
+floating point fpccr=c0000000
+ control=0 control=c
+  fp handler ret=ffffffe9 fpccr=c000007d control=0 fpcar=20 before=0 s0=3f800000 s15=40000000 saved=20000010 fpscr=3000000 fpccr=c000007c control=c
+ s0=3f800000 s15=40000000 fpscr=20000010 control=c fpccr=c000007c
+ control=0 control=c
+  fp handler ret=ffffffe9 fpccr=c000007d control=0
+ s0=3f800000 s15=40000000 fpscr=20000010 control=c fpccr=c000007c
+floating point fpccr=80000000
+ control=0 control=c
+  fp handler ret=ffffffe9 fpccr=80000004 control=0 fpcar=20 before=1 s0=3f800000 s15=40000000 saved=20000010 fpscr=3000000 fpccr=80000004 control=c
+ s0=3f800000 s15=40000000 fpscr=20000010 control=c fpccr=80000004
+ control=0 control=c
+  fp handler ret=ffffffe9 fpccr=80000004 control=0
+ s0=3f800000 s15=40000000 fpscr=20000010 control=c fpccr=80000004
+floating point fpccr=0
+ control=0 control=4
+  fp handler ret=ffffffe9 fpccr=4 control=0 fpcar=20 before=1 s0=3f800000 s15=40000000 saved=20000010 fpccr=4 control=0
+ s0=3f800000 s15=40000000 fpscr=20000010 control=4 fpccr=4
+ control=0 control=4
+  fp handler ret=ffffffe9 fpccr=4 control=0
+ s0=3f800000 s15=40000000 fpscr=20000010 control=4 fpccr=4
+floating point denied
+  fault ipsr=6 ret=fffffff9 cfsr=80000 hfsr=0 shcsr=70008 pc=10000f8a xpsr=21000000
+  fault ipsr=6 ret=fffffff9 cfsr=80000 hfsr=0 shcsr=70008 pc=10000fa2 xpsr=21000000
+lazy saving denied
+done

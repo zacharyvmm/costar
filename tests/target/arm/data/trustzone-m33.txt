@@ -1,0 +1,84 @@
+attributes
+ 1cc0000 1cc0000 1cc0000 1cc0000
+ cc0000 cc0000 cc0000 cc0000
+ be0000 be0000 be0000 be0000
+ 2be0100 2be0100 2be0100 2be0100
+ 2cc0000 2cc0000 2cc0000 2cc0000
+ 1ce0200 1ce0200 1ce0200 1ce0200
+ 4cc0000 4cc0000 4cc0000 4cc0000
+ 3cc0000 3cc0000 3cc0000 3cc0000
+calls
+ sum=2a
+ control lr xpsr msp 4 feffffff 20000000 28200480
+ called back=d
+ control 4
+ svc ffffffa8 4d
+violations
+  fault ipsr=7 ret=ffffffa9 cfsr=0 sfsr=8 ns=0 hfsr=0
+ pc=200102 xpsr=21000000
+  fault ipsr=7 ret=ffffffa9 cfsr=0 sfsr=8 ns=0 hfsr=0
+ pc=20010e xpsr=21000000
+  fault ipsr=7 ret=ffffffa9 cfsr=0 sfsr=1 ns=0 hfsr=0
+ pc=100004a4 xpsr=21000000
+  fault ipsr=7 ret=ffffffa9 cfsr=0 sfsr=1 ns=0 hfsr=0
+ pc=10000fa4 xpsr=21000000
+ secure to non-secure without bxns
+  fault ipsr=7 ret=ffffffe9 cfsr=0 sfsr=10 ns=0 hfsr=0
+ pc=2000c2 xpsr=21100000
+ bad returns
+  fault ipsr=6 ret=ffffffe9 cfsr=20000 sfsr=0 ns=0 hfsr=0
+ pc=10000000 xpsr=20000000
+interrupts
+ r4=2c r11=37 s0=42 s31=42
+ ret r0 r4 r11 xpsr basepri s0 s31 fpscr ffffffe8 0 0 0 28 0 42 42 0
+ s0=42 s31=42
+ ret r0 r4 r11 xpsr basepri s0 s31 fpscr ffffffe8 0 0 0 28 0 0 0 0
+ from non-secure code
+ pending 0
+ ret r0 r4 r11 ffffffa8 0 4 b
+  28 0 42 42 0
+  secure irq ret=ffffffe9 icsr=829 ns msp=400 active=2000000
+ non-secure priorities are lower
+ icsr=428800
+ ret 0
+ ret ffffffe8
+ masks are banked
+ primask=0 primask_ns=1
+ ret 0
+ ret ffffffe8
+stack limits
+ psplim=0 msplim=0
+  fault ipsr=6 ret=fffffffd cfsr=100000 sfsr=0 ns=0 hfsr=0
+ pc=10000a7a xpsr=21000000
+  fault ipsr=6 ret=fffffffd cfsr=100000 sfsr=0 ns=0 hfsr=0
+ pc=10000a9c xpsr=21000000
+  stack overflow ipsr=6 ret=fffffffd cfsr=100000 psp=0
+  svc ret=fffffffd control=0 icsr=80b
+memory protection
+ permission=0 tt=3cd0000 ttt=3c10000
+  fault ipsr=4 ret=fffffff9 cfsr=82 sfsr=0 ns=0 mmfar=3800060c hfsr=0
+ pc=10000bc0 xpsr=21000000
+  fault ipsr=4 ret=fffffff9 cfsr=82 sfsr=0 ns=0 mmfar=38000610 hfsr=0
+ pc=10000c54 xpsr=21000000
+ permission=1 tt=3cd0000 ttt=3cd0000
+  fault ipsr=4 ret=fffffff9 cfsr=1 sfsr=0 ns=0 hfsr=0
+ pc=38000600 xpsr=21000000
+ permission=2 tt=3c50000 ttt=3c10000
+  fault ipsr=4 ret=fffffff9 cfsr=82 sfsr=0 ns=0 mmfar=38000608 hfsr=0
+ pc=10000ba4 xpsr=21000000
+  fault ipsr=4 ret=fffffff9 cfsr=82 sfsr=0 ns=0 mmfar=3800060c hfsr=0
+ pc=10000bc0 xpsr=21000000
+  fault ipsr=4 ret=fffffff9 cfsr=82 sfsr=0 ns=0 mmfar=38000610 hfsr=0
+ pc=10000c54 xpsr=21000000
+ permission=3 tt=3c50000 ttt=3c50000
+  fault ipsr=4 ret=fffffff9 cfsr=82 sfsr=0 ns=0 mmfar=38000608 hfsr=0
+ pc=10000ba4 xpsr=21000000
+  fault ipsr=4 ret=fffffff9 cfsr=82 sfsr=0 ns=0 mmfar=38000610 hfsr=0
+ pc=10000c54 xpsr=21000000
+  fault ipsr=4 ret=fffffff9 cfsr=1 sfsr=0 ns=0 hfsr=0
+ pc=38000600 xpsr=21000000
+ overlap
+  fault ipsr=4 ret=fffffff9 cfsr=82 sfsr=0 ns=0 mmfar=38000640 hfsr=0
+ pc=10000cf8 xpsr=21000000
+ tt=3c00000
+done

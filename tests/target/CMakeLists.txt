@@ -1,6 +1,10 @@
 # Target binaries on costar: cores, buses, peripherals and boards; and beside
 # an image built for the host.
 add_executable(costar_target_tests ../main.cpp
+  arm/conformance_test.cpp
+  arm/core_test.cpp
+  arm/debug_test.cpp
+  arm/freertos_test.cpp
   bus_test.cpp
   coverage_test.cpp
   elf_test.cpp
@@ -15,18 +19,31 @@ add_executable(costar_target_tests ../main.cpp
   system_test.cpp
   world_test.cpp)
 target_link_libraries(costar_target_tests PRIVATE costar doctest::doctest)
+target_include_directories(costar_target_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(costar_target_tests PRIVATE ECHO_IMAGE="$<TARGET_FILE:freertos_echo>"
-                                                       COSTAR_TARGET_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}")
+  COSTAR_TARGET_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}" ARM_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/arm/data")
 add_dependencies(costar_target_tests freertos_echo)
 set_source_files_properties(riscv_arithmetic_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-frounding-math")
 costar_instrument(costar_target_tests)
 costar_optimize_by_default(costar_target_tests)  # its copies of inline functions may be the engine's too
-add_test(NAME costar_target_tests COMMAND costar_target_tests)
+# The four longest cases, which take minutes in a coverage or sanitizer build, are tests of their own that run beside
+# the rest.  costar_target_tests has every other case.
+set(long_cases)
+foreach(case IN ITEMS "freertos=arm: FreeRTOS keeps*" "instructions=arm: random instructions*"
+                      "snapshots=arm: a snapshot at any time*" "worlds=random worlds run*")
+  string(REGEX MATCH "^([a-z]+)=(.*)$" matched "${case}")
+  add_test(NAME costar_target_tests_${CMAKE_MATCH_1} COMMAND costar_target_tests "-tc=${CMAKE_MATCH_2}")
+  set_tests_properties(costar_target_tests_${CMAKE_MATCH_1} PROPERTIES TIMEOUT 300)
+  string(APPEND long_cases "${CMAKE_MATCH_2},")
+endforeach()
+add_test(NAME costar_target_tests COMMAND costar_target_tests "-tce=${long_cases}")
 set_tests_properties(costar_target_tests PROPERTIES TIMEOUT 300)
 
 # Runs one ELF file on one of costar's boards.
 add_executable(costar_run_elf run_elf.cpp)
 target_link_libraries(costar_run_elf PRIVATE costar)
+target_include_directories(costar_run_elf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(costar_run_elf PRIVATE ARM_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/arm/data")
 costar_instrument(costar_run_elf)
 
 # With tools this machine may not have.  Without them a test isn't registered,
@@ -75,6 +92,34 @@ if(COSTAR_RISCV_GCC AND EXISTS ${kernel}/portable/GCC/RISC-V/port.c)
   endif()
 endif()
 
+find_program(COSTAR_ARM_GCC arm-none-eabi-gcc DOC "Bare-metal Arm compiler, for test firmware")
+find_program(COSTAR_ARM_GDB NAMES arm-none-eabi-gdb gdb-multiarch DOC "GDB for Arm")
+if(COSTAR_ARM_GCC AND Python3_FOUND AND EXISTS ${kernel}/portable/GCC/ARM_CM4F/port.c)
+  # As arm/build.sh does it, but with debugging information.
+  set(source ${CMAKE_CURRENT_SOURCE_DIR}/arm)
+  set(port ${kernel}/portable/GCC/ARM_CM4F)
+  set(freertos_elf ${CMAKE_CURRENT_BINARY_DIR}/arm_freertos.elf)
+  set(sources ${source}/freertos/main.c ${kernel}/tasks.c ${kernel}/queue.c ${kernel}/list.c ${kernel}/timers.c
+      ${kernel}/portable/MemMang/heap_4.c ${port}/port.c)
+  add_custom_command(OUTPUT ${freertos_elf}
+    COMMAND ${COSTAR_ARM_GCC} -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -O1 -g -ffunction-sections
+            -fno-common -Wall -Wextra -nostartfiles --specs=nano.specs -I${source}/freertos -I${kernel}/include -I${port}
+            -T ${source}/programs/program.ld ${sources}
+            -Wl,--defsym,CODE=0,--defsym,RAM=0x20000000,--build-id=none,-n,--gc-sections,--no-warn-rwx-segments
+            -o ${freertos_elf}
+    DEPENDS ${sources} ${source}/programs/program.ld ${source}/programs/start.h ${source}/freertos/FreeRTOSConfig.h
+    COMMENT "Building FreeRTOS for the Cortex-M4F with its upstream port" VERBATIM)
+  add_custom_target(arm_freertos ALL DEPENDS ${freertos_elf})
+  string(REGEX REPLACE "gcc$" "addr2line" addr2line ${COSTAR_ARM_GCC})
+  costar_add_target_script(arm_coverage arm_coverage.py --addr2line ${addr2line} --elf ${freertos_elf}
+                           --out ${CMAKE_CURRENT_BINARY_DIR}/arm_coverage)
+  set_tests_properties(arm_coverage PROPERTIES LABELS arm)
+  if(COSTAR_ARM_GDB)
+    costar_add_target_script(arm_gdb arm_gdb.py --gdb ${COSTAR_ARM_GDB} --elf ${freertos_elf})
+    set_tests_properties(arm_gdb PROPERTIES LABELS arm)
+  endif()
+endif()
+
 if(Python3_FOUND)
   set(out ${CMAKE_CURRENT_BINARY_DIR})
   if(COSTAR_QEMU_RISCV32)
@@ -92,4 +137,25 @@ if(Python3_FOUND)
                                --shard ${shard}/8 --jobs 2)
     endforeach()
   endif()
+endif()
+
+# Zephyr's kernel suites, built for boards that QEMU has too and compared with
+# it (arm/zephyr/suites.py).  Off by default: each is a Zephyr build of a
+# minute or more.  Finds arm-none-eabi-gcc by $CROSS and QEMU by $QEMU, and is
+# skipped without the former.
+add_executable(costar_arm_zephyr_run arm/zephyr/run.cpp)
+target_link_libraries(costar_arm_zephyr_run PRIVATE costar)
+costar_instrument(costar_arm_zephyr_run)
+option(COSTAR_ARM_ZEPHYR_TESTS "Test the Cortex-M cores with Zephyr's kernel suites" OFF)
+if(COSTAR_ARM_ZEPHYR_TESTS)
+  foreach(board qemu_cortex_m0 qemu_cortex_m3 mps2/an386 mps2/an521/cpu0)
+    string(REPLACE "/" "_" name arm_zephyr_${board})
+    add_test(NAME ${name}
+      COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/arm/zephyr/suites.py --runner $<TARGET_FILE:costar_arm_zephyr_run>
+              --build ${CMAKE_CURRENT_BINARY_DIR}/arm_zephyr --board ${board})
+    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77 LABELS zephyr-arm TIMEOUT 3600)
+    if(COSTAR_ZEPHYR_BASE)
+      set_tests_properties(${name} PROPERTIES ENVIRONMENT "ZEPHYR_BASE=${COSTAR_ZEPHYR_BASE}")
+    endif()
+  endforeach()
 endif()

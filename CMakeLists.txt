@@ -54,6 +54,16 @@ add_library(costar
   src/costar/models.cpp
   src/costar/scenario.cpp
   src/costar/session.cpp
+  src/costar/target/arm/cortex_m.cpp
+  src/costar/target/arm/decode.cpp
+  src/costar/target/arm/exceptions.cpp
+  src/costar/target/arm/fp.cpp
+  src/costar/target/arm/interpreter.cpp
+  src/costar/target/arm/memory.cpp
+  src/costar/target/arm/semihosting.cpp
+  src/costar/target/arm/stellaris.cpp
+  src/costar/target/arm/system_registers.cpp
+  src/costar/target/arm/systick.cpp
   src/costar/target/bus.cpp
   src/costar/target/catalog.cpp
   src/costar/target/coverage.cpp
