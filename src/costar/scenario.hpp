@@ -38,20 +38,22 @@ struct MachineSpec {
   std::optional<std::string> console = {};          // qemu: the serial device whose lines are logged
 };
 
-// A host action at a virtual time, on one device or (WriteVariable, Power)
-// one machine.
+// A host action at a virtual time, on one device or (WriteVariable,
+// WriteCpuRegister, Power) one machine.
 struct Input {
-  enum class Kind { Deliver, Send, SetRegister, WriteMemory, Power, WriteVariable };
+  enum class Kind { Deliver, Send, SetRegister, WriteMemory, Power, WriteVariable, WriteCpuRegister };
   enum class Power { Off, On, Reset };  // Reset: off, then on at once
   Kind kind;
   Time at;
-  Endpoint target;      // Power, WriteVariable: the device is empty
-  Frame data = {};      // Deliver, Send, WriteMemory, WriteVariable
+  Endpoint target;      // Power, WriteVariable, WriteCpuRegister: the device is empty
+  Frame data = {};      // Deliver, Send, WriteMemory, WriteVariable; WriteCpuRegister: its value, little endian
   uint32_t reg = 0;     // SetRegister
   uint32_t value = 0;   // SetRegister
   uint32_t offset = 0;  // WriteMemory, WriteVariable
   Power power = Power::Reset;
-  std::string symbol = {};  // WriteVariable: a symbol of the firmware's, or an address ("0x20000000")
+  // WriteVariable: a symbol of the firmware's, or an address ("0x20000000").
+  // WriteCpuRegister: GDB's name for the register.
+  std::string symbol = {};
 };
 
 // A trace record that must ([[expect.event]]) or must not ([[expect.no]])

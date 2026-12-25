@@ -189,6 +189,11 @@ class Machine {
   Frame read_variable(const std::string& name, uint64_t offset, size_t size);
   // Throws what write_variable() would, on a machine that is on.
   void check_variable(const std::string& name, uint64_t offset, size_t size);
+  // The CPU's registers, by GDB's names: only a target binary's.  Writing one is
+  // dropped if the machine is off.
+  std::vector<CpuRegister> registers();
+  void check_register(const std::string& name);
+  void write_register(const std::string& name, uint64_t value);
   // Where it is.  An address has no size (0).
   Symbol find_variable(const std::string& name);
   // Let a CPU that runs ahead do everything it does before now(), so that the

@@ -176,6 +176,11 @@ loads. In the Debug Console, `-exec costar threads` runs the commands.
   program under GDB, or attach before the sessions you care about are
   created.
 
+A `costar-grpc` that runs without GDB gives sessions whose images are built for the
+host processes of their own (ARCHITECTURE.md §10), where a debugger that is attached
+to the server later doesn't see them. Start it with `--in-process` for that. Under
+GDB from the start, they stay in the server's process.
+
 ## Sanitizers
 
 [README: Sanitizers and coverage](../README.md#sanitizers-and-coverage).

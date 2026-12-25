@@ -53,6 +53,17 @@ if(TARGET costar_grpc)
 endif()
 
 add_test(NAME costar_tests COMMAND costar_tests)
+
+# Sessions in processes of their own, where the system has fork().
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(costar_fork_tests forked_engine_test.cpp)
+  target_link_libraries(costar_fork_tests PRIVATE costar doctest::doctest)
+  costar_instrument(costar_fork_tests)
+  target_compile_definitions(costar_fork_tests PRIVATE LINK_NODE="$<TARGET_FILE:freertos_link_node>")
+  add_dependencies(costar_fork_tests freertos_link_node freertos_thermostat)
+  add_test(NAME costar_fork_tests COMMAND costar_fork_tests)
+  set_tests_properties(costar_fork_tests PROPERTIES TIMEOUT 120 SKIP_REGULAR_EXPRESSION "^SKIP: ")
+endif()
 add_subdirectory(target)
 
 # Scenario files with golden traces, run through the costar command: one test

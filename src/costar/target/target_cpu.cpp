@@ -120,6 +120,24 @@ std::optional<std::string> TargetCpu::failure() const {
   return system_->failure();
 }
 
+std::vector<CpuRegister> TargetCpu::registers() {
+  std::vector<CpuRegister> all;
+  if (!system_) return all;
+  const Core& core = system_->core();
+  for (size_t i = 0; i < core.registers().size(); ++i) {
+    const Core::Register& reg = core.registers()[i];
+    all.push_back({reg.name, reg.bits, core.read_register(i)});
+  }
+  return all;
+}
+
+void TargetCpu::write_register(std::string_view name, uint64_t value) {
+  const std::vector<Core::Register>& names = system_->core().registers();
+  const auto found = std::ranges::find(names, name, &Core::Register::name);
+  if (found == names.end()) throw std::invalid_argument("this CPU has no register " + std::string(name));
+  system_->core().write_register(static_cast<size_t>(found - names.begin()), value);
+}
+
 void TargetCpu::set_breakpoint(uint64_t address, bool on) {
   const auto target = static_cast<uint32_t>(address);
   if (target != address) throw std::invalid_argument(std::format("no instruction at {:#x}", address));

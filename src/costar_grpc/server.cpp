@@ -2,6 +2,7 @@
 
 #include <signal.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -12,7 +13,11 @@
 #include <thread>
 #include <vector>
 
+#include "costar/forked_engine.hpp"
+#include "costar/os.hpp"
+#include "costar/pcap.hpp"
 #include "costar/session.hpp"
+#include "costar/session_engine.hpp"
 
 namespace costar::grpc_server {
 
@@ -33,6 +38,7 @@ void to_proto(uint64_t id, const Session& session, const SessionStatus& status, 
   out->set_error(status.error);
   out->set_realtime(status.realtime);
   out->set_at_symbol(status.at_symbol);
+  out->set_symbol_hits(status.symbol_hits);
 }
 
 void to_proto(const Snapshot& snapshot, v1::Snapshot* out) {
@@ -43,6 +49,7 @@ void to_proto(const Snapshot& snapshot, v1::Snapshot* out) {
     m->set_name(machine.name);
     m->set_cpu_state(machine.cpu_state);
     m->set_failure(machine.failure.value_or(""));
+    m->set_firmware(machine.firmware);
     for (const DeviceSnapshot& device : machine.devices) {
       v1::DeviceState* d = m->add_devices();
       d->set_name(device.name);
@@ -71,6 +78,41 @@ void to_proto(uint64_t index, const TraceRecord& record, v1::TraceRecord* out) {
   if (record.text) out->set_text(*record.text);
 }
 
+void to_proto(const FoundVariable& found, v1::Variable* out) {
+  out->set_name(found.name);
+  out->set_offset(found.offset);
+  out->set_address(found.address);
+  out->set_size(found.size);
+  out->set_bit_offset(found.bit_offset);
+  out->set_bit_size(found.bit_size);
+  for (const FlatType& type : found.types) {
+    v1::DataType* t = out->add_types();
+    // The names and numbers are DataType::Kind's; an Alias is never there.
+    static_assert(static_cast<int>(DataType::Kind::Array) == static_cast<int>(v1::DataType::ARRAY));
+    static_assert(static_cast<int>(DataType::Kind::Struct) == static_cast<int>(v1::DataType::STRUCT));
+    static_assert(static_cast<int>(DataType::Kind::Character) == static_cast<int>(v1::DataType::CHARACTER));
+    t->set_kind(static_cast<v1::DataType::Kind>(type.kind));
+    t->set_name(type.name);
+    t->set_size(type.size);
+    t->set_is_signed(type.is_signed);
+    t->set_element(type.element);
+    t->set_count(type.count);
+    for (const FlatType::Field& field : type.fields) {
+      v1::DataType::Field* f = t->add_fields();
+      f->set_name(field.name);
+      f->set_offset(field.offset);
+      f->set_type(field.type);
+      f->set_bit_offset(field.bit_offset);
+      f->set_bit_size(field.bit_size);
+    }
+    for (const auto& [name, value] : type.values) {
+      v1::DataType::Enumerator* e = t->add_values();
+      e->set_name(name);
+      e->set_value(value);
+    }
+  }
+}
+
 Frame bytes(const std::string& data) { return Frame(data.begin(), data.end()); }
 
 Input from_proto(const v1::InputRequest& request, const Scenario& scenario) {
@@ -96,6 +138,15 @@ Input from_proto(const v1::InputRequest& request, const Scenario& scenario) {
             .offset = write.offset(),
             .symbol = write.name()};
   }
+  if (request.action_case() == v1::InputRequest::kWriteRegister) {
+    if (target.find('.') != std::string::npos) throw std::invalid_argument("a CPU register's target is a machine");
+    Input input{.kind = Input::Kind::WriteCpuRegister,
+                .at = request.at_ns(),
+                .target = {scenario.machine_id(target), ""},
+                .symbol = request.write_register().name()};
+    for (unsigned i = 0; i < 8; ++i) input.data.push_back(static_cast<uint8_t>(request.write_register().value() >> 8 * i));
+    return input;
+  }
   const size_t dot = target.find('.');
   if (dot == std::string::npos) throw std::invalid_argument("target should be machine.device");
   Input input{.kind = Input::Kind::Deliver,
@@ -118,7 +169,8 @@ Input from_proto(const v1::InputRequest& request, const Scenario& scenario) {
       input.data = bytes(request.write_memory().data());
       break;
     case v1::InputRequest::kPower:
-    case v1::InputRequest::kWriteVariable: break;  // handled above
+    case v1::InputRequest::kWriteVariable:
+    case v1::InputRequest::kWriteRegister: break;  // handled above
     case v1::InputRequest::ACTION_NOT_SET: throw std::invalid_argument("an input needs an action");
   }
   return input;
@@ -129,6 +181,9 @@ TraceMatch from_proto(const v1::TraceMatch& match, const Scenario& scenario) {
   if (!match.machine().empty()) out.machine = scenario.machine_id(match.machine());
   if (!match.label().empty()) out.label = match.label();
   if (match.has_value()) out.value = match.value();
+  if (!match.device().empty()) out.device = match.device();
+  if (match.has_reg()) out.reg = match.reg();
+  out.contains = bytes(match.contains());
   return out;
 }
 
@@ -136,16 +191,22 @@ TraceMatch from_proto(const v1::TraceMatch& match, const Scenario& scenario) {
 
 class Service final : public v1::Costar::Service {
  public:
-  Service(PlantFactories plants, const BoardSource& boards) : plants_(std::move(plants)), boards_(boards) {}
+  Service(PlantFactories plants, const BoardSource& boards, ForkServer* processes)
+      : plants_(std::move(plants)), boards_(boards), processes_(processes) {}
 
   grpc::Status CreateSession(ServerContext*, const v1::CreateSessionRequest* request, v1::SessionStatus* reply) override {
     return guarded([&] {
       std::vector<std::filesystem::path> image_dirs(request->image_dirs().begin(), request->image_dirs().end());
       const std::string path = request->scenario_path().empty() ? "scenario.toml" : request->scenario_path();
+      Scenario scenario = parse_scenario(request->scenario_toml(), path, image_dirs, {}, boards_);
+      // A debugger that is attached to this process looks for the world here.
+      if (processes_ != nullptr && ForkServer::suits(scenario) && !os::debugger_attached()) {
+        auto setup = std::make_shared<const SessionSetup>(SessionSetup{std::move(scenario), plants_});
+        add(std::make_shared<Session>(std::move(setup), processes_->engine({request->scenario_toml(), path, image_dirs})), reply);
+        return;
+      }
       // Listed for debuggers: costar-grpc runs under GDB (docs/DEBUGGING.md).
-      add(std::make_shared<Session>(parse_scenario(request->scenario_toml(), path, image_dirs, {}, boards_), plants_,
-                                    /*debuggable=*/true),
-          reply);
+      add(std::make_shared<Session>(std::move(scenario), plants_, /*debuggable=*/true), reply);
     });
   }
 
@@ -234,6 +295,81 @@ class Service final : public v1::Costar::Service {
     });
   }
 
+  grpc::Status FindVariable(ServerContext*, const v1::FindVariableRequest* request, v1::Variable* reply) override {
+    const std::shared_ptr<Session> session = find(request->session());
+    if (!session) return not_found(request->session());
+    return guarded([&] {
+      const uint32_t machine = session->scenario().machine_id(request->machine());
+      const FoundVariable found = session->find_variable(machine, request->expression());
+      to_proto(found, reply);
+      if (found.size == 0) return;
+      const Frame data = session->read_variable(machine, found.name, found.offset, found.size);
+      reply->set_data(std::string(data.begin(), data.end()));
+    });
+  }
+
+  grpc::Status ReadRegisters(ServerContext*, const v1::MachineRef* request, v1::RegisterValues* reply) override {
+    const std::shared_ptr<Session> session = find(request->session());
+    if (!session) return not_found(request->session());
+    return guarded([&] {
+      for (const CpuRegister& reg : session->read_registers(session->scenario().machine_id(request->machine()))) {
+        v1::RegisterValues::Register* r = reply->add_registers();
+        r->set_name(reg.name);
+        r->set_bits(reg.bits);
+        r->set_value(reg.value);
+      }
+    });
+  }
+
+  grpc::Status ReadTrace(ServerContext*, const v1::WatchRequest* request, v1::TraceRecords* reply) override {
+    const std::shared_ptr<Session> session = find(request->session());
+    if (!session) return not_found(request->session());
+    return guarded([&] {
+      constexpr size_t kMost = 4096;
+      const Session::TracePart part = session->read_trace(request->from_index(), kMost);
+      for (size_t i = 0; i < part.records.size(); ++i) {
+        to_proto(request->from_index() + i, part.records[i], reply->add_records());
+      }
+      reply->set_length(part.length);
+      reply->set_rewinds(part.rewinds);
+    });
+  }
+
+  grpc::Status SavePoint(ServerContext*, const v1::SessionRef* request, v1::Point* reply) override {
+    const std::shared_ptr<Session> session = find(request->session());
+    if (!session) return not_found(request->session());
+    return guarded([&] {
+      reply->set_session(request->session());
+      reply->set_point(session->save_point());
+    });
+  }
+
+  grpc::Status RestorePoint(ServerContext*, const v1::Point* request, v1::SessionStatus* reply) override {
+    return on_session(request->session(), reply, [&](Session& s) { return s.restore_point(request->point()); });
+  }
+
+  grpc::Status CapturePackets(ServerContext* context, const v1::SessionRef* request,
+                              grpc::ServerWriter<v1::FilePiece>* writer) override {
+    const std::shared_ptr<Session> session = find(request->session());
+    if (!session) return not_found(request->session());
+    return guarded([&] {
+      const PacketCapture capture(session->scenario());
+      constexpr size_t kPiece = 256 * 1024;
+      v1::FilePiece piece;
+      piece.set_data(capture.begin());
+      Session::TraceCursor cursor;
+      const auto records = session->wait_trace(cursor, std::chrono::milliseconds(0));
+      if (!records) throw std::runtime_error("the session was closed or went back");
+      for (const TraceRecord& record : *records) {
+        piece.mutable_data()->append(capture.packet(record));
+        if (piece.data().size() < kPiece) continue;
+        if (context->IsCancelled() || !writer->Write(piece)) return;
+        piece.clear_data();
+      }
+      writer->Write(piece);
+    });
+  }
+
   grpc::Status Watch(ServerContext* context, const v1::WatchRequest* request,
                      grpc::ServerWriter<v1::TraceRecord>* writer) override {
     // Look the session up and register in one step, so DestroySession either
@@ -287,15 +423,17 @@ class Service final : public v1::Costar::Service {
 
   static SessionStatus start_run(const v1::RunRequest& request, Session& session) {
     const Time until = request.has_until_ns() ? request.until_ns() : kNever;
+    RunGoal goal{.until = until, .realtime = request.realtime()};
     if (request.has_run_to()) {
-      if (request.has_stop_on() || request.realtime()) {
-        throw std::invalid_argument("run_to goes with neither stop_on nor realtime");
-      }
-      return session.run_to(session.scenario().machine_id(request.run_to().machine()), request.run_to().symbol(), until);
+      goal.stop_at = SymbolStop{.machine = session.scenario().machine_id(request.run_to().machine()),
+                                .symbol = request.run_to().symbol(),
+                                .hits = std::max<uint64_t>(request.run_to().hits(), 1)};
     }
-    std::optional<TraceMatch> stop_on;
-    if (request.has_stop_on()) stop_on = from_proto(request.stop_on(), session.scenario());
-    return session.run(until, request.realtime(), std::move(stop_on));
+    if (request.has_stop_on()) goal.stop_on.push_back(from_proto(request.stop_on(), session.scenario()));
+    for (const v1::TraceMatch& match : request.stop_on_any()) {
+      goal.stop_on.push_back(from_proto(match, session.scenario()));
+    }
+    return session.run(goal);
   }
 
   // Register a new session.
@@ -343,6 +481,7 @@ class Service final : public v1::Costar::Service {
 
   const PlantFactories plants_;
   const BoardSource& boards_;
+  ForkServer* const processes_;  // nullptr: every session is in this process
   std::mutex mutex_;  // guards the registry; sessions are actors
   std::map<uint64_t, std::shared_ptr<Session>> sessions_;
   std::multimap<uint64_t, ServerContext*> watchers_;
@@ -351,11 +490,14 @@ class Service final : public v1::Costar::Service {
 
 }  // namespace
 
-std::unique_ptr<v1::Costar::Service> make_service(PlantFactories plants, const BoardSource& boards) {
-  return std::make_unique<Service>(std::move(plants), boards);
+std::unique_ptr<v1::Costar::Service> make_service(PlantFactories plants, const BoardSource& boards, ForkServer* processes) {
+  return std::make_unique<Service>(std::move(plants), boards, processes);
 }
 
-int serve(const std::string& address, PlantFactories plants) {
+int serve(const std::string& address, PlantFactories plants, const ServeOptions& options) {
+  // Before anything starts a thread.
+  const std::unique_ptr<ForkServer> processes = options.in_process ? nullptr : ForkServer::start(plants, options.boards);
+
   // SIGINT and SIGTERM shut the server down cleanly: sessions are closed and
   // their images unloaded (coverage data written, image copies removed).
   // Blocked here, before gRPC starts its threads, so they all inherit the
@@ -366,7 +508,7 @@ int serve(const std::string& address, PlantFactories plants) {
   sigaddset(&signals, SIGTERM);
   pthread_sigmask(SIG_BLOCK, &signals, nullptr);
 
-  const std::unique_ptr<v1::Costar::Service> service = make_service(std::move(plants));
+  const std::unique_ptr<v1::Costar::Service> service = make_service(std::move(plants), options.boards, processes.get());
   int port = 0;
   grpc::ServerBuilder builder;
   builder.AddListeningPort(address, grpc::InsecureServerCredentials(), &port);

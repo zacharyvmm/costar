@@ -4,6 +4,7 @@
 #include <cctype>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <span>
@@ -588,6 +589,30 @@ std::optional<DataType::Field> find_field(const DataType& type, std::string_view
     }
   }
   return std::nullopt;
+}
+
+std::vector<FlatType> flatten(const DataType& type) {
+  std::vector<FlatType> flat;
+  std::map<const DataType*, uint32_t> places;
+  const std::function<uint32_t(const DataType&)> add = [&](const DataType& wanted) {
+    const auto [place, is_new] = places.emplace(&wanted, static_cast<uint32_t>(flat.size()));
+    const uint32_t index = place->second;
+    if (!is_new) return index;
+    const DataType& real = wanted.real();
+    flat.push_back({.kind = real.kind, .name = wanted.name.empty() ? real.name : wanted.name, .size = real.size,
+                    .is_signed = real.is_signed, .values = real.values, .count = real.count});
+    if (real.kind == DataType::Kind::Array && real.element != nullptr) {
+      const uint32_t element = add(*real.element);  // which moves flat's items
+      flat[index].element = element;
+    }
+    for (const DataType::Field& field : real.fields) {
+      const uint32_t at = add(*field.type);
+      flat[index].fields.push_back({field.name, field.offset, at, field.bit_offset, field.bit_size});
+    }
+    return index;
+  };
+  add(type);
+  return flat;
 }
 
 }  // namespace costar

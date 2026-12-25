@@ -295,6 +295,35 @@ Frame Machine::read_variable(const std::string& name, uint64_t offset, size_t si
   return data;
 }
 
+std::vector<CpuRegister> Machine::registers() {
+  if (!powered_ || !has_firmware()) throw std::invalid_argument("the machine is off or has no firmware");
+  catch_up();
+  return cpu_->registers();
+}
+
+void Machine::check_register(const std::string& name) {
+  const std::vector<CpuRegister> all = registers();
+  if (std::ranges::find(all, name, &CpuRegister::name) == all.end()) {
+    throw std::invalid_argument("this CPU has no register " + name);
+  }
+}
+
+void Machine::write_register(const std::string& name, uint64_t value) {
+  Frame bytes;
+  for (unsigned i = 0; i < 4 || value >> 8 * i != 0; ++i) {
+    bytes.push_back(static_cast<uint8_t>(value >> 8 * i));
+    if (i == 7) break;
+  }
+  if (!powered_) {
+    trace_.record({now_, id_, "drop", static_cast<uint32_t>(bytes.size()), "cpu." + name});
+    return;
+  }
+  catch_up();
+  cpu_->write_register(name, value);
+  trace_.record({now_, id_, "mem", static_cast<uint32_t>(bytes.size()), frame_text("cpu." + name + "+0", bytes)});
+  touched_.add(id_);
+}
+
 void Machine::check_variable(const std::string& name, uint64_t offset, size_t size) {
   const Symbol symbol = find_variable(name);
   if (!cpu_memory().can_write(symbol.address + offset, size)) {

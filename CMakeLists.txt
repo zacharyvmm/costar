@@ -62,6 +62,7 @@ add_library(costar
   src/costar/pcap.cpp
   src/costar/scenario.cpp
   src/costar/session.cpp
+  src/costar/session_engine.cpp
   src/costar/target/arm/cortex_m.cpp
   src/costar/target/arm/decode.cpp
   src/costar/target/arm/exceptions.cpp
@@ -124,7 +125,7 @@ add_library(costar
   src/costar/world_debug.cpp)
 # What depends on the operating system.
 if(WIN32)
-  target_sources(costar PRIVATE src/costar/cli_process_windows.cpp src/costar/host_windows.cpp src/costar/os_windows.cpp
+  target_sources(costar PRIVATE src/costar/cli_process_windows.cpp src/costar/forked_engine_none.cpp src/costar/host_windows.cpp src/costar/os_windows.cpp
                                 src/costar/terminal_windows.cpp)
   # windows.h otherwise defines min, max and interface as macros, which costar's headers use as names.
   target_compile_definitions(costar PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -133,9 +134,9 @@ else()
   target_sources(costar PRIVATE src/costar/cli_process_posix.cpp src/costar/host_posix.cpp src/costar/os_posix.cpp
                                 src/costar/terminal_posix.cpp)
   if(APPLE)
-    target_sources(costar PRIVATE src/costar/host_macos.cpp src/costar/os_macos.cpp)
+    target_sources(costar PRIVATE src/costar/forked_engine_none.cpp src/costar/host_macos.cpp src/costar/os_macos.cpp)
   else()
-    target_sources(costar PRIVATE src/costar/host_linux.cpp src/costar/os_linux.cpp)
+    target_sources(costar PRIVATE src/costar/forked_engine_linux.cpp src/costar/host_linux.cpp src/costar/os_linux.cpp)
   endif()
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

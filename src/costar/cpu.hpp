@@ -33,6 +33,13 @@ struct Symbol {
   uint64_t size;
 };
 
+// A register of a CPU's, by the name that GDB has for it.
+struct CpuRegister {
+  std::string name;
+  unsigned bits = 32;
+  uint64_t value = 0;
+};
+
 // A CPU's memory, for tests and debuggers, while it isn't running.
 class CpuMemory {
  public:
@@ -125,6 +132,11 @@ class Cpu {
   virtual void restore(std::span<const uint8_t>) { throw_unsupported("snapshots"); }
   // nullptr: its memory can't be reached (or the CPU is off).
   virtual CpuMemory* memory() { return nullptr; }
+  // For tests and debuggers, while it is on and not running.
+  virtual std::vector<CpuRegister> registers() { throw_unsupported("registers to look at"); }
+  virtual void write_register(std::string_view /*name*/, uint64_t /*value*/) {
+    throw_unsupported("registers to change");
+  }
   // run() returns before it executes the instruction at `address`, with
   // at_breakpoint() true until it runs again.
   virtual void set_breakpoint(uint64_t /*address*/, bool /*on*/) { throw_unsupported("breakpoints"); }

@@ -13,12 +13,17 @@
 #include <thread>
 #include <vector>
 
+#include "costar/cpu.hpp"
+#include "costar/debug_types.hpp"
 #include "costar/scenario.hpp"
 #include "costar/time.hpp"
 #include "costar/trace.hpp"
 #include "costar/world.hpp"
 
 namespace costar {
+
+class SessionEngine;
+struct SessionSetup;
 
 struct SessionStatus {
   Time now = 0;
@@ -28,6 +33,7 @@ struct SessionStatus {
   size_t trace_length = 0;
   std::string error = {};  // why the simulation stopped, if it failed
   bool at_symbol = false;  // stopped where run_to() asked, and still there
+  uint64_t symbol_hits = 0;  // how often the last run_to() came to its symbol
 };
 
 // What a session's world looks like at one instant.
@@ -43,6 +49,7 @@ struct DeviceSnapshot {
 struct MachineSnapshot {
   uint32_t id;
   std::string name;
+  std::string firmware;   // "target" (a target binary), "host" (an image built for the host) or "" (none)
   std::string cpu_state;  // "awake", "halted", "busy", "stopped" (by firmware) or "off" (powered off)
   std::vector<DeviceSnapshot> devices;
   std::vector<ThreadStack> threads = {};  // live threads, in creation order, with their stack use
@@ -60,8 +67,39 @@ struct TraceMatch {
   std::optional<uint32_t> machine = std::nullopt;
   std::optional<std::string> label = std::nullopt;
   std::optional<uint32_t> value = std::nullopt;
+  // Of a frame (tx, rx), a drop, or a register written (reg, set): its device.
+  std::optional<std::string> device = std::nullopt;
+  std::optional<uint32_t> reg = std::nullopt;  // the register written
+  Frame contains = {};  // bytes somewhere in the frame, or in the text of another record (log)
 
   bool matches(const TraceRecord& record) const;
+};
+
+// Stop before `machine` executes `symbol` (or an address, "0x8000100") for the
+// `hits`-th time.  Only for a machine that runs a target binary.
+struct SymbolStop {
+  uint32_t machine;
+  std::string symbol;
+  uint64_t hits = 1;
+};
+
+// How far a session runs.
+struct RunGoal {
+  Time until = kNever;
+  bool realtime = false;
+  std::vector<TraceMatch> stop_on = {};  // any of them
+  std::optional<SymbolStop> stop_at = {};
+};
+
+// Where an expression such as "settings.offsets[1].x" leads in a firmware's
+// memory, and the type of what is there.
+struct FoundVariable {
+  std::string name;  // for read_variable() and WriteVariable: a variable, or an address
+  uint64_t offset = 0;
+  uint64_t address = 0;  // 0: not the same in every run (an image built for the host)
+  uint64_t size = 0;     // 0: unknown
+  unsigned bit_offset = 0, bit_size = 0;  // of a bit field; size 0: it is none
+  std::vector<FlatType> types = {};       // its own first; none: no debug information
 };
 
 // One interactive simulation, for a remote client.
@@ -78,12 +116,16 @@ class Session {
   // With `debuggable`, the session's world is listed for debuggers
   // (DebugEntry) while it lives, and so are its clones'.
   Session(Scenario scenario, PlantFactories plants, bool debuggable = false);
+  // One that drives an engine made elsewhere (ForkServer::engine()): its thread
+  // makes it.
+  using EngineMaker = std::function<std::unique_ptr<SessionEngine>()>;
+  Session(std::shared_ptr<const SessionSetup> setup, EngineMaker make_engine);
   ~Session();  // close()s
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
 
-  const std::string& name() const { return scenario_.name; }
-  const Scenario& scenario() const { return scenario_; }
+  const std::string& name() const;
+  const Scenario& scenario() const;
 
   // Run toward `until` in the background (until pause() or `until`).  In
   // real time, virtual time keeps pace with the wall clock and host bridges
@@ -95,6 +137,7 @@ class Session {
   // record's instant.  With target binaries, whose instructions are not
   // steps, it stops at the end of the quantum (World::set_quantum()) that has
   // the record.
+  SessionStatus run(const RunGoal& goal);
   SessionStatus run(Time until, bool realtime = false, std::optional<TraceMatch> stop_on = std::nullopt);
   // Run until `machine` is about to execute `symbol` (or an address,
   // "0x8000100"), or until `until`; status().at_symbol then tells which.
@@ -113,6 +156,12 @@ class Session {
   // it) at `offset` in the symbol `name`, or at an address ("0x20000000").
   // To change one, input() a WriteVariable.
   Frame read_variable(uint32_t machine, const std::string& name, uint64_t offset = 0, size_t size = 0);
+  // Where an expression leads now, and the type there, from the firmware's debug
+  // information.  Throws std::invalid_argument if it leads nowhere.
+  FoundVariable find_variable(uint32_t machine, const std::string& expression);
+  // The CPU's registers, by GDB's names for them.  Only of a machine that runs a
+  // target binary, and is on.  To change one, input() a WriteCpuRegister.
+  std::vector<CpuRegister> read_registers(uint32_t machine);
   // Rebuild and replay to `time`.  Recorded inputs after `time` are dropped.
   // Replay queues each input at the point of the run (World::position()) it
   // was submitted at, so it lands in the same place among the world's own
@@ -122,6 +171,11 @@ class Session {
   // result.  Sessions with host bridges can't seek: host traffic is not
   // recorded.
   SessionStatus seek(Time time);
+  // Remember this exact point of the run (its time and step), to go back to as
+  // often as wanted, with what was submitted since undone.  As seek() otherwise.
+  // A clone has none of its original's points.
+  uint64_t save_point();
+  SessionStatus restore_point(uint64_t point);
   // A new, paused session with this one's scenario and history, at this
   // one's exact point in the run (its time and step): a branch to try
   // something else from here.  Its trace and devices are the same, and so
@@ -146,32 +200,29 @@ class Session {
   // trace since the cursor's first use, or the session is closing.
   std::optional<std::vector<TraceRecord>> wait_trace(TraceCursor& cursor, std::chrono::milliseconds timeout);
 
+  // Trace records from `from`, at most `most` of them.
+  struct TracePart {
+    std::vector<TraceRecord> records;
+    size_t length;     // of the whole trace
+    uint64_t rewinds;  // how often it was rewound: a part of another count is of another trace
+  };
+  TracePart read_trace(size_t from, size_t most);
+
  private:
   struct State;
-  struct RecordedInput;
-  struct Keyframe;
-  struct History;
   using Command = std::function<void(State&)>;
 
   // Run `f` on the session's thread and return its result.
   template <class F>
   auto call(F f) -> decltype(f(std::declval<State&>()));
 
-  void loop(std::promise<void> built);
-  // Make `history` the session's, replayed from its last keyframe.  Then run
-  // through everything due by `time`, or exactly to `position` if given.  On
-  // failure, nothing changes.
-  void replay(State& state, History history, Time time, std::optional<Position> position = std::nullopt);
-  static void keep_keyframe(State& state);
-  std::chrono::nanoseconds run_slice(State& state);
-  void publish(const State& state);
+  void loop(const EngineMaker& make_engine, std::promise<void> built);
+  void check_can_go_back(const char* what) const;
+  void publish(State& state);
   // If the session isn't running, answer stopped() callers.
   void answer_waiters(State& state);
-  SessionStatus status_of(const State& state) const;
 
-  const Scenario scenario_;
-  const PlantFactories plants_;
-  const bool debuggable_;
+  const std::shared_ptr<const SessionSetup> setup_;
 
   std::mutex mutex_;  // guards the members below
   std::condition_variable commands_ready_;
