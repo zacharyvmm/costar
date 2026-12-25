@@ -18,6 +18,10 @@ namespace costar {
 //   can            LINKTYPE_CAN_SOCKETCAN, from costar,can's channel frames
 //   anything else  LINKTYPE_USER0: the channel's frames as they are
 //
+// The air between radios is two interfaces, of the radios' packets as capture()
+// (radio.hpp) has them, at the times their preambles began: one for Bluetooth LE
+// and one for IEEE 802.15.4.  Packets that are neither are left out.
+//
 // A wire's `protocol` says which it is.  Without one, the names of its devices
 // do: eth0 and enet1 carry Ethernet; can0 and fdcan1, CAN.
 //
@@ -33,7 +37,7 @@ class PacketCapture {
   std::string packet(const TraceRecord& record) const;
 
  private:
-  enum class Link : uint16_t { Ethernet = 1, User0 = 147, Can = 227 };
+  enum class Link : uint16_t { Ethernet = 1, User0 = 147, Ieee802154 = 195, Can = 227, Bluetooth = 256 };
   struct Interface {
     std::string name;  // "node.can0 tester.can0"
     Link link;

@@ -93,6 +93,25 @@ TEST_CASE("nrf timer: compares, shortcuts and captures") {
   CHECK(count_after("timer0.TASKS_SHUTDOWN") <= 11);
 }
 
+TEST_CASE("nrf timer and rtc: what PPI does to them in the cycle of a compare doesn't lose it") {
+  NrfBoard board;
+  // timer0, which comes first, captures timer1 when both compare.
+  board.write("ppi.CH.EEP[0]", board.address("timer0.EVENTS_COMPARE[0]"));
+  board.write("ppi.CH.TEP[0]", board.address("timer1.TASKS_CAPTURE[1]"));
+  board.write("ppi.CH.EEP[1]", board.address("egu0.EVENTS_TRIGGERED[0]"));
+  board.write("ppi.CH.TEP[1]", board.address("timer0.TASKS_START"));
+  board.write("ppi.FORK.TEP[1]", board.address("timer1.TASKS_START"));
+  board.write("ppi.CHENSET", 3);
+  for (const std::string timer : {"timer0", "timer1"}) {
+    board.write(timer + ".PRESCALER", 0);
+    board.write(timer + ".CC[0]", 160);
+  }
+  board.task("egu0.TASKS_TRIGGER[0]");
+  board.run_us(11);
+  CHECK(board.read("timer1.CC[1]") == 160);
+  CHECK(board.happened("timer1.EVENTS_COMPARE[0]"));
+}
+
 TEST_CASE("nrf ppi: an event starts tasks elsewhere, also in counter mode") {
   NrfBoard board;
   const uint32_t compare = board.address("timer0.EVENTS_COMPARE[0]");

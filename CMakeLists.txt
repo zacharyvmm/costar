@@ -60,6 +60,7 @@ add_library(costar
   src/costar/part_model.cpp
   src/costar/part_script.cpp
   src/costar/pcap.cpp
+  src/costar/radio.cpp
   src/costar/scenario.cpp
   src/costar/session.cpp
   src/costar/session_engine.cpp
@@ -104,6 +105,7 @@ add_library(costar
   src/costar/target/nrf/ppi.cpp
   src/costar/target/nrf/pwm.cpp
   src/costar/target/nrf/qspi.cpp
+  src/costar/target/nrf/radio.cpp
   src/costar/target/nrf/rtc.cpp
   src/costar/target/nrf/saadc.cpp
   src/costar/target/nrf/serial.cpp

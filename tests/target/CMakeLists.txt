@@ -15,6 +15,8 @@ add_executable(costar_target_tests ../main.cpp
   nrf_core_test.cpp
   nrf_serial_test.cpp
   nrf_analog_test.cpp
+  nrf_radio_test.cpp
+  nrf_world_test.cpp
   riscv_arithmetic_test.cpp
   riscv_core_test.cpp
   riscv_interrupts_test.cpp
@@ -66,6 +68,7 @@ costar_instrument(costar_run_elf)
 # The costar command, with RISC-V boards built in.
 add_executable(costar_boards costar_boards.cpp)
 target_link_libraries(costar_boards PRIVATE costar)
+target_compile_definitions(costar_boards PRIVATE COSTAR_BOARDS_DIR="${PROJECT_SOURCE_DIR}/boards")
 costar_instrument(costar_boards)
 
 # With tools this machine may not have.  Without them a test isn't registered,

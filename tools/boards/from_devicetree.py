@@ -70,6 +70,7 @@ CLOCKS_ELSEWHERE = {"stm32-exti", "stm32-rtc"}
 NORDIC = {
     "nordic,nrf-clock": ("nrf-clock", "clock"),
     "nordic,nrf-power": ("nrf-clock", "clock"),
+    "nordic,nrf-radio": ("nrf-radio", "radio"),
     "nordic,nrf-uarte": ("nrf-uart", None),
     "nordic,nrf-uart": ("nrf-uart", None),
     "nordic,nrf-gpiote": ("nrf-gpiote", "gpiote"),

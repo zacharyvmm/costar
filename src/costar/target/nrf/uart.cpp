@@ -239,10 +239,11 @@ class Uart final : public Model {
 
   void receiver_stopped() {
     receiver_off_at_ = kNever;
-    receiving_ = false;
     if (receive_.active) end_buffer();
-    receiving_ = false;  // even if ENDRX is wired to STARTRX
-    receive_.active = false;
+    // ENDRX's shortcut to STARTRX has turned the receiver on again: no RXTO.
+    if (receive_.active) return;
+    receiver_off_at_ = kNever;  // its shortcut to STOPRX has nothing to stop
+    receiving_ = false;
     event(RXTO);
   }
 
@@ -252,10 +253,14 @@ class Uart final : public Model {
     event(ENDRX);
   }
 
-  // Move what the receiver took after its buffer ended into a new one.
+  // Move what the receiver took after its buffer ended into a new one.  Without
+  // any, the chip doesn't say RXSTARTED and leaves RXD.AMOUNT as it was, which
+  // Nordic's drivers rely on.
   void flush() {
     if (!dma() || receiving_) return;
+    if (fifo_.empty()) return event(ENDRX);
     receive_ = {true, reg_(RXD_PTR), reg_(RXD_MAXCNT), 0};
+    event(RXSTARTED);
     store_fifo();
     if (receive_.active) end_buffer();
   }

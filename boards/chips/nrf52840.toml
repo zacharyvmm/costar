@@ -35,6 +35,10 @@ revision = 0x3
 chip = 0x8
 revision = 0x3
 
+[peripheral.radio]
+coded = true
+ieee802154 = true
+
 [peripheral.usbd-not-modelled]
 type = "nrf-not-modelled"
 base = 0x40027000

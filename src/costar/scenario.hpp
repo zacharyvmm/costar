@@ -90,6 +90,8 @@ struct BridgeSpec {
 //   wire.<n>.<key>                     the n-th wire (from 1), or
 //   wire.<machine>.<device>.<key>      the one wire with that endpoint
 //   wire.<n>.faults.<m>.<key>          a wire's fault
+//   radio.<n>.<key>, radio.<n>.links.<m>.<key>
+//                                      the air between radios
 //   model.<n>.<key>, input.<n>.<key>, plant.<n>.<key>, bridge.<n>.<key>,
 //   sweep.<n>.<key>
 //   expect.<key>, expect.event.<n>.<key>, expect.no.<n>.<key>
@@ -136,7 +138,7 @@ struct Scenario {
   std::optional<Time> quantum;          // none: kDefaultQuantum
   std::optional<StackCheck> stack_check;  // none: StackCheck's defaults
   std::vector<MachineSpec> machines;
-  std::vector<Wire> wires;
+  std::vector<Wire> wires;  // those of [[radio]] too
   std::vector<ModelSpec> models;
   std::vector<Input> inputs;
   std::vector<PlantSpec> plants;

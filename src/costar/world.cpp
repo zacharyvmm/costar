@@ -626,6 +626,7 @@ void World::state(target::StateIo& io) {
     io(senders);
     if (io.restoring()) wire.sender_busy_until.resize(senders);
     for (auto& [sender, until] : wire.sender_busy_until) io(sender.machine, sender.device, until);
+    if (wire.radio) io(wire.radio->sent);
   }
   for (const auto& [_, model] : models_) model->state(io);
   for (const RunningPlant& running : plants_) running.plant->state(io);

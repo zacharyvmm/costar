@@ -47,7 +47,9 @@ Clock::Clock(Chip& chip, const PeripheralSpec& spec)
              {RAM_POWER + kRamPowerClear, "RAM.POWERCLR", 0, 9, 16}}),
       hfxo_startup_(microseconds(static_cast<uint64_t>(param<int64_t>("hfxo_startup_us", 360)))),
       lfxo_startup_(microseconds(static_cast<uint64_t>(param<int64_t>("lfxo_startup_us", 250'000)))) {
-  accept({0x53C, 0xACC, 0xEE4});  // errata 31, 87 and 178's calibration values; system_nrf52.c
+  // Errata 31, 87 and 178's calibration values (system_nrf52.c), and the priorities
+  // of the RAM's bus masters, which Zephyr's Bluetooth controller sets.
+  accept({0x53C, 0xACC, 0xEE4, 0xE00, 0xE04, 0xE08, 0xE0C, 0xE10, 0xE14, 0xE18, 0xE1C, 0xE20, 0xE24, 0xE28, 0xE2C, 0xE30, 0xE34});
 }
 
 bool Clock::hfxo_runs() const { return hfxo_on_ && hfxo_ready_ == kNever; }

@@ -69,11 +69,11 @@ base = 0x40000000
 size = 0x1000
 irqs = [0]
 
-[peripheral.radio-not-modelled]
-type = "nrf-not-modelled"
+[peripheral.radio]
+type = "nrf-radio"
 base = 0x40001000
 size = 0x1000
-what = "the radio"
+irqs = [1]
 
 [peripheral.uart0]
 type = "nrf-uart"

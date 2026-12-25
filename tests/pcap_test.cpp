@@ -1,11 +1,14 @@
 #include <doctest/doctest.h>
 
 #include <cstdint>
+#include <format>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "costar/pcap.hpp"
+#include "costar/radio.hpp"
 #include "costar/scenario.hpp"
 #include "costar/world.hpp"
 
@@ -107,6 +110,53 @@ send = "hi"
   CHECK(packet_of(blocks[6]) == Packet{1, 6'000'000'002, "\x80\0\1\x23\x0c\5\0\0\0\1\2\3\4\5\6\7\x8\x9\xa\xb"s});
   CHECK(packet_of(blocks[7]) == Packet{1, 6'000'000'003, "\x40\0\1\x23\4\0\0\0"s});  // a remote frame
   CHECK(packet_of(blocks[8]) == Packet{2, 7'000'000'000, "hi"});
+}
+
+TEST_CASE("the air is captured as Bluetooth and as 802.15.4") {
+  const auto body = [](std::initializer_list<uint8_t> bytes) {
+    AirBits bits;
+    for (const uint8_t byte : bytes) bits.push(byte, 8);
+    return bits;
+  };
+  const auto hex = [](const Frame& frame) {
+    std::string digits;
+    for (const uint8_t byte : frame) digits += std::format("{:02x}", byte);
+    return digits;
+  };
+  const Transmission bluetooth{.phy = Phy::Ble1M, .megahertz = 2'402, .start = 5'000'800, .address_time = 40'000,
+                               .address = {0xD6, 0xBE, 0x89, 0x8E}, .address_bits = 32, .crc_bits = 24,
+                               .body = body({0x42, 0, 1, 2, 3})};
+  const Transmission acknowledgement{.phy = Phy::Ieee802154, .megahertz = 2'480, .start = 7'000'000,
+                                     .address_time = 160'000, .crc_bits = 16, .body = body({5, 2, 0, 9, 0xAB, 0xCD})};
+  Transmission proprietary = bluetooth;
+  proprietary.phy = Phy::Nrf1M;
+  proprietary.start = 9'000'000;
+  std::string text = R"(
+name = "air"
+[[machine]]
+name = "a"
+devices = [{ name = "radio", kind = "channel" }]
+[[machine]]
+name = "b"
+devices = [{ name = "radio", kind = "channel" }]
+[[radio]]
+endpoints = ["a.radio", "b.radio"]
+loss = 1.0
+)";
+  for (const auto& [at_ms, sent] : {std::pair{5, &bluetooth}, {7, &acknowledgement}, {9, &proprietary}}) {
+    text += std::format("[[input]]\nat_ms = {}\ntarget = \"a.radio\"\nsend_hex = \"{}\"\n", at_ms, hex(sent->encode()));
+  }
+  const Scenario scenario = parse_scenario(text, "test.toml");
+  World world;
+  build_world(scenario, world);
+  world.run();
+  const std::vector<Block> blocks = blocks_of(packet_capture(scenario, world.trace().records()));
+  REQUIRE(blocks.size() == 3 + 2);
+  CHECK(number(blocks[1].body, 0, 2) == 256);
+  CHECK(number(blocks[2].body, 0, 2) == 195);
+  using namespace std::string_literals;
+  CHECK(packet_of(blocks[3]) == Packet{0, 5'000'800, "\0\0\0\0\0\0\0\0\3\0\xd6\xbe\x89\x8e\x42\0\1\2\3"s});
+  CHECK(packet_of(blocks[4]) == Packet{1, 7'000'000, "\2\0\x9\xab\xcd"s});
 }
 
 TEST_CASE("a wire's protocol outweighs its devices' names") {

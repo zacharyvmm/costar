@@ -60,7 +60,7 @@ class Parser {
  private:
   Scenario parse(const toml::table& root) {
     const std::string top = "the scenario";
-    allow_keys(root, top, {"name", "duration_ms", "duration_us", "duration_ns", "machine", "wire", "model", "input",
+    allow_keys(root, top, {"name", "duration_ms", "duration_us", "duration_ns", "machine", "wire", "radio", "model", "input",
                            "plant", "bridge", "expect", "stall_limit", "stack_check", "sweep", "max_runs", "quantum_ms",
                            "quantum_us", "quantum_ns"});
     scenario_.name = optional_string(root, "name", top).value_or(source_.stem().string());
@@ -74,6 +74,8 @@ class Parser {
     if (const toml::node* check = root.get("stack_check")) scenario_.stack_check = stack_check(*check, {}, top);
     for_each_table(root, "machine", [&](const toml::table& t) { scenario_.machines.push_back(machine(t)); });
     for_each_table(root, "wire", [&](const toml::table& t) { scenario_.wires.push_back(wire(t)); });
+    size_t radios = 0;
+    for_each_table(root, "radio", [&](const toml::table& t) { scenario_.wires.push_back(radio(t, ++radios)); });
     for_each_table(root, "model", [&](const toml::table& t) { scenario_.models.push_back(model(t)); });
     size_t inputs = 0;
     for_each_table(root, "input", [&](const toml::table& t) {
@@ -582,15 +584,7 @@ class Parser {
     const std::string what = "wire " + std::to_string(scenario_.wires.size() + 1);
     allow_keys(t, what, {"endpoints", "latency_ms", "latency_us", "latency_ns", "bits_per_second", "bits_per_byte",
                          "byte_stream", "shared_medium", "protocol", "faults"});
-    Wire w;
-    const toml::node* endpoints = t.get("endpoints");
-    if (endpoints == nullptr || !endpoints->is_array() || endpoints->as_array()->size() < 2) {
-      fail(what + ": endpoints must list at least two \"machine.device\" channels");
-    }
-    for (const toml::node& node : *endpoints->as_array()) {
-      if (!node.is_string()) fail(what + ": endpoints are \"machine.device\" strings");
-      w.endpoints.push_back(endpoint(*node.value<std::string>(), DeviceKind::Channel, what));
-    }
+    Wire w{.endpoints = channels(t, what)};
     w.latency = time(t, "latency", what).value_or(0);
     w.bits_per_second = static_cast<uint64_t>(
         optional_integer(t, "bits_per_second", what, 0, std::numeric_limits<int64_t>::max()).value_or(0));
@@ -604,34 +598,110 @@ class Parser {
       }
       w.protocol = *protocol;
     }
-    if (const toml::node* faults = t.get("faults")) {
-      if (!faults->is_array()) fail(what + ": faults must be an array of tables");
-      for (const toml::node& node : *faults->as_array()) {
-        if (!node.is_table()) fail(what + ": each fault must be a table");
-        const toml::table& f = *node.as_table();
-        const std::string fault = what + ", fault";
-        allow_keys(f, fault, {"kind", "from_ms", "from_us", "from_ns", "until_ms", "until_us", "until_ns", "delay_ms",
-                              "delay_us", "delay_ns", "match", "match_hex"});
-        const std::string kind = required_string(f, "kind", fault);
-        WireFault parsed{.kind = WireFault::Kind::Drop,
-                         .from = time(f, "from", fault).value_or(0),
-                         .until = time(f, "until", fault).value_or(kNever),
-                         .match = bytes(f, "match", fault).value_or(Frame{})};
-        const std::optional<Time> delay = time(f, "delay", fault);
-        if (kind == "corrupt") {
-          parsed.kind = WireFault::Kind::Corrupt;
-        } else if (kind == "delay") {
-          if (!delay) fail(fault + ": a delay fault needs a delay");
-          parsed.kind = WireFault::Kind::Delay;
-          parsed.delay = *delay;
-        } else if (kind != "drop") {
-          fail(fault + ": kind must be drop, corrupt or delay");
-        }
-        if (delay && kind != "delay") fail(fault + ": only delay faults have a delay");
-        w.faults.push_back(std::move(parsed));
+    w.faults = faults(t, what);
+    return w;
+  }
+
+  // The air between radios: a wire of its own kind.
+  Wire radio(const toml::table& t, size_t number) const {
+    const std::string what = "radio " + std::to_string(number);
+    allow_keys(t, what, {"endpoints", "latency_us", "latency_ns", "seed", "path_loss_db", "loss", "corrupt", "links", "faults"});
+    Wire w{.endpoints = channels(t, what)};
+    RadioMedium medium{.everywhere = radio_link(t, what, {})};
+    medium.seed = static_cast<uint64_t>(optional_integer(t, "seed", what, 0, std::numeric_limits<int64_t>::max()).value_or(0));
+    // A receiver has to know of a transmission before its address has passed,
+    // which can take 24 us and is reported 5 us later.
+    constexpr Time kLongest = microseconds(24);
+    w.latency = time(t, "latency", what).value_or(microseconds(16));
+    if (w.latency == 0 || w.latency > kLongest) fail(what + ": the latency must be from 1 ns to 24 us");
+    if (const toml::node* links = t.get("links")) {
+      if (!links->is_array()) fail(what + ": links must be an array of tables");
+      for (const toml::node& node : *links->as_array()) {
+        if (!node.is_table()) fail(what + ": each link must be a table");
+        const toml::table& link = *node.as_table();
+        const std::string which = what + ", link";
+        allow_keys(link, which, {"from", "to", "one_way", "path_loss_db", "loss", "corrupt"});
+        const size_t from = radio_index(w, link, "from", which), to = radio_index(w, link, "to", which);
+        if (from == to) fail(which + ": from and to must be two radios");
+        const RadioMedium::Link parsed = radio_link(link, which, medium.everywhere);
+        medium.pairs.push_back({from, to, parsed});
+        if (!optional_bool(link, "one_way", which)) medium.pairs.push_back({to, from, parsed});
       }
     }
+    w.faults = faults(t, what);
+    for (const WireFault& fault : w.faults) {
+      if (fault.kind == WireFault::Kind::Delay) fail(what + ", fault: nothing delays a radio wave: use drop or corrupt");
+    }
+    medium.sent.resize(w.endpoints.size());
+    w.radio = std::move(medium);
     return w;
+  }
+
+  // What `t` says about a link; the rest is as in `otherwise`.
+  RadioMedium::Link radio_link(const toml::table& t, const std::string& what, const RadioMedium::Link& otherwise) const {
+    const auto probability = [&](std::string_view key, double fallback) {
+      const toml::node* node = t.get(key);
+      if (node == nullptr) return fallback;
+      const std::optional<double> value = node->is_number() ? node->value<double>() : std::nullopt;
+      if (!value || !(*value >= 0 && *value <= 1)) fail(what + ": " + std::string(key) + " must be a probability, from 0 to 1");
+      return *value;
+    };
+    const auto path_loss = optional_integer(t, "path_loss_db", what, 0, 200).value_or(otherwise.path_loss_db);
+    return {.path_loss_db = static_cast<int>(path_loss),
+            .loss = probability("loss", otherwise.loss),
+            .corrupt = probability("corrupt", otherwise.corrupt)};
+  }
+
+  size_t radio_index(const Wire& air, const toml::table& link, std::string_view key, const std::string& what) const {
+    const std::string name = required_string(link, key, what);
+    const auto found = std::ranges::find(air.endpoints, endpoint(name, DeviceKind::Channel, what));
+    if (found == air.endpoints.end()) fail(what + ": " + name + " is not one of the endpoints");
+    return static_cast<size_t>(found - air.endpoints.begin());
+  }
+
+  std::vector<Endpoint> channels(const toml::table& t, const std::string& what) const {
+    const toml::node* names = t.get("endpoints");
+    if (names == nullptr || !names->is_array() || names->as_array()->size() < 2) {
+      fail(what + ": endpoints must list at least two \"machine.device\" channels");
+    }
+    std::vector<Endpoint> endpoints;
+    for (const toml::node& node : *names->as_array()) {
+      if (!node.is_string()) fail(what + ": endpoints are \"machine.device\" strings");
+      endpoints.push_back(endpoint(*node.value<std::string>(), DeviceKind::Channel, what));
+    }
+    return endpoints;
+  }
+
+  std::vector<WireFault> faults(const toml::table& t, const std::string& what) const {
+    const toml::node* list = t.get("faults");
+    if (list == nullptr) return {};
+    if (!list->is_array()) fail(what + ": faults must be an array of tables");
+    std::vector<WireFault> parsed_faults;
+    for (const toml::node& node : *list->as_array()) {
+      if (!node.is_table()) fail(what + ": each fault must be a table");
+      const toml::table& f = *node.as_table();
+      const std::string fault = what + ", fault";
+      allow_keys(f, fault, {"kind", "from_ms", "from_us", "from_ns", "until_ms", "until_us", "until_ns", "delay_ms",
+                            "delay_us", "delay_ns", "match", "match_hex"});
+      const std::string kind = required_string(f, "kind", fault);
+      WireFault parsed{.kind = WireFault::Kind::Drop,
+                       .from = time(f, "from", fault).value_or(0),
+                       .until = time(f, "until", fault).value_or(kNever),
+                       .match = bytes(f, "match", fault).value_or(Frame{})};
+      const std::optional<Time> delay = time(f, "delay", fault);
+      if (kind == "corrupt") {
+        parsed.kind = WireFault::Kind::Corrupt;
+      } else if (kind == "delay") {
+        if (!delay) fail(fault + ": a delay fault needs a delay");
+        parsed.kind = WireFault::Kind::Delay;
+        parsed.delay = *delay;
+      } else if (kind != "drop") {
+        fail(fault + ": kind must be drop, corrupt or delay");
+      }
+      if (delay && kind != "delay") fail(fault + ": only delay faults have a delay");
+      parsed_faults.push_back(std::move(parsed));
+    }
+    return parsed_faults;
   }
 
   ModelSpec model(const toml::table& t) const {
