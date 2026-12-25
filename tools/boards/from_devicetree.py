@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A costar board file from a Zephyr build's devicetree, for STM32 chips.
+"""A costar board file from a Zephyr build's devicetree, for STM32 and nRF52 chips.
 
     from_devicetree.py BUILD                 # print a board file
     from_devicetree.py BUILD --check BOARD   # does BOARD.toml agree with it?
@@ -65,6 +65,35 @@ ABSENT = {"stm32f401": {"gpiof", "gpiog"}, "stm32f411": {"gpiof", "gpiog"}, "stm
 IRQS_ELSEWHERE = {"stm32-exti", "stm32-rtc", "stm32-rcc", "stm32-syscfg"}
 # ... and clocks: Zephyr's EXTI node has the clock of SYSCFG.
 CLOCKS_ELSEWHERE = {"stm32-exti", "stm32-rtc"}
+
+# Nordic's: compatible -> (costar's type, the part's name or None for the label's)
+NORDIC = {
+    "nordic,nrf-clock": ("nrf-clock", "clock"),
+    "nordic,nrf-power": ("nrf-clock", "clock"),
+    "nordic,nrf-uarte": ("nrf-uart", None),
+    "nordic,nrf-uart": ("nrf-uart", None),
+    "nordic,nrf-gpiote": ("nrf-gpiote", "gpiote"),
+    "nordic,nrf-saadc": ("nrf-saadc", "saadc"),
+    "nordic,nrf-timer": ("nrf-timer", None),
+    "nordic,nrf-rtc": ("nrf-rtc", None),
+    "nordic,nrf-temp": ("nrf-temp", "temp"),
+    "nordic,nrf-rng": ("nrf-rng", "rng"),
+    "nordic,nrf-ecb": ("nrf-ecb", "ecb"),
+    "nordic,nrf-ccm": ("nrf-ccm-aar", "ccm"),
+    "nordic,nrf-wdt": ("nrf-wdt", "wdt"),
+    "nordic,nrf-comp": ("nrf-comp", "comp"),
+    "nordic,nrf-lpcomp": ("nrf-comp", "comp"),
+    "nordic,nrf-egu": ("nrf-egu", None),
+    "nordic,nrf-swi": ("nrf-egu", None),
+    "nordic,nrf-pwm": ("nrf-pwm", None),
+    "nordic,nrf52-flash-controller": ("nrf-nvmc", "nvmc"),
+    "nordic,nrf-ppi": ("nrf-ppi", "ppi"),
+    "nordic,nrf-qspi": ("nrf-qspi", "qspi"),
+    "nordic,nrf-gpio": ("nrf-gpio", None),
+    "nordic,nrf-ficr": ("nrf-ficr", "ficr"),
+}
+# SPI and TWI share addresses; this chip's serial blocks, by address.
+NORDIC_SERIAL = {0x40003000: "serial0", 0x40004000: "serial1", 0x40023000: "serial2", 0x4002F000: "serial3"}
 
 
 def load_edt(where):
@@ -168,6 +197,58 @@ def describe(edt):
     return board
 
 
+def describe_nordic(edt):
+    """The same for an nRF52, whose peripherals need no clocks and are one part
+    if they share an address."""
+    chip = nordic_chip(edt)
+    board = {"core": {}, "memory": {}, "peripheral": {}}
+    parts = board["peripheral"]
+    for node in edt.nodes:
+        if not node.regs or not node.labels:
+            continue
+        base = node.regs[0].addr
+        irqs = [irq.data["irq"] for irq in node.interrupts]
+        if base in NORDIC_SERIAL:
+            part = parts.setdefault(NORDIC_SERIAL[base], {"type": "nrf-serial", "base": base, "size": 0x1000, "irqs": irqs})
+            label = next(name for name in node.labels if re.fullmatch(r"(spi|i2c)\d", name))
+            part[label[:3]] = label
+            if cs_pins(node):
+                part["cs"] = cs_pins(node)
+            continue
+        kind, name = next((NORDIC[c] for c in node.compats if c in NORDIC), (None, None))
+        if kind == "nrf-gpio":
+            # Its registers begin at 0x500; port 1 shares the page of port 0.
+            port = int(node.labels[0][-1])
+            parts[f"gpio{port}"] = {"type": kind, "base": 0x50000800 if port else 0x50000000, "size": 0x400 if port else 0x800}
+            if port:
+                parts["gpio1"] |= {"first": base - 0x50000000 + 0x200, "pins": node.props["ngpios"].val}
+        elif kind:
+            name = name or next(n for n in node.labels if re.fullmatch(r"[a-z]+\d", n))
+            part = parts.setdefault(name, {"type": kind, "base": base, "size": 0x1000})
+            if irqs:
+                part["irqs"] = irqs
+            if kind == "nrf-rtc" and node.props["cc-num"].val != 4 or kind == "nrf-timer" and node.props["cc-num"].val != 4:
+                part["channels"] = node.props["cc-num"].val
+        if "soc-nv-flash" in node.compats:
+            size = node.regs[0].size
+            board["memory"]["flash"] = {"base": base, "size": size, "writable": False, "persistent": True}
+            parts["flash_array"] = {"type": "nrf-flash-array", "base": base, "size": size}
+            parts.setdefault("nvmc", {})["flash_kb"] = size // 1024
+    board["memory"]["sram"] = {"base": 0x20000000, "size": edt.label2node["sram0"].regs[0].size}
+    board["memory"]["uicr"] = {"base": 0x10001000, "size": 0x1000, "writable": False, "persistent": True}
+    nvic = next(n for n in edt.nodes if any("nvic" in c for c in n.compats))
+    board["core"] = {"type": "cortex-m4", "fpu": True, "priority_bits": nvic.props["arm,num-irq-priority-bits"].val,
+                     "irq_lines": {"nrf52832": 39, "nrf52840": 48}.get(chip, 48)}
+    return board
+
+
+def nordic_chip(edt):
+    """ "nrf52840", from what it has: a devicetree of Nordic's doesn't say.  None for other makers' chips."""
+    if not any("nordic,nrf52-flash-controller" in node.compats for node in edt.nodes):
+        return None
+    return "nrf52840" if "qspi" in edt.label2node else "nrf52832"
+
+
 def load_board(path):
     """A board file with its includes, as costar reads it (which checks it strictly)."""
     with open(path, "rb") as file:
@@ -190,7 +271,7 @@ def load_board(path):
 def chip_name(edt):
     """ "stm32f407" """
     compats = edt.get_node("/soc").compats
-    return next((c.removeprefix("st,") for c in compats if re.fullmatch(r"st,stm32[a-z]\d\d\d", c)), None)
+    return next((c.removeprefix("st,") for c in compats if re.fullmatch(r"st,stm32[a-z]\d\d\d", c)), None) or nordic_chip(edt)
 
 
 def chip_file(edt):
@@ -253,7 +334,9 @@ def check(board, file):
                 continue
             for key, value in entry.items():
                 have_value = have.get(key, {"writable": True, "persistent": False}.get(key))
-                if key == "size" and kind == "peripheral":
+                if key == "irqs" and have_value is None and have["type"] == "nrf-nvmc":
+                    agrees = True  # the devicetree gives it one, and the chip doesn't
+                elif key == "size" and kind == "peripheral":
                     agrees = have_value <= max(value, 0x400) or kind_size(have)
                 elif key == "cs":
                     agrees = set(value.split()) <= set(str(have_value or "").split())
@@ -274,9 +357,9 @@ def main():
     parser.add_argument("--check", metavar="BOARD.toml", help="compare a board file with the devicetree instead")
     arguments = parser.parse_args()
     edt = load_edt(arguments.build)
-    board = describe(edt)
-    if not board["peripheral"].get("rcc", {}).get("type"):
-        sys.exit(f"{arguments.build}: this is not an STM32 board")
+    board = describe_nordic(edt) if nordic_chip(edt) else describe(edt)
+    if not nordic_chip(edt) and not board["peripheral"].get("rcc", {}).get("type"):
+        sys.exit(f"{arguments.build}: this is not a board with an STM32 or an nRF52")
     if arguments.check:
         problems = check(board, arguments.check)
         print("\n".join(problems) or f"{arguments.check} agrees with the devicetree")

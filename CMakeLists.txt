@@ -95,6 +95,22 @@ add_library(costar
   src/costar/target/riscv/semihosting.cpp
   src/costar/target/riscv/sifive.cpp
   src/costar/target/riscv/uart.cpp
+  src/costar/target/nrf/clock.cpp
+  src/costar/target/nrf/comp.cpp
+  src/costar/target/nrf/crypto.cpp
+  src/costar/target/nrf/gpio.cpp
+  src/costar/target/nrf/model.cpp
+  src/costar/target/nrf/nvmc.cpp
+  src/costar/target/nrf/ppi.cpp
+  src/costar/target/nrf/pwm.cpp
+  src/costar/target/nrf/qspi.cpp
+  src/costar/target/nrf/rtc.cpp
+  src/costar/target/nrf/saadc.cpp
+  src/costar/target/nrf/serial.cpp
+  src/costar/target/nrf/small.cpp
+  src/costar/target/nrf/timer.cpp
+  src/costar/target/nrf/types.cpp
+  src/costar/target/nrf/uart.cpp
   src/costar/target/stm32/adc.cpp
   src/costar/target/stm32/can.cpp
   src/costar/target/stm32/dac.cpp

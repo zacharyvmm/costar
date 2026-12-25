@@ -4,7 +4,7 @@
 
 #include "costar/time.hpp"
 
-namespace costar::target::stm32 {
+namespace costar::target {
 
 inline constexpr uint64_t kNsPerSecond = 1'000'000'000;
 
@@ -30,4 +30,4 @@ struct TickClock {
   Time at(uint64_t count) const { return hz == 0 ? kNever : time_add(start, ticks_to_ns(count, hz)); }
 };
 
-}  // namespace costar::target::stm32
+}  // namespace costar::target

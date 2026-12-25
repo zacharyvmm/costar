@@ -50,6 +50,7 @@ Machine& World::add_machine(const std::filesystem::path& image, const std::vecto
 }
 
 Machine& World::add_machine(const std::filesystem::path& firmware, target::TargetSpec target) {
+  target.board.serial = machines_.size();
   return add(firmware, {}, std::move(target));
 }
 

@@ -1,0 +1,305 @@
+# nRF52832 (Nordic's product specification v1.8): what the nRF52840 has too, in
+# chips/nrf52840.toml, is described here.
+#
+# Peripherals that share an address and an interrupt are one part.
+# Parts named *-not-modelled stop the machine when firmware turns them on.
+name = "nrf52832"
+
+[core]
+type = "cortex-m4"
+hz = 64_000_000
+irq_lines = 39
+fpu = true
+mpu_regions = 8
+priority_bits = 3
+
+[memory.flash]
+base = 0x00000000
+size = 0x80000
+writable = false
+persistent = true
+
+[memory.uicr]  # the user's settings, a page of flash of its own
+base = 0x10001000
+size = 0x1000
+writable = false
+persistent = true
+
+[memory.sram]
+base = 0x20000000
+size = 0x10000
+
+[alias.sram_code]  # the RAM, where the CPU fetches code faster
+base = 0x00800000
+target = 0x20000000
+size = 0x10000
+
+[peripheral.flash_array]
+type = "nrf-flash-array"
+base = 0x00000000
+size = 0x80000
+
+[peripheral.uicr_array]
+type = "nrf-flash-array"
+base = 0x10001000
+size = 0x1000
+
+[peripheral.ficr]
+type = "nrf-ficr"
+base = 0x10000000
+size = 0x1000
+part = 0x52832
+variant = 0x41414530
+package = 0x2000
+ram_kb = 64
+flash_kb = 512
+chip = 0x6
+revision = 0x6
+
+[peripheral.rom_table]
+type = "nrf-rom-table"
+base = 0xF0000000
+size = 0x1000
+chip = 0x6
+revision = 0x6
+
+[peripheral.clock]
+type = "nrf-clock"
+base = 0x40000000
+size = 0x1000
+irqs = [0]
+
+[peripheral.radio-not-modelled]
+type = "nrf-not-modelled"
+base = 0x40001000
+size = 0x1000
+what = "the radio"
+
+[peripheral.uart0]
+type = "nrf-uart"
+base = 0x40002000
+size = 0x1000
+irqs = [2]
+
+[peripheral.serial0]
+type = "nrf-serial"
+base = 0x40003000
+size = 0x1000
+irqs = [3]
+spi = "spi0"
+i2c = "i2c0"
+
+[peripheral.serial1]
+type = "nrf-serial"
+base = 0x40004000
+size = 0x1000
+irqs = [4]
+spi = "spi1"
+i2c = "i2c1"
+
+[peripheral.nfct-not-modelled]
+type = "nrf-not-modelled"
+base = 0x40005000
+size = 0x1000
+what = "NFC"
+
+[peripheral.gpiote]
+type = "nrf-gpiote"
+base = 0x40006000
+size = 0x1000
+irqs = [6]
+
+[peripheral.saadc]
+type = "nrf-saadc"
+base = 0x40007000
+size = 0x1000
+irqs = [7]
+
+[peripheral.timer0]
+type = "nrf-timer"
+base = 0x40008000
+size = 0x1000
+irqs = [8]
+
+[peripheral.timer1]
+type = "nrf-timer"
+base = 0x40009000
+size = 0x1000
+irqs = [9]
+
+[peripheral.timer2]
+type = "nrf-timer"
+base = 0x4000A000
+size = 0x1000
+irqs = [10]
+
+[peripheral.rtc0]
+type = "nrf-rtc"
+base = 0x4000B000
+size = 0x1000
+irqs = [11]
+channels = 3
+
+[peripheral.temp]
+type = "nrf-temp"
+base = 0x4000C000
+size = 0x1000
+irqs = [12]
+
+[peripheral.rng]
+type = "nrf-rng"
+base = 0x4000D000
+size = 0x1000
+irqs = [13]
+
+[peripheral.ecb]
+type = "nrf-ecb"
+base = 0x4000E000
+size = 0x1000
+irqs = [14]
+
+[peripheral.ccm]
+type = "nrf-ccm-aar"
+base = 0x4000F000
+size = 0x1000
+irqs = [15]
+
+[peripheral.wdt]
+type = "nrf-wdt"
+base = 0x40010000
+size = 0x1000
+irqs = [16]
+
+[peripheral.rtc1]
+type = "nrf-rtc"
+base = 0x40011000
+size = 0x1000
+irqs = [17]
+
+[peripheral.qdec-not-modelled]
+type = "nrf-not-modelled"
+base = 0x40012000
+size = 0x1000
+what = "the quadrature decoder"
+
+[peripheral.comp]
+type = "nrf-comp"
+base = 0x40013000
+size = 0x1000
+irqs = [19]
+
+[peripheral.egu0]
+type = "nrf-egu"
+base = 0x40014000
+size = 0x1000
+irqs = [20]
+
+[peripheral.egu1]
+type = "nrf-egu"
+base = 0x40015000
+size = 0x1000
+irqs = [21]
+
+[peripheral.egu2]
+type = "nrf-egu"
+base = 0x40016000
+size = 0x1000
+irqs = [22]
+
+[peripheral.egu3]
+type = "nrf-egu"
+base = 0x40017000
+size = 0x1000
+irqs = [23]
+
+[peripheral.egu4]
+type = "nrf-egu"
+base = 0x40018000
+size = 0x1000
+irqs = [24]
+
+[peripheral.egu5]
+type = "nrf-egu"
+base = 0x40019000
+size = 0x1000
+irqs = [25]
+
+[peripheral.timer3]
+type = "nrf-timer"
+base = 0x4001A000
+size = 0x1000
+irqs = [26]
+channels = 6
+
+[peripheral.timer4]
+type = "nrf-timer"
+base = 0x4001B000
+size = 0x1000
+irqs = [27]
+channels = 6
+
+[peripheral.pwm0]
+type = "nrf-pwm"
+base = 0x4001C000
+size = 0x1000
+irqs = [28]
+
+[peripheral.pdm-not-modelled]
+type = "nrf-not-modelled"
+base = 0x4001D000
+size = 0x1000
+what = "the PDM microphones"
+
+[peripheral.nvmc]
+type = "nrf-nvmc"
+base = 0x4001E000
+size = 0x1000
+flash_kb = 512
+partial = false
+
+[peripheral.ppi]
+type = "nrf-ppi"
+base = 0x4001F000
+size = 0x1000
+
+[peripheral.mwu-not-modelled]
+type = "nrf-not-modelled"
+base = 0x40020000
+size = 0x1000
+what = "the memory watch unit"
+
+[peripheral.pwm1]
+type = "nrf-pwm"
+base = 0x40021000
+size = 0x1000
+irqs = [33]
+
+[peripheral.pwm2]
+type = "nrf-pwm"
+base = 0x40022000
+size = 0x1000
+irqs = [34]
+
+[peripheral.serial2]
+type = "nrf-serial"
+base = 0x40023000
+size = 0x1000
+irqs = [35]
+spi = "spi2"
+
+[peripheral.rtc2]
+type = "nrf-rtc"
+base = 0x40024000
+size = 0x1000
+irqs = [36]
+
+[peripheral.i2s-not-modelled]
+type = "nrf-not-modelled"
+base = 0x40025000
+size = 0x1000
+what = "I2S"
+
+[peripheral.gpio0]
+type = "nrf-gpio"
+base = 0x50000000
+size = 0x800

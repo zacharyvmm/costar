@@ -4,6 +4,7 @@
 #include "costar/target/arm/stellaris.hpp"
 #include "costar/target/board.hpp"
 #include "costar/target/riscv/hart.hpp"
+#include "costar/target/nrf/model.hpp"
 #include "costar/target/stm32/model.hpp"
 
 namespace costar::target {
@@ -11,6 +12,7 @@ namespace costar::target {
 const Catalog& catalog() {
   static const Catalog all = [] {
     Catalog types;
+    nrf::add_types(types.peripherals);
     stm32::add_types(types.peripherals);
     arm::add_core_types(types.cores);
     arm::add_stellaris_types(types.peripherals);

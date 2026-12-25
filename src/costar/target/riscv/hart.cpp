@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "costar/target/riscv/params.hpp"
+#include "costar/target/params.hpp"
 
 namespace costar::target::riscv {
 

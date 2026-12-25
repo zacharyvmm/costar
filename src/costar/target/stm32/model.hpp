@@ -9,7 +9,7 @@
 
 #include "costar/target/board.hpp"
 #include "costar/target/peripheral.hpp"
-#include "costar/target/stm32/ticks.hpp"
+#include "costar/target/tick_clock.hpp"
 
 namespace costar::target::stm32 {
 

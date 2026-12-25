@@ -8,7 +8,7 @@
 
 #include "costar/target/board.hpp"
 
-namespace costar::target::riscv {
+namespace costar::target {
 
 // Reads a part's parameters, each with its default.  finish() rejects those
 // that no one asked for, so a misspelt one doesn't go unnoticed.
@@ -49,4 +49,4 @@ class ParamReader {
   std::vector<std::string_view> known_;
 };
 
-}  // namespace costar::target::riscv
+}  // namespace costar::target

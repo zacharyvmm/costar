@@ -57,6 +57,9 @@ struct BoardSpec {
   std::vector<MemorySpec> memories;
   std::vector<AliasSpec> aliases = {};
   std::vector<PeripheralSpec> peripherals = {};
+  // Different for each machine of a world, so that two of the same board aren't
+  // the same device: not from the board file.
+  uint64_t serial = 0;
 };
 
 using CoreFactory = std::function<std::unique_ptr<Core>(Chip&, Bus&, const CoreSpec&)>;

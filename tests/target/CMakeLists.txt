@@ -12,6 +12,9 @@ add_executable(costar_target_tests ../main.cpp
   elf_test.cpp
   gdb_test.cpp
   lookahead_test.cpp
+  nrf_core_test.cpp
+  nrf_serial_test.cpp
+  nrf_analog_test.cpp
   riscv_arithmetic_test.cpp
   riscv_core_test.cpp
   riscv_interrupts_test.cpp
@@ -217,7 +220,8 @@ if(COSTAR_ARM_ZEPHYR_TESTS)
 endif()
 
 # The boards against their sources, where those are installed: Zephyr's
-# devicetrees, and ST's SVD files (-DCOSTAR_SVD_DIR=<directory with STM32F407.svd ...>).
+# devicetrees, and the vendors' SVD files (-DCOSTAR_SVD_DIR=<directory with
+# STM32F407.svd, nrf52840.svd ...>).
 if(COSTAR_ZEPHYR_BASE AND COSTAR_ZEPHYR_PYTHON)
   add_test(NAME boards_agree_with_devicetree COMMAND ${COSTAR_ZEPHYR_PYTHON}
     ${CMAKE_CURRENT_SOURCE_DIR}/boards_devicetree_test.py ${COSTAR_ZEPHYR_BASE} ${COSTAR_HAL_STM32})
@@ -230,10 +234,10 @@ costar_instrument(costar_dump_registers)
 add_executable(costar_run_board run_board.cpp)
 target_link_libraries(costar_run_board PRIVATE costar)
 costar_instrument(costar_run_board)
-set(COSTAR_SVD_DIR "" CACHE PATH "Directory of ST's SVD files, to check the STM32 models against")
+set(COSTAR_SVD_DIR "" CACHE PATH "Directory of the chips' SVD files, to check the models against")
 if(COSTAR_SVD_DIR AND Python3_FOUND)
   foreach(board IN ITEMS stm32f4_disco:STM32F407 nucleo_f401re:STM32F401 nucleo_f411re:STM32F411
-                         nucleo_f429zi:STM32F429 nucleo_f446re:STM32F446)
+                         nucleo_f429zi:STM32F429 nucleo_f446re:STM32F446 nrf52840dk:nrf52840)
     string(REPLACE ":" ";" board ${board})
     list(GET board 0 name)
     list(GET board 1 chip)

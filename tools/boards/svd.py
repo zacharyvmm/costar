@@ -39,6 +39,19 @@ KNOWN = [
     (r"eth", r"MACRWUFFR", "missing in the SVDs"),
     (r"eth", r"MACA0HR|DMABMR", "typing errors: MO is bit 31, and 0x2101 would be a burst length of 33"),
     (r"gpio[ab]", r"OSPEEDR", "PA13's reset speed is missing in the SVDs"),
+    # Nordic's nRF52840
+    (r".*", r"INTEN", "INTENSET and INTENCLR show it; the SVD lists it for a few parts"),
+    (r"clock", r"RAM\.POWER(SET|CLR)\[\d\]", "reads as RAM.POWER does"),
+    (r"clock", r"FORCEPROTECT|DISABLE", "the debugger's access protection, which has no effect"),
+    (r"comp", r"ISOURCE", "of the nRF52832"),
+    (r"nvmc", r"READY(NEXT)?", "computed when it is read"),
+    (r"nvmc", r"ERASEPCR0", "an old register that the SVD leaves out"),
+    (r"radio", r"RSSISAMPLE", "the product specification: 0x7F"),
+    (r"serial\d", r"PSEL\[\d\]", "what each of the four is depends on ENABLE"),
+    (r"serial[23]", r".*", "SPIM2 and SPIM3 share the model of those that are TWIs too"),
+    (r"temp", r"[ABT]\[\d\]", "the coefficients, which the model doesn't use, differ between the chips"),
+    (r"timer[012]", r".*\[[45]\]", "these have four compare registers"),
+    (r"uart1", r"RXD|TXD|TASKS_SUSPEND", "UARTE1 shares the model of UARTE0, which is a UART too"),
 ]
 # The same register under another name.
 SAME_NAME = [
@@ -46,6 +59,8 @@ SAME_NAME = [
     (r"^BKP(\d+)R$", r"BKP\1R"),
     (r"_Output|_Input", ""),
     (r"^DBGMCU_", ""),
+    (r"^([A-Z_]+)(\[\d+\])(\.\w+)$", r"\1\3\2"),  # an array of clusters: CH[3].PSELP is CH.PSELP[3]
+    (r"^PSEL\.IO\[(\d)\]$", r"PSEL.IO\1"),
 ]
 
 
@@ -59,6 +74,21 @@ def number(text, otherwise=0):
     return int(text, 16) if text.lower().startswith("0x") else int(text)
 
 
+def registers_of(element, base=0, prefix=""):
+    """(offset, name, reset value) of the registers in an element, also those in
+    its clusters ("PSEL.TXD") and arrays ("CC[2]")."""
+    for item in element if element is not None else ():
+        if item.tag not in ("register", "cluster"):
+            continue
+        for index in range(number(item.findtext("dim"), 1)):
+            name = prefix + item.findtext("name").replace("%s", str(index))
+            offset = base + number(item.findtext("addressOffset")) + index * number(item.findtext("dimIncrement"))
+            if item.tag == "register":
+                yield offset, name, number(item.findtext("resetValue"))
+            else:
+                yield from registers_of(item, offset, name + ".")
+
+
 class Svd:
     def __init__(self, path):
         self.parts = {}  # name -> (base, {offset: (name, reset)})
@@ -68,11 +98,9 @@ class Svd:
             source = elements.get(element.get("derivedFrom"), element)
             base = number(element.findtext("baseAddress"))
             registers = {}
-            for register in source.iter("register"):
-                offset = number(register.findtext("addressOffset"))
-                reset = number(register.findtext("resetValue"))
+            for offset, name_, reset in registers_of(source.find("registers")):
                 # A register with several modes comes several times: the first is enough.
-                registers.setdefault(offset, (register.findtext("name"), reset))
+                registers.setdefault(offset, (name_, reset))
             self.parts[name] = (base, registers)
 
     def register_at(self, address):
@@ -123,14 +151,21 @@ def check(svd, path):
             models.setdefault(int(base, 0), (part, {}))[1][int(offset, 0)] = (name, int(reset, 0))
     problems = 0
     for base, (part, registers) in models.items():
-        # The SVD may split what costar has as one part (the Ethernet MAC).
-        size = max(registers) + 4
-        theirs = {b - base + offset: r for b, regs in svd.parts.values() if base <= b < base + size for offset, r in regs.items()}
+        # The SVD may split what costar has as one part (the Ethernet MAC), but not
+        # all that follows is of this part (the nRF52840's P0 and P1).
+        end = min([base + max(registers) + 4, *(other for other in models if other > base)])
+        theirs = {}  # offset -> [(name, reset)], more than one if parts share the address, as Nordic's do
+        for b, regs in svd.parts.values():
+            if base <= b < end:
+                for offset, register in regs.items():
+                    theirs.setdefault(b - base + offset, []).append(register)
         if not theirs:
             print(f"{part}: the SVD has no such part")
             continue
         for offset in sorted(registers.keys() | theirs.keys()):
-            ours, svds = registers.get(offset), theirs.get(offset)
+            ours, all_svds = registers.get(offset), theirs.get(offset, [])
+            same_name = [svds for svds in all_svds if ours is not None and plain(ours[0]) == plain(svds[0])]
+            svds = next(iter(same_name or all_svds), None)
             if ours is None:
                 message = f"{part}: no register {svds[0]} at 0x{offset:03x}"
             elif svds is None:

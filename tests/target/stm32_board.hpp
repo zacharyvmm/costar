@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "costar/target/board_file.hpp"
+#include "costar/target/nrf/model.hpp"
 #include "costar/target/stm32/model.hpp"
 #include "costar/target/system.hpp"
 
@@ -70,9 +71,16 @@ class TestBoard : private Outside {
     const std::string name = reg.substr(0, dot);
     for (const PeripheralSpec& part : spec_.peripherals) {
       if (part.name != name) continue;
-      const auto* model = dynamic_cast<stm32::Model*>(system_.find(name));
-      for (const stm32::Register& r : model->registers()) {
-        if (r.name == reg.substr(dot + 1)) return part.base + r.offset;
+      const std::string wanted = reg.substr(dot + 1);
+      if (const auto* model = dynamic_cast<stm32::Model*>(system_.find(name))) {
+        for (const stm32::Register& r : model->registers()) {
+          if (r.name == wanted) return part.base + r.offset;
+        }
+      }
+      if (const auto* model = dynamic_cast<nrf::Model*>(system_.find(name))) {
+        for (const nrf::Register& r : model->registers()) {
+          if (r.name == wanted) return model->base() + r.offset;
+        }
       }
     }
     throw std::invalid_argument("no register " + reg);
