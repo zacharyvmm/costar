@@ -1,0 +1,230 @@
+// Runs a target ELF on one of costar's boards: for the test suites that are
+// too large to keep here, for QEMU comparisons and for debuggers.
+//
+//   costar_run_elf [options] FILE
+//
+//   --board NAME       qemu-virt (default), hifive1, or bare: 4 MiB of RAM at
+//                      0x80000000 with a CLINT and a PLIC, for test suites
+//   --isa ISA          the core's, on qemu-virt and bare
+//   --hz N             its clock, there too
+//   --param KEY=N      a core parameter
+//   --memory NAME=N    the size of one of the board's memories
+//   --start-ns N       virtual time at power-on
+//   --for-ms N         stop after so much virtual time (10000)
+//   --instructions N   stop after so many instructions
+//   --until TEXT       stop with status 0 once a line of output contains TEXT
+//   --slice N          run N ns at a time: must change nothing
+//   --signature FILE   write the memory from begin_signature to end_signature
+//   --dump A:N:FILE    write the N bytes of memory from address A
+//   --registers        print the registers at the end
+//   --speed            print instructions per second on stderr
+//
+// Console and UART output go to stdout.  It ends when firmware exits (its
+// status), writes `tohost` (0 for a pass), or sleeps for good.  Status 124: it
+// ran out of time; 125: it asked for something unsupported.
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "costar/target/riscv/boards.hpp"
+#include "costar/target/system.hpp"
+
+using namespace costar;
+using namespace costar::target;
+
+namespace {
+
+struct Options {
+  struct Dump {
+    uint32_t address, size;
+    std::string file;
+  };
+  std::string file, board = "qemu-virt", isa, signature, until;
+  std::vector<Dump> dumps;
+  uint64_t hz = 0;
+  Params params;
+  std::map<std::string, uint32_t> memory_sizes;
+  Time start = 0, end = milliseconds(10'000), slice = 0;
+  uint64_t instructions = UINT64_MAX;
+  bool registers = false, speed = false;
+};
+
+Options parse(int argc, char** argv) {
+  Options options;
+  for (int i = 1; i < argc; ++i) {
+    const std::string argument = argv[i];
+    const auto value = [&]() -> std::string {
+      if (i + 1 >= argc) throw std::invalid_argument(argument + " needs a value");
+      return argv[++i];
+    };
+    const auto number = [&] { return std::stoull(value(), nullptr, 0); };
+    if (argument == "--board") options.board = value();
+    else if (argument == "--isa") options.isa = value();
+    else if (argument == "--hz") options.hz = number();
+    else if (argument == "--param") {
+      const std::string text = value();
+      const size_t equals = text.find('=');
+      const std::string key = text.substr(0, equals), setting = text.substr(equals + 1);
+      if (setting == "true" || setting == "false") options.params[key] = setting == "true";
+      else options.params[key] = static_cast<int64_t>(std::stoll(setting, nullptr, 0));
+    }
+    else if (argument == "--memory") {
+      const std::string text = value();
+      const size_t equals = text.find('=');
+      if (equals == std::string::npos) throw std::invalid_argument("--memory NAME=SIZE");
+      options.memory_sizes[text.substr(0, equals)] = static_cast<uint32_t>(std::stoul(text.substr(equals + 1), nullptr, 0));
+    }
+    else if (argument == "--start-ns") options.start = number();
+    else if (argument == "--for-ms") options.end = milliseconds(number());
+    else if (argument == "--instructions") options.instructions = number();
+    else if (argument == "--until") options.until = value();
+    else if (argument == "--slice") options.slice = number();
+    else if (argument == "--signature") options.signature = value();
+    else if (argument == "--dump") {
+      const std::string text = value();
+      const size_t first = text.find(':'), second = text.find(':', first + 1);
+      if (second == std::string::npos) throw std::invalid_argument("--dump ADDRESS:SIZE:FILE");
+      const auto part = [&](size_t from, size_t to) {
+        return static_cast<uint32_t>(std::stoul(text.substr(from, to - from), nullptr, 0));
+      };
+      options.dumps.push_back({part(0, first), part(first + 1, second), text.substr(second + 1)});
+    }
+    else if (argument == "--registers") options.registers = true;
+    else if (argument == "--speed") options.speed = true;
+    else if (argument.starts_with("--")) throw std::invalid_argument("no option " + argument);
+    else options.file = argument;
+  }
+  if (options.file.empty()) throw std::invalid_argument("which ELF file?");
+  options.end += options.start;
+  return options;
+}
+
+BoardSpec board(const Options& options) {
+  riscv::VirtOptions virt;
+  if (!options.isa.empty()) virt.isa = options.isa;
+  if (options.hz != 0) virt.hz = options.hz;
+  if (options.board == "bare") virt.ram_size = 4 << 20;
+  BoardSpec spec = options.board == "hifive1" ? riscv::hifive1() : riscv::qemu_virt(virt);
+  if (options.board == "bare") std::erase_if(spec.peripherals, [](const auto& p) { return p.type == "ns16550"; });
+  for (const auto& [name, size] : options.memory_sizes) {
+    const auto memory = std::ranges::find(spec.memories, name, &MemorySpec::name);
+    if (memory == spec.memories.end()) throw std::invalid_argument("the board has no memory " + name);
+    memory->size = size;
+  }
+  for (const auto& [key, value] : options.params) spec.core.params[key] = value;
+  return spec;
+}
+
+struct Terminal : Outside {
+  explicit Terminal(std::string until) : until(std::move(until)) {}
+  const std::string until;
+  std::string line;
+  bool unsupported = false, found = false;
+
+  void show(std::string_view text) {
+    std::fwrite(text.data(), 1, text.size(), stdout);
+    for (const char c : text) {
+      if (c == '\n') {
+        found = found || (!until.empty() && line.find(until) != std::string::npos);
+        line.clear();
+      } else {
+        line += c;
+      }
+    }
+  }
+  void send(Time, std::string_view, Frame frame) override {
+    show({reinterpret_cast<const char*>(frame.data()), frame.size()});
+  }
+  void set_output(Time, std::string_view, uint32_t, uint32_t) override {}
+  void trace(Time at, std::string_view label, uint32_t, std::string text) override {
+    unsupported = unsupported || label == "unsupported";
+    std::fprintf(stderr, "[%llu ns] %.*s: %s\n", static_cast<unsigned long long>(at), static_cast<int>(label.size()),
+                 label.data(), text.c_str());
+  }
+  void log(Time, std::string_view text) override { show(text); }
+};
+
+uint32_t word(const System& system, Bus& bus, const char* symbol) {
+  const ElfImage::Symbol* found = system.firmware().find(symbol);
+  return found == nullptr ? 0 : bus.peek(found->address, 4).value_or(0);
+}
+
+void write_signature(System& system, const std::string& file) {
+  const ElfImage::Symbol* begin = system.firmware().find("begin_signature");
+  const ElfImage::Symbol* end = system.firmware().find("end_signature");
+  if (begin == nullptr || end == nullptr) throw std::runtime_error("the ELF has no begin_signature and end_signature");
+  std::ofstream out(file);
+  for (uint32_t at = begin->address; at < end->address; at += 4) {
+    out << std::format("{:08x}\n", system.bus().peek(at, 4).value_or(0));
+  }
+}
+
+int run(const Options& options) {
+  Terminal terminal(options.until);
+  System system(board(options), load_elf(options.file), terminal, options.start);
+  const auto began = std::chrono::steady_clock::now();
+  // HTIF firmware spins after writing tohost.
+  const bool has_tohost = system.firmware().find("tohost") != nullptr;
+  constexpr Time kLook = 100'000;
+  int status = 124;
+  while (system.now() < options.end) {
+    if (system.core().cycles() >= options.instructions) {
+      status = 0;
+      break;
+    }
+    Time slice = options.slice != 0 ? options.slice : has_tohost ? kLook : options.end;
+    if (options.instructions != UINT64_MAX) slice = 1;
+    system.run(std::min(options.end, time_add(system.now(), slice)));
+    if (system.stopped()) {
+      status = terminal.unsupported ? 125 : *system.status();
+      break;
+    }
+    if (const uint32_t result = has_tohost ? word(system, system.bus(), "tohost") : 0; result != 0) {
+      status = static_cast<int>(result >> 1);
+      break;
+    }
+    if (terminal.found) {
+      status = 0;
+      break;
+    }
+    if (system.next_event() == kNever) break;
+  }
+  const std::chrono::duration<double> took = std::chrono::steady_clock::now() - began;
+  std::fflush(stdout);
+  if (options.speed) {
+    const double millions = static_cast<double>(system.core().cycles()) / 1e6;
+    std::fprintf(stderr, "%.1f M cycles, %.6f s virtual, %.4f s real, %.1f MIPS\n", millions,
+                 static_cast<double>(system.now()) / 1e9, took.count(), millions / took.count());
+  }
+  if (options.registers) {
+    const auto& names = system.core().registers();
+    for (size_t i = 0; i < names.size(); ++i) {
+      std::printf("%s %llx\n", names[i].name.c_str(), static_cast<unsigned long long>(system.core().read_register(i)));
+    }
+  }
+  for (const Options::Dump& dump : options.dumps) {
+    std::vector<uint8_t> bytes(dump.size);
+    if (!system.bus().read_block(dump.address, bytes)) throw std::runtime_error("--dump: no memory there");
+    std::ofstream(dump.file, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), dump.size);
+  }
+  if (!options.signature.empty()) write_signature(system, options.signature);
+  return status;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    return run(parse(argc, argv));
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "costar_run_elf: %s\n", error.what());
+    return 2;
+  }
+}
