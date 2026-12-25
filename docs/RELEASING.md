@@ -77,6 +77,19 @@ treat these as pre-releases, order them the same way (`rc.2` before
 
 The installed CMake package says `0.3.0`.
 
+## The QEMU plugin's licence
+
+The tarballs and the image have costar's QEMU plugin (`lib/costar/costar-qemu-clock.so`),
+which is under the GPL, version 2 or later; everything else of costar's is under the
+MIT licence. The GPL asks that whoever gets the binary can get its source too, so
+`cmake --install` puts these beside it, and a test checks that they build it:
+- `share/costar/src/costar/qemu/plugin/costar_qemu_clock.c`, whose first lines say how
+  to build it, and `share/costar/src/costar/qemu/protocol.h`, which it includes;
+- `share/costar/LICENSES/GPL-2.0-or-later.txt`.
+
+QEMU itself isn't in any of them. Keep the plugin a program that only QEMU loads:
+linked into costar, it would put costar under the GPL as well.
+
 ## When it fails
 
 Nothing is published until the tarball, the Python packages and the image
@@ -94,11 +107,6 @@ tag: make a patch release.
 
 ## Not published
 
-- **The QEMU plugin** (`costar-qemu-clock.so`), which machines that QEMU emulates
-  need. It is under the GPL, unlike the rest of costar, and whether to ship it is
-  undecided. The release workflow and the Dockerfile build with
-  `-DCOSTAR_QEMU_PLUGIN=OFF`; users can
-  [compile it themselves](ARCHITECTURE.md#what-it-needs).
 - **PyPI.** The name `costar` there is another project's, so the client is
   installed from the release's wheel, or from `python/`.
 - **Other platforms.** The tarballs are for Ubuntu 24.04 (its glibc,

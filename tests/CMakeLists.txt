@@ -452,6 +452,7 @@ if(COSTAR_INSTALL)
             "-DPREFIX_PATH=${prefix_path}"
             -DDIR=${CMAKE_CURRENT_BINARY_DIR}/install_consumer "-DGENERATOR=${CMAKE_GENERATOR}"
             -DCMAKE_CTEST_COMMAND=${CMAKE_CTEST_COMMAND} -DCONFIG=$<CONFIG> -DGRPC=$<TARGET_EXISTS:costar_grpc>
+            -DQEMU_PLUGIN=$<TARGET_EXISTS:costar_qemu_clock> -DC_COMPILER=${CMAKE_C_COMPILER}
             # Built as costar was: instrumented libraries need instrumented programs,
             # 32-bit ones 32-bit programs.
             "-DCONSUMER_ARGS=-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}|-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}|-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}|-DCOSTAR_SANITIZE=${COSTAR_SANITIZE}|-DCOSTAR_COVERAGE=${COSTAR_COVERAGE}"

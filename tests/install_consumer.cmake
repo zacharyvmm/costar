@@ -4,6 +4,7 @@
 #         [-DPREFIX_PATH=<more prefixes, separated by |>]
 #         [-DCONSUMER_ARGS=<cache settings for the consumer, separated by |>]
 #         [-DCONFIG=<configuration, for multi-config generators>] [-DGRPC=<costar built with gRPC>]
+#         [-DQEMU_PLUGIN=<costar built with it> -DC_COMPILER=<...>]
 #         -P install_consumer.cmake
 # Runs a target binary on an installed board.
 # Builds an image with each of the other image functions, then checks the
@@ -31,6 +32,19 @@ foreach(name LICENSE THIRD_PARTY_LICENSES.md)
     message(FATAL_ERROR "${name} is not installed")
   endif()
 endforeach()
+# The QEMU plugin is under the GPL: its licence and the source that makes it
+# come with it, and nothing of it without it.
+set(data ${DIR}/prefix/share/costar)
+file(GLOB plugin ${DIR}/prefix/lib*/costar/costar-qemu-clock.so ${DIR}/prefix/lib*/*/costar/costar-qemu-clock.so)
+file(GLOB_RECURSE plugin_source ${data}/src/costar/qemu/* ${data}/LICENSES/*)
+if(QEMU_PLUGIN)
+  if(NOT plugin OR NOT EXISTS ${data}/LICENSES/GPL-2.0-or-later.txt)
+    message(FATAL_ERROR "the QEMU plugin or its licence is not installed")
+  endif()
+  run(${C_COMPILER} -O2 -shared -fPIC -o ${DIR}/costar-qemu-clock.so ${data}/src/costar/qemu/plugin/costar_qemu_clock.c)
+elseif(plugin OR plugin_source)
+  message(FATAL_ERROR "costar was built without the QEMU plugin, but installs some of it: ${plugin} ${plugin_source}")
+endif()
 # Through the environment: a list can't be one execute_process() argument.
 string(REPLACE "|" ":" prefix_path "${DIR}/prefix|${PREFIX_PATH}")
 string(REPLACE "|" ";" consumer_args "${CONSUMER_ARGS}")

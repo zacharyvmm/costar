@@ -2747,14 +2747,10 @@ The plugin calls QEMU's internal functions, so that one file is under QEMU's
 licence, GPL-2.0-or-later. costar neither links nor includes it: the two are
 separate programs that talk over a socket pair (`protocol.h`).
 
-A build from source makes the plugin. `-DCOSTAR_QEMU_PLUGIN=OFF` leaves it out,
-as costar's releases and container image do. To add it to one of those, take the
-source of the same version and compile it:
-
-```bash
-cc -O2 -shared -fPIC -o costar-qemu-clock.so src/costar/qemu/plugin/costar_qemu_clock.c
-export COSTAR_QEMU_PLUGIN=$PWD/costar-qemu-clock.so    # or put it in <prefix>/lib/costar
-```
+Releases and the container image have the plugin, with its source and licence
+beside it (`share/costar/src`, `share/costar/LICENSES`), but not QEMU: both are for
+Ubuntu 24.04, whose own QEMU is too old. A build from source makes the plugin too;
+`-DCOSTAR_QEMU_PLUGIN=OFF` leaves it out, for those who want nothing under the GPL.
 
 Repeatability is tested for the devices above and for drives given in `drives`.
 `args` can add devices that bring in the host: `-netdev user`, drives on the

@@ -184,7 +184,8 @@ tests/qemu/fetch_images.sh images     # Alpine Linux, 80 MB
 build/costar run examples/qemu/linux.toml --images images --images build/firmware --format console
 ```
 
-It needs QEMU 9.0 or later (`qemu-system-arm`, `qemu-system-riscv`). The
+It needs QEMU 9.0 or later (`qemu-system-arm`, `qemu-system-riscv`), which costar
+doesn't come with. Ubuntu 26.04 has it; 24.04's is too old. The
 devices, the limits and how it works are in
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#17-machines-that-qemu-emulates).
 For QNX, bring your own image: [`docs/QNX.md`](docs/QNX.md).
@@ -560,6 +561,7 @@ The same image works as a dev container for your project:
 
 ## License
 
-costar is under the [MIT licence](LICENSE).
+costar is under the [MIT licence](LICENSE), but for the plugin that QEMU loads, which
+is a separate file under the GPL, version 2 or later.
 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) lists the software it
 uses: FreeRTOS, Boost.Context, toml++ and doctest.

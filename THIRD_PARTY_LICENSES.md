@@ -1,11 +1,20 @@
 # Third-party licences
 
-costar is under the MIT licence ([LICENSE](LICENSE)). It uses the software
-below, each under its own licence.
+costar is under the MIT licence ([LICENSE](LICENSE)), but for one file:
+`src/costar/qemu/plugin/costar_qemu_clock.c`, the plugin that QEMU loads to run a
+machine of costar's, is under the GNU General Public License, version 2 or later
+([LICENSES/GPL-2.0-or-later.txt](LICENSES/GPL-2.0-or-later.txt)), like the QEMU
+functions that it calls. It is built into a file of its own,
+`lib/costar/costar-qemu-clock.so`. costar doesn't link it: it starts QEMU as a
+separate program and talks to it over a socket pair. An installation that has the
+plugin has its source and that licence in `share/costar`.
+
+costar uses the software below, each under its own licence.
 
 | Software | Licence | Where it is used |
 |---|---|---|
 | [FreeRTOS-Kernel](https://github.com/FreeRTOS/FreeRTOS-Kernel) | MIT | Compiled, unmodified, into FreeRTOS images. Its sources are installed with costar. |
+| [ThreadX](https://github.com/eclipse-threadx/threadx) | MIT | Compiled, unmodified, into ThreadX images. Its sources and licence are installed with costar if it was built with its tests, as releases are. |
 | [Boost.Context](https://www.boost.org/libs/context) | BSL-1.0 | Linked into the engine. |
 | [toml++](https://github.com/marzer/tomlplusplus) | MIT | Compiled into the engine, which reads scenarios with it. |
 | [Zephyr native simulator](https://github.com/zephyrproject-rtos/zephyr) | Apache-2.0 | The interrupt-controller model in `ports/zephyr/runner.c` is adapted from its `irq_ctrl.c`. Compiled into Zephyr images. |

@@ -315,6 +315,10 @@ if(COSTAR_INSTALL)
   install(TARGETS costar costar-cli EXPORT costarTargets)
   if(COSTAR_QEMU_PLUGIN)
     install(TARGETS costar_qemu_clock LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/costar)
+    # Under the GPL: whoever gets it gets its licence and its source too.
+    install(FILES LICENSES/GPL-2.0-or-later.txt DESTINATION ${data_dir}/LICENSES)
+    install(FILES src/costar/qemu/protocol.h DESTINATION ${data_dir}/src/costar/qemu)
+    install(FILES src/costar/qemu/plugin/costar_qemu_clock.c DESTINATION ${data_dir}/src/costar/qemu/plugin)
   endif()
   install(FILES include/costar.h include/costar_host.h include/costar_i2c.h include/costar_spi.h
                 DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

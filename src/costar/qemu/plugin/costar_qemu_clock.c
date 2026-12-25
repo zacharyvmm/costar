@@ -2,7 +2,18 @@
  * costar's clock inside QEMU: holds a guest to the virtual time costar grants
  * it, and carries frames between its devices and costar.
  *
+ * Copyright (c) 2026 the costar authors
  * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * This program is free software; you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free Software
+ * Foundation; either version 2 of the License, or (at your option) any later
+ * version.  It is distributed WITHOUT ANY WARRANTY; without even the implied
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+ * LICENSES/GPL-2.0-or-later.txt, which comes with it.
+ *
+ * To build it, from the directory that has src/ and LICENSES/:
+ *   cc -O2 -shared -fPIC -o costar-qemu-clock.so src/costar/qemu/plugin/costar_qemu_clock.c
  *
  * This one file is under QEMU's licence, because it calls QEMU's internal
  * functions.  It is built as a plugin of its own that only QEMU loads
