@@ -1,0 +1,17 @@
+# Zephyr's Bluetooth LE controller and host on two emulated nRF52840 boards: a
+# heart rate sensor, and a central that finds it, connects and subscribes.
+name = "ble-heart-rate"
+duration_ms = 5000
+
+[[machine]]
+name = "sensor"
+image = "peripheral_hr.elf"
+board = "nrf52840dk"
+
+[[machine]]
+name = "watch"
+image = "central_hr.elf"
+board = "nrf52840dk"
+
+[[radio]]
+endpoints = ["sensor.radio", "watch.radio"]

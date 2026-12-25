@@ -1,0 +1,39 @@
+# QEMU's `virt` machine for riscv32 with one hart, without its flash, PCI and virtio
+# devices.  The real one has no speed; `-icount shift=3` gives it this one.
+name = "qemu-virt-riscv32"
+
+[core]
+type = "rv32"
+isa = "rv32imafdc_zicsr_zifencei_zicntr_zba_zbb_zbc_zbs_zcb"
+hz = 125_000_000
+irq_lines = 96
+misaligned = true
+
+[memory.ram]
+base = 0x80000000
+size = 0x1000000
+
+# Firmware ends itself by writing here.
+[peripheral.test]
+type = "sifive-test"
+base = 0x00100000
+size = 0x1000
+
+[peripheral.clint]
+type = "riscv-clint"
+base = 0x02000000
+size = 0x10000
+
+[peripheral.plic]
+type = "riscv-plic"
+base = 0x0C000000
+size = 0x600000
+sources = 95
+contexts = 2
+
+[peripheral.uart0]
+type = "ns16550"
+base = 0x10000000
+size = 0x100
+irqs = [10]
+clock_hz = 3_686_400

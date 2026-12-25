@@ -1,0 +1,14 @@
+# SiFive's HiFive1 (revision B: an FE310-G002), with a SPI flash at 0x20000000 that is
+# part of the memory.
+#
+# LED: GPIO 19 (green), 21 (blue), 22 (red), lit when low.  Console: uart0 (GPIO 16,
+# 17).  The Arduino header's SPI is spi1, chip select 0 on GPIO 2 (D10); its I2C is
+# i2c0 (GPIO 12, 13).
+include = "chips/fe310_g002.toml"
+name = "hifive1"
+
+# The first half of the largest flash fitted (revision A's).
+[memory.flash]
+base = 0x20000000
+size = 0x800000
+writable = false

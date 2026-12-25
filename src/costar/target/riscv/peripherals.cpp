@@ -53,6 +53,8 @@ void add_types(Catalog& types) {
   types.peripherals["sifive-gpio"] = make_sifive_gpio;
   types.peripherals["sifive-aon"] = make_sifive_aon;
   types.peripherals["sifive-pwm"] = make_sifive_pwm;
+  types.peripherals["sifive-spi"] = make_sifive_spi;
+  types.peripherals["opencores-i2c"] = make_opencores_i2c;
 }
 
 }  // namespace costar::target::riscv

@@ -135,8 +135,9 @@ BoardSpec board(const Options& options) {
   if (!options.isa.empty()) virt.isa = options.isa;
   if (options.hz != 0) virt.hz = options.hz;
   if (options.board == "bare") virt.ram_size = 4 << 20;
-  BoardSpec spec = options.board == "hifive1" ? riscv::hifive1() : riscv::qemu_virt(virt);
+  BoardSpec spec = riscv::qemu_virt(virt);
   if (options.board == "lm3s6965evb") spec = arm::lm3s6965evb();
+  if (options.board == "hifive1") spec = load_board(COSTAR_BOARDS_DIR "/hifive1.toml");
   if (options.board.ends_with(".toml")) spec = load_board(options.board);
   if (options.board.starts_with("cortex-")) {
     spec = plain_board(options.board.substr(7));

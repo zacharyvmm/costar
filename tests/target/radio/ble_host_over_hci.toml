@@ -1,0 +1,29 @@
+# A Zephyr image built for the host has no radio: its Bluetooth host talks HCI to
+# a controller, which is Zephyr's own on an emulated nRF52840, over a UART.  A
+# third board, all emulated, hears it on the air.
+name = "ble-host-over-hci"
+duration_ms = 6000
+
+[[machine]]
+name = "sensor"
+image = "host_hr.so"
+devices = [{ name = "hci", kind = "channel", irq = 3 }]
+
+[[machine]]
+name = "controller"
+image = "hci_uart.elf"
+board = "nrf52840dk"
+
+[[machine]]
+name = "watch"
+image = "central_hr.elf"
+board = "nrf52840dk"
+
+[[wire]]
+endpoints = ["sensor.hci", "controller.uart0"]
+bits_per_second = 1000000
+bits_per_byte = 10
+byte_stream = true
+
+[[radio]]
+endpoints = ["controller.radio", "watch.radio"]

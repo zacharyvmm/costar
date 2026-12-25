@@ -3,8 +3,10 @@
 // core sleeps, at 1 GHz on `virt`, so that a cycle is a nanosecond.
 #include <doctest/doctest.h>
 
+#include <format>
 #include <map>
 
+#include "costar/target/board_file.hpp"
 #include "riscv_program.hpp"
 
 using namespace costar;
@@ -14,7 +16,7 @@ using namespace costar::target::riscv::test;
 namespace {
 
 BoardSpec hifive1_with_ram() {
-  BoardSpec spec = riscv::hifive1();
+  BoardSpec spec = load_board(COSTAR_BOARDS_DIR "/hifive1.toml");
   for (MemorySpec& memory : spec.memories) {
     if (memory.name == "dtim") memory.size = 0x1'0000;
   }
@@ -198,4 +200,116 @@ TEST_CASE("SiFive AON: the watchdog resets the chip unless it is fed") {
 
   unlocked(0x148, 1);  // pmusleep
   CHECK(bench.system.stopped());
+}
+
+// ── The FE310's SPI and I2C ───────────────────────────────────────────
+
+namespace {
+
+constexpr uint32_t kSpi1 = 0x1002'4000, kI2c0 = 0x1001'6000;
+constexpr uint32_t kSpiTransmit = 0x48, kSpiReceive = 0x4C, kSpiSelectMode = 0x18, kSpiEmpty = 1u << 31;
+constexpr uint32_t kI2cControl = 0x08, kI2cData = 0x0C, kI2cCommand = 0x10;
+
+// The bytes of the last frame sent on a device.
+std::string last_frame(Bench& bench, const std::string& device) {
+  const std::vector<std::string> all = bench.sent(device);
+  REQUIRE_FALSE(all.empty());
+  return all.back().substr(all.back().find(device) + device.size() + 1);
+}
+
+}  // namespace
+
+TEST_CASE("SiFive SPI: a byte is a request, and HOLD keeps the part selected") {
+  Bench bench(hifive1_with_ram());
+  const uint64_t hz = 14'400'000;
+  bench.write(kSpi1 + 0x70, 2);  // interrupt on received data
+  bench.write(kSpi1 + kSpiSelectMode, 2);
+  const Time start = bench.system.now();
+  bench.write(kSpi1 + kSpiTransmit, 0x9F);
+  bench.write(kSpi1 + kSpiTransmit, 0x00);
+  CHECK(last_frame(bench, "spi1") == "tx 00 01 01 00 01 00 01 9f");
+  CHECK(bench.read(kSpi1 + kSpiReceive) == kSpiEmpty);
+  bench.system.receive("spi1", {0, 1, 0, 0xAA});
+  // 8 bits of 8 clocks.
+  bench.run(start + 64'000'000'000ull / hz - 100);
+  CHECK_FALSE(bench.pending(6));
+  bench.run(start + 64'000'000'000ull / hz + 100);
+  CHECK(bench.pending(6));
+  CHECK(bench.read(kSpi1 + kSpiReceive) == 0xAA);
+  CHECK(last_frame(bench, "spi1") == "tx 00 02 00 00 01 00 01 00");  // the same transaction
+  bench.system.receive("spi1", {0, 2, 0, 0x55});
+  bench.run(start + 2 * 64'000'000'000ull / hz + 200);
+  CHECK(bench.read(kSpi1 + kSpiReceive) == 0x55);
+  bench.write(kSpi1 + kSpiSelectMode, 0);
+  CHECK(last_frame(bench, "spi1") == "tx 00 03 02 00 00 00 00");
+  bench.write(kSpi1 + kSpiTransmit, 0x01);
+  CHECK(last_frame(bench, "spi1") == "tx 00 04 03 00 01 00 01 01");  // AUTO: alone
+  bench.write(kSpi1 + 0x40, 8 << 16 | 2);  // quad
+  CHECK(bench.system.stopped());
+}
+
+TEST_CASE("OpenCores I2C: a register read, command by command") {
+  Bench bench(hifive1_with_ram());
+  bench.write(kI2c0, 28, 1);  // 14.4 MHz / (5 * 29) is 100 kHz
+  bench.write(kI2c0 + 4, 0, 1);
+  bench.write(kI2c0 + kI2cControl, 0xC0, 1);
+  uint8_t tag = 0;
+  const auto command = [&](uint32_t bits, std::string request, Frame answer, int bit_count) {
+    const Time start = bench.system.now();
+    bench.write(kI2c0 + kI2cCommand, bits, 1);
+    CHECK(last_frame(bench, "i2c0") == std::format("tx 00 48 {:02x} {}", ++tag, request));
+    CHECK((bench.read(kI2c0 + kI2cCommand, 1) & 2) != 0);  // in progress
+    Frame reply{0, 0x48, tag, 0};
+    reply.insert(reply.end(), answer.begin(), answer.end());
+    bench.system.receive("i2c0", reply);
+    bench.run(start + bit_count * 10'070 - 200);
+    CHECK((bench.read(kI2c0 + kI2cCommand, 1) & 2) != 0);
+    bench.run(start + bit_count * 10'070 + 200);
+    CHECK(bench.pending(52));
+    bench.write(kI2c0 + kI2cCommand, 1, 1);
+  };
+  bench.write(kI2c0 + kI2cData, 0x48 << 1, 1);
+  command(0x90, "08 00 00", {}, 10);
+  bench.write(kI2c0 + kI2cData, 0x05, 1);
+  command(0x10, "08 00 01 05", {}, 9);
+  bench.write(kI2c0 + kI2cData, 0x48 << 1 | 1, 1);
+  command(0x90, "0d 00 00", {}, 10);
+  // The last byte: not acknowledged, then a stop.
+  const Time start = bench.system.now();
+  bench.write(kI2c0 + kI2cCommand, 0x68, 1);
+  CHECK(last_frame(bench, "i2c0") == "tx 00 48 04 09 00 01");
+  bench.system.receive("i2c0", {0, 0x48, 4, 0, 0x7E});
+  bench.run(start + 9 * 10'070 + 200);
+  CHECK(last_frame(bench, "i2c0") == "tx 00 48 05 03 00 00");
+  bench.system.receive("i2c0", {0, 0x48, 5, 0});
+  bench.run(start + 11 * 10'070);
+  CHECK(bench.read(kI2c0 + kI2cData, 1) == 0x7E);
+  CHECK((bench.read(kI2c0 + kI2cCommand, 1) & 0x43) == 1);  // done, and the bus is free
+
+  // Nobody at an address: the bit says so.
+  bench.write(kI2c0 + kI2cData, 0x20 << 1, 1);
+  bench.write(kI2c0 + kI2cCommand, 0x90, 1);
+  bench.system.receive("i2c0", {0, 0x20, 6, 1});
+  bench.run(bench.system.now() + 11 * 10'070);
+  CHECK((bench.read(kI2c0 + kI2cCommand, 1) & 0x80) != 0);
+}
+
+TEST_CASE("the shipped file of QEMU's virt machine is the one that tests change") {
+  const BoardSpec file = load_board(COSTAR_BOARDS_DIR "/qemu_virt_riscv32.toml"), code = riscv::qemu_virt();
+  CHECK(file.name == code.name);
+  CHECK(file.core.type == code.core.type);
+  CHECK(file.core.hz == code.core.hz);
+  CHECK(file.core.irq_lines == code.core.irq_lines);
+  CHECK(file.core.params == code.core.params);
+  REQUIRE(file.memories.size() == 1);
+  CHECK(file.memories[0].size == code.memories[0].size);
+  REQUIRE(file.peripherals.size() == code.peripherals.size());
+  for (size_t n = 0; n < file.peripherals.size(); ++n) {
+    CHECK(file.peripherals[n].name == code.peripherals[n].name);
+    CHECK(file.peripherals[n].type == code.peripherals[n].type);
+    CHECK(file.peripherals[n].base == code.peripherals[n].base);
+    CHECK(file.peripherals[n].size == code.peripherals[n].size);
+    CHECK(file.peripherals[n].irqs == code.peripherals[n].irqs);
+    CHECK(file.peripherals[n].params == code.peripherals[n].params);
+  }
 }

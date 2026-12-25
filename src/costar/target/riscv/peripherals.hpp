@@ -44,5 +44,7 @@ std::unique_ptr<Peripheral> make_sifive_prci(Chip& chip, const PeripheralSpec& s
 std::unique_ptr<Peripheral> make_sifive_gpio(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sifive_aon(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sifive_pwm(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_sifive_spi(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_opencores_i2c(Chip& chip, const PeripheralSpec& spec);
 
 }  // namespace costar::target::riscv

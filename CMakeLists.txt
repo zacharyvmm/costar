@@ -95,6 +95,7 @@ add_library(costar
   src/costar/target/riscv/pmp.cpp
   src/costar/target/riscv/semihosting.cpp
   src/costar/target/riscv/sifive.cpp
+  src/costar/target/riscv/sifive_serial.cpp
   src/costar/target/riscv/uart.cpp
   src/costar/target/nrf/clock.cpp
   src/costar/target/nrf/comp.cpp

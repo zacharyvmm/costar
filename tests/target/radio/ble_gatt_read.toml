@@ -1,0 +1,42 @@
+# Zephyr's Bluetooth shell as the central: it connects to a heart rate sensor,
+# reads the sensor's location and subscribes to its measurements.
+name = "ble-gatt-read"
+duration_ms = 9000
+
+[[machine]]
+name = "sensor"
+image = "peripheral_hr.elf"
+board = "nrf52840dk"
+
+[[machine]]
+name = "shell"
+image = "bt_shell.elf"
+board = "nrf52840dk"
+
+[[radio]]
+endpoints = ["sensor.radio", "shell.radio"]
+
+[[input]]
+at_ms = 500
+target = "shell.uart0"
+deliver = "bt init\r"
+
+[[input]]
+at_ms = 1500
+target = "shell.uart0"
+deliver = "bt connect-name \"Zephyr Heartrate Sensor\"\r"
+
+[[input]]
+at_ms = 4000
+target = "shell.uart0"
+deliver = "gatt read-uuid 2a38\r"  # body sensor location
+
+[[input]]
+at_ms = 5000
+target = "shell.uart0"
+deliver = "gatt discover 2a37\r"
+
+[[input]]
+at_ms = 6000
+target = "shell.uart0"
+deliver = "gatt subscribe 1d 1c\r"  # what was found, and its configuration after it
