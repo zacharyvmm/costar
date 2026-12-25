@@ -74,7 +74,7 @@ Time System::now() const { return time_at(core_->cycles()); }
 Time System::next_event() const {
   if (stopped()) return kNever;
   const uint64_t idle = core_->idle_cycles();
-  if (idle == 0) return now();
+  if (idle == 0 || reset_requested_) return now();
   const Time wakes = idle == UINT64_MAX ? kNever : time_at(core_->cycles() + idle);
   return std::max(now(), std::min(wakes, next_deadline_));
 }
@@ -97,6 +97,7 @@ System::Stop System::run_awake(Time horizon) {
     if (reset_requested_) reset();
     run_deadlines();
     if (stopped()) break;
+    if (reset_requested_) continue;  // by a watchdog: before the core does anything more, or sleeps on
     if (sent_) return Stop::Sent;
     if (now() >= horizon) return Stop::Horizon;
 

@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "costar/cli_firmware.hpp"
@@ -623,7 +624,7 @@ int test_command(const Options& options, const PlantFactories& plants, const Boa
   CoverageByFile coverage;
 
   const bool isolated = !debugger_attached();
-  const size_t jobs = isolated ? options.jobs : 1;
+  size_t jobs = isolated ? options.jobs : 1;
   // Its watchdog ends a run that takes too long.  This is for one whose
   // watchdog can't: it has this much longer.
   constexpr std::chrono::seconds kLastResort{10};
@@ -649,10 +650,16 @@ int test_command(const Options& options, const PlantFactories& plants, const Boa
     } else if (next < cases.size() && (cases[next].result || can_start(cases[next]))) {
       const TestCase& test = cases[next];
       if (!test.result) {
+        try {
+          pool.start(next, limit, [&](const std::function<void(std::string_view)>& send) {
+            send(run_case(test, options, plants, isolated, send).pack());
+          });
+        } catch (const std::system_error&) {
+          if (pool.size() == 0) throw;
+          jobs = pool.size();  // the system has no room for more at once
+          continue;
+        }
         if (test.artifacts) busy.push_back(*test.artifacts);
-        pool.start(next, limit, [&](const std::function<void(std::string_view)>& send) {
-          send(run_case(test, options, plants, isolated, send).pack());
-        });
       }
       ++next;
     } else {

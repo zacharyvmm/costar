@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -102,6 +103,26 @@ Frame reply(uint16_t address, uint8_t tag, uint8_t status, Frame data = {}) {
 }
 
 }  // namespace
+
+TEST_CASE("a model answers a frame that a later one hands it") {
+  struct Count : costar::Model {
+    uint32_t frames = 0;
+    void receive(const Frame&, costar::World& world) override { world.machine(0).set_register("count", 0, ++frames); }
+  };
+  struct PassOn : costar::Model {
+    void receive(const Frame& frame, costar::World& world) override { world.machine(0).deliver("first", frame); }
+  };
+  costar::World world;
+  costar::Machine& board = world.add_passive_machine({{.name = "first", .kind = costar::DeviceKind::Channel},
+                                                      {.name = "second", .kind = costar::DeviceKind::Channel},
+                                                      {.name = "count", .kind = costar::DeviceKind::Registers}});
+  world.add_model({0, "first"}, std::make_unique<Count>());
+  world.add_model({0, "second"}, std::make_unique<PassOn>());
+  world.at(100, 0, [&] { board.deliver("second", {1}); });
+  world.run();
+  CHECK(world.now() == 100);
+  CHECK(board.devices().get<costar::Registers>("count").values[0] == 1);
+}
 
 TEST_CASE("an I2C bus NACKs addresses no model answers") {
   Bus bus(kSensor);

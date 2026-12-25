@@ -308,7 +308,11 @@ class DebugTypes::Reader {
       case 0x13: return number(unit.begin + from.number(4));                                  // ref4
       case 0x14: return number(unit.begin + from.number(8));                                  // ref8
       case 0x15: return number(unit.begin + from.uleb());                                     // ref_udata
-      case 0x16: return read_value(from, from.uleb(), 0, unit);                               // indirect
+      case 0x16: {                                                                            // indirect
+        const uint64_t actual = from.uleb();
+        if (actual == form) from.fail("debug information is malformed");
+        return read_value(from, actual, 0, unit);
+      }
       case 0x19: return number(1);                                                            // flag_present
       case 0x1A: return indexed(from.uleb());                                                 // strx
       case 0x1B: case 0x22: case 0x23: from.uleb(); return {};                                // addrx, loclistx, rnglistx
@@ -386,6 +390,9 @@ class DebugTypes::Reader {
     if (const Value* value = entry.get(kType); value != nullptr) inner = type_at(value->number);
     const std::string inner_name = inner == nullptr ? "void" : inner->name;
     const auto alias = [&](const std::string& name) {
+      for (const DataType* t = inner; t != nullptr; t = t->kind == DataType::Kind::Alias ? t->element : nullptr) {
+        if (t == &type) at.fail("debug information is malformed");  // another name for itself
+      }
       type.kind = inner == nullptr ? DataType::Kind::Unknown : DataType::Kind::Alias;
       type.element = inner;
       type.name = name;

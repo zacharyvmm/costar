@@ -357,16 +357,17 @@ the image.
 |---|---|
 | `rand`, `srand`, `rand_r`, `random`, `srandom`, `drand48` and its family | per image, with the numbers glibc gives (on Windows, where `RAND_MAX` is 32767, their low 15 bits) |
 | `strtok`, and the buffers of `gmtime`, `localtime`, `asctime`, `ctime` | per image |
-| `time`, `clock`, `gettimeofday`, `clock_gettime` | the virtual clock: 1970-01-01 at time 0 |
-| `localtime` | UTC, whatever the host's time zone |
+| `time`, `clock`, `gettimeofday`, `clock_gettime`, `timespec_get` | the virtual clock: 1970-01-01 at time 0 |
+| `localtime`, `ctime_r`, `mktime` | UTC, whatever the host's time zone |
 | `setlocale` | only `"C"` and `"POSIX"` |
 | `initstate`, `setstate` | not supported: the machine stops with a message |
 
 On Windows, `image_libc_windows.h` adds the names that MinGW-w64's headers
 turn some of these calls into. The definitions are weak, so an application's
-own `rand()` wins. State that
-isn't covered, such as `getopt()`'s and the environment, is still the
-host's. In `costar test` it at least doesn't pass from one scenario to the
+own `rand()` wins. What
+isn't covered is still the host's: state such as `getopt()`'s and the
+environment, random numbers from `getrandom()`, `getentropy()` and
+`arc4random()`, and the time zone of `tzset()` and `strftime("%s")`. In `costar test` it at least doesn't pass from one scenario to the
 next, because each has its own process (§7).
 
 ## 5. RTOS adapters
@@ -1083,7 +1084,7 @@ value = "config | done << 15"         # what it reads as, if not what it holds
 ready = "!running(conversion)"        # a read is NACKed until then (I2C)
 next = 0                              # the register after it, if not the next address
 on_select = []                        # when its address was written
-on_read = []                          # before it is read
+on_read = []                          # once its last byte was read
 on_write = "if written & 0x8000: start(conversion, 26000)"   # also `previous`
 
 [timer.conversion]
@@ -1103,7 +1104,7 @@ level = "tripped == config.pol"       # 0: low
 ```
 
 Expressions are C's, over 64-bit integers and real numbers. `/` always gives a
-real number, and `div(a, b)` divides integers, rounded down. Their types are
+real number, and `div(a, b)` divides integers, rounded towards zero. Their types are
 checked when the file is read. A register's name is what it holds, and `pointer`
 the register that the transaction is at. The functions are `round`, `floor`,
 `ceil`, `abs`, `min`, `max`, `clamp`, `div`, `bcd`, `unbcd`, `crc8`, `bits`,
@@ -1705,7 +1706,8 @@ depend on gRPC:
     sends it commands over a socket.
   - It is the same code, run from the same inputs, so no result depends on it
     (`tests/forked_engine_test.cpp` compares the two). A crash of the firmware ends
-    only its session, with an error in the status.
+    only its session, with an error in the status. These processes end with the
+    server, also if it is killed while firmware is in an endless loop.
   - Keyframes are 10 ms of *computing* apart, and past 16 every other one goes. So
     what is replayed to go back is bounded, and short sessions split nothing.
   - Sessions stay in the server's process if every machine can be saved, if QEMU
@@ -1873,7 +1875,7 @@ In costar_legacy:
   - Otherwise fetched: Boost 1.90 CMake tarball, about 100 MB once, building
     only Boost.Context.
 - **doctest** (tests) and **toml++** (scenarios, header-only, private to
-  `scenario.cpp`) are fetched.
+  the files that read scenarios, boards and parts) are fetched.
 - **gRPC and protobuf** (optional, `-DCOSTAR_BUILD_GRPC=ON`) come from the
   system. CI uses Ubuntu's packages. Only `costar_grpc` includes their headers,
   so engine edits don't recompile them.
@@ -2123,7 +2125,7 @@ Measured on this machine (8 cores, GNU Make):
 | Multi-machine World, links, CAN bus, plants, per-machine RTOS | World, wires (`shared_medium` for buses), plants, an image per machine. |
 | TCP bridge, TAP bridge, host I/O | Host bridges: UDP, TCP (length-prefixed or raw), pty, TAP (§6); `costar run --console` (§7). |
 | TAP networking through smoltcp | Zephyr's own network stack on `costar,eth` (§5), between machines or over a TAP bridge. |
-| JSON-RPC and gRPC servers, keyframes, reset, clone | One gRPC API. `Seek` replays deterministically, so keyframes and reset aren't needed; `CloneSession`. |
+| JSON-RPC and gRPC servers, keyframes, reset, clone | One gRPC API. `Seek`, from keyframes where a session can keep them (§10), or by replaying; reset is a seek to 0. `CloneSession`. |
 | GUI display frames and touch events | Memory and channel devices, seen through `Inspect` and `Watch`. There's no framebuffer-specific RPC yet. |
 
 Not ported:

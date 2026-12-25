@@ -282,8 +282,9 @@ Symbol Machine::find_variable(const std::string& name) {
 
 Frame Machine::read_variable(const std::string& name, uint64_t offset, size_t size) {
   constexpr size_t kPiece = 64 * 1024;  // so that a nonsense size fails before its buffer does
-  const uint64_t from = find_variable(name).address + offset;
+  const uint64_t start = find_variable(name).address, from = start + offset;
   const CpuMemory& memory = cpu_memory();
+  if (from < start) throw std::out_of_range(std::format("{}+{} is not an address", name, offset));
   Frame data;
   while (data.size() < size) {
     const size_t done = data.size();
@@ -326,7 +327,7 @@ void Machine::write_register(const std::string& name, uint64_t value) {
 
 void Machine::check_variable(const std::string& name, uint64_t offset, size_t size) {
   const Symbol symbol = find_variable(name);
-  if (!cpu_memory().can_write(symbol.address + offset, size)) {
+  if (symbol.address + offset < offset || !cpu_memory().can_write(symbol.address + offset, size)) {
     throw std::out_of_range(std::format("{} bytes at {}+{} are not all in writable memory", size, name, offset));
   }
 }

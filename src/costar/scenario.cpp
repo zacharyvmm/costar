@@ -382,11 +382,11 @@ class Parser {
   MachineSpec machine(const toml::table& t) const {
     MachineSpec spec{.name = required_string(t, "name", "a machine")};
     const std::string what = "machine '" + spec.name + "'";
-    if (t.contains("qemu")) return qemu_machine(t, std::move(spec), what);
-    allow_keys(t, what, {"name", "image", "board", "devices", "stack_check", "cpu"});
     for (const MachineSpec& other : scenario_.machines) {
       if (other.name == spec.name) fail("two machines are named '" + spec.name + "'");
     }
+    if (t.contains("qemu")) return qemu_machine(t, std::move(spec), what);
+    allow_keys(t, what, {"name", "image", "board", "devices", "stack_check", "cpu"});
     if (const auto image = optional_string(t, "image", what)) spec.image = find_image(*image, what);
     if (spec.image && target::is_target_elf(*spec.image)) return target_machine(t, std::move(spec), what);
     if (t.contains("board")) {

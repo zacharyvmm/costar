@@ -283,6 +283,8 @@ class IsoTpPart(PythonPart):
             self.session.at(due, self._on_time)
 
     def _on_time(self) -> None:
+        if self._due is None or self.session.now < self._due:
+            return  # it waits for another time by now, and has a timer for that
         self._due = None
         self._protocol(lambda: self.protocol.poll(self.session.now))
 

@@ -339,6 +339,18 @@ TEST_CASE("the registers of a target machine's CPU are read, and changed by inpu
   CHECK_THROWS_AS(session.read_registers(2), std::invalid_argument);  // it has no firmware
 }
 
+TEST_CASE("a bit field's size is that of its own bytes, not of its type") {
+  const std::filesystem::path firmware = std::filesystem::path(COSTAR_TARGET_TEST_DATA) / "tooling" / "tooling.elf";
+  const std::string text = "[[machine]]\nname = \"mcu\"\nboard = \"hifive1\"\nimage = " + quoted(firmware) + "\n";
+  const std::filesystem::path boards = std::filesystem::path(COSTAR_BOARDS_DIR).parent_path() / "python" / "tests" / "boards";
+  Session session(parse_scenario(text, "test.toml", {boards}), {});
+  const FoundVariable trim = session.find_variable(0, "settings.trim");  // int trim : 5, then a bool
+  CHECK(trim.bit_offset == 1);
+  CHECK(trim.bit_size == 5);
+  CHECK(trim.size == 1);
+  CHECK(session.find_variable(0, "settings.total").size == 8);
+}
+
 TEST_CASE("a run stops at the end of the quantum that has a matching record") {
   Session session(world_scenario(), {});
   session.run(milliseconds(50), false, TraceMatch{.machine = 0, .label = "tx", .value = std::nullopt});
@@ -354,6 +366,7 @@ TEST_CASE("variables are checked when they are asked for") {
   CHECK_THROWS_WITH_AS(session.read_variable(1, "cuont"), doctest::Contains("no symbol cuont"), std::invalid_argument);
   CHECK_THROWS_AS(session.read_variable(1, "0x20000000"), std::invalid_argument);  // how much?
   CHECK_THROWS_AS(session.read_variable(1, "count", 0, 1 << 20), std::out_of_range);
+  CHECK_THROWS_AS(session.read_variable(1, "0xfffffffffffffff0", 0x20000010, 4), std::out_of_range);  // past the end, to RAM
   CHECK(session.read_variable(1, "count", 1).size() == 3);
   CHECK(session.read_variable(0, "0x40001004", 0, 4).size() == 4);  // a register that can be peeked at
   Input write{.kind = Input::Kind::WriteVariable, .at = 0, .target = {1, ""}, .data = {1}, .symbol = "0x40000000"};

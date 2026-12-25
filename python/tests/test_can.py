@@ -195,3 +195,31 @@ def test_uds_waits_no_longer_than_the_ecu_may_take(bus):
     with pytest.raises(WaitTimeout):
         client.read_data(0xF190)
     assert ms(50) <= bus.now < ms(51)
+
+
+def test_an_ecu_has_one_timer_at_a_time():
+    class Clock:  # what a part needs of a session
+        now = 0
+
+        def __init__(self):
+            self.timers = []
+
+        def at(self, time, function):
+            self.timers.append((time, function))
+
+        def send(self, endpoint, frame, *, at=0):
+            pass
+
+    ecu = IsoTpPart(tx_id=0x7E8, rx_id=0x7E0)
+    clock = Clock()
+    ecu.attached(clock, "ecu.can")
+    ecu.receive(CanFrame(0x7E0, bytes([0x1F, 0xFF]) + bytes(6)).encode(), 0)
+    for number in range(1, 400):  # each frame puts off the time-out
+        clock.now += ms(10)
+        ecu.receive(CanFrame(0x7E0, bytes([0x20 | number & 15]) + bytes(7)).encode(), clock.now)
+        due = [timer for timer in clock.timers if timer[0] <= clock.now]
+        clock.timers = [timer for timer in clock.timers if timer[0] > clock.now]
+        for _, function in due:
+            function()
+    assert not ecu.errors
+    assert len(clock.timers) <= 100  # a second's, not more and more of them

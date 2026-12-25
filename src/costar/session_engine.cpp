@@ -342,7 +342,8 @@ FoundVariable LocalEngine::find_variable(uint32_t machine, const std::string& ex
     so_far += step.kind == DataPlace::Step::Kind::Index ? std::format("[{}]", index) : "->";
   }
   found.address = fixed ? std::stoull(found.name, nullptr, 16) + found.offset : 0;
-  found.size = type->size;
+  // A bit field's own bytes: its type's could reach into what follows it.
+  found.size = bit_size != 0 ? (bit_offset + bit_size + 7) / 8 : type->size;
   found.bit_offset = bit_offset;
   found.bit_size = bit_size;
   found.types = flatten(*type);

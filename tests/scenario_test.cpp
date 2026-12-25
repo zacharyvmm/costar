@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <random>
 #include <string>
 
 #include "costar/scenario.hpp"
@@ -240,6 +241,7 @@ devices = [{ name = "uart", kind = "channel" }]
   rejects("[[wire]]\nendpoints = [\"a.uart\", \"b.uart\"]\nbits_per_second = -1", "bits_per_second must be between 0");
   // References.
   rejects("[[machine]]\nname = \"a\"", "two machines are named 'a'");
+  rejects("[[machine]]\nname = \"a\"\nqemu = { system = \"arm\", machine = \"virt\" }", "two machines are named 'a'");
   rejects("[[input]]\ntarget = \"a.gpio\"\nsend = \"x\"", "a.gpio is not a channel device");
   rejects("[[input]]\ntarget = \"a.nothing\"\nsend = \"x\"", "machine 'a' has no device 'nothing'");
   rejects("[[input]]\ntarget = \"a.flash\"\nwrite = \"123456789\"", "write runs past the end of memory");
@@ -489,7 +491,8 @@ address = "127.0.0.1:0"
 }
 
 TEST_CASE("a scenario extends another: its own keys come on top") {
-  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "costar_extends_test";
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("costar_extends_test-" + std::to_string(std::random_device{}()));
   std::filesystem::create_directories(dir / "base");
   const auto write = [&](const char* name, const std::string& text) { std::ofstream(dir / name) << text; };
   write("base/base.toml", kTwoBoards + std::string("[expect]\ntrace = \"base.trace\"\n"));
@@ -529,7 +532,8 @@ send = "x"
 }
 
 TEST_CASE("an input plays a CSV file into registers") {
-  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "costar-csv-test";
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("costar-csv-test-" + std::to_string(std::random_device{}()));
   std::filesystem::create_directories(dir);
   const auto load = [&](const std::string& csv, const std::string& more) {
     std::ofstream(dir / "drive.csv", std::ios::binary) << csv;

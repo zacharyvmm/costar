@@ -12,6 +12,7 @@
 #include <toml++/toml.hpp>
 
 #include "costar/os.hpp"
+#include "costar/target/bus.hpp"
 
 namespace costar::target {
 
@@ -33,6 +34,7 @@ class Loader {
     read(file, "");
     BoardSpec board{.name = name_, .core = core(), .memories = memories(), .aliases = aliases(), .peripherals = peripherals()};
     check_overlaps(board);
+    check_aliases(board);
     return board;
   }
 
@@ -239,7 +241,7 @@ class Loader {
     if (core_.where.empty() || core_.removed) throw std::runtime_error(file_ + ": the board needs a [core]");
     Reader reader(*this, core_, "[core]");
     CoreSpec spec{.type = reader.text("type")};
-    spec.hz = reader.number("hz", 100'000'000'000, spec.hz);
+    spec.hz = reader.number("hz", 10'000'000'000, spec.hz);
     spec.irq_lines = static_cast<unsigned>(reader.number("irq_lines", 4096, spec.irq_lines));
     spec.params = reader.params();
     if (spec.hz == 0) throw std::runtime_error(core_.where + ": [core]: hz must not be 0");
@@ -258,6 +260,7 @@ class Loader {
                      .persistent = reader.flag("persistent", false)});
       reader.finish();
       check_range(entry, "memory", all.back().base, all.back().size);
+      check_pages(entry, "memory", all.back().base | all.back().size);
     }
     return all;
   }
@@ -272,6 +275,7 @@ class Loader {
                      .size = static_cast<uint32_t>(reader.number("size", kWord))});
       reader.finish();
       check_range(entry, "alias", all.back().base, all.back().size);
+      check_pages(entry, "alias", all.back().base | all.back().target | all.back().size);
     }
     return all;
   }
@@ -295,6 +299,29 @@ class Loader {
   static void check_range(const Entry& entry, const char* kind, uint32_t base, uint32_t size) {
     if (size != 0 && uint64_t{base} + size <= uint64_t{1} << 32) return;
     throw std::runtime_error(std::format("{}: [{}.{}]: 0x{:x} bytes at 0x{:08x} is no range of addresses", entry.where, kind, entry.name, size, base));
+  }
+
+  // `all`: the entry's addresses and size, or'ed together.
+  static void check_pages(const Entry& entry, const char* kind, uint32_t all) {
+    if (all % Bus::kPageSize == 0) return;
+    throw std::runtime_error(std::format("{}: [{}.{}]: addresses and sizes must be multiples of {}", entry.where, kind,
+                                         entry.name, Bus::kPageSize));
+  }
+
+  // An alias shows memory, all of it.
+  void check_aliases(const BoardSpec& board) const {
+    auto entry = aliases_.begin();
+    for (const AliasSpec& alias : board.aliases) {
+      while (entry->removed) ++entry;
+      const bool found = std::ranges::any_of(board.memories, [&](const MemorySpec& memory) {
+        return alias.target >= memory.base && uint64_t{alias.target} + alias.size <= uint64_t{memory.base} + memory.size;
+      });
+      if (!found) {
+        throw std::runtime_error(std::format("{}: [alias.{}]: its target, 0x{:x} bytes at 0x{:08x}, is not in one memory",
+                                             entry->where, entry->name, alias.size, alias.target));
+      }
+      ++entry;
+    }
   }
 
   // Two memories or two peripherals can't answer at the same address.

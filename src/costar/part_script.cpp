@@ -71,6 +71,7 @@ int64_t crc8(int64_t value, int64_t bytes, int64_t polynomial, int64_t start) {
 // ── Dates ─────────────────────────────────────────────────────────────
 
 constexpr int64_t kDay = 24 * 60 * 60;
+constexpr int64_t kLastYear = 1'000'000;  // a script's numbers can be anything, and this is far enough
 
 bool is_leap(int64_t year) { return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0; }
 int64_t days_in(int64_t year, int64_t month) {
@@ -87,7 +88,7 @@ struct Date {
   int64_t year, month, day;
 };
 Date date_of(int64_t seconds) {
-  int64_t days = std::max<int64_t>(seconds, 0) / kDay;
+  int64_t days = std::clamp<int64_t>(seconds, 0, (kLastYear - 2000) * 365 * kDay) / kDay;
   Date date{2000 + days / 366, 1, 1};
   while (days_before(date.year + 1) <= days) ++date.year;
   days -= days_before(date.year);
@@ -111,7 +112,7 @@ const std::map<std::string, Function, std::less<>>& integer_functions() {
       {"bcd", {1, [](A a) { return to_bcd(a[0]); }}},
       {"unbcd", {1, [](A a) { return from_bcd(a[0]); }}},
       {"crc8", {4, [](A a) { return crc8(a[0], a[1], a[2], a[3]); }}},
-      {"bits", {3, [](A a) { return a[2] >= 64 ? a[0] >> (a[1] & 63) : a[0] >> (a[1] & 63) & ((int64_t{1} << (a[2] & 63)) - 1); }}},
+      {"bits", {3, [](A a) { return a[2] >= 64 ? a[0] >> (a[1] & 63) : a[0] >> (a[1] & 63) & wrap((uint64_t{1} << (a[2] & 63)) - 1); }}},
       {"signed", {2, [](A a) {
          const int unused = 64 - static_cast<int>(std::clamp<int64_t>(a[1], 1, 64));
          return wrap(static_cast<uint64_t>(a[0]) << unused) >> unused;
@@ -169,6 +170,7 @@ class Reader {
 
   // From the loosest binding to the tightest, as in C.
   Typed expression() {
+    const Nesting nesting(*this);
     Typed condition = binary(0);
     if (!take("?")) return condition;
     Typed yes = expression();
@@ -201,6 +203,16 @@ class Reader {
   }
 
  private:
+  // Expressions within expressions take stack.
+  struct Nesting {
+    explicit Nesting(Reader& reader) : in(reader) {
+      constexpr unsigned kDeepest = 200;
+      if (++in.depth_ > kDeepest) in.fail("this is nested too deeply");
+    }
+    ~Nesting() { --in.depth_; }
+    Reader& in;
+  };
+
   void skip_space() {
     while (at_ < text_.size() && (text_[at_] == ' ' || text_[at_] == '\t')) ++at_;
   }
@@ -298,6 +310,7 @@ class Reader {
   }
 
   Typed unary() {
+    const Nesting nesting(*this);
     if (take("-")) {
       Typed operand = unary();
       if (operand.real) return {[a = operand.run](const ScriptMachine& m) { return Value::of(-a(m).number); }, true};
@@ -465,6 +478,7 @@ class Reader {
   std::string_view text_;
   const ScriptNames& names_;
   size_t at_ = 0;
+  unsigned depth_ = 0;
 };
 
 // ── Statements ────────────────────────────────────────────────────────
@@ -544,9 +558,12 @@ void Script::run(ScriptMachine& machine) const {
 }
 
 int64_t seconds_of(int64_t year, int64_t month, int64_t day, int64_t hour, int64_t minute, int64_t second) {
-  int64_t days = days_before(year) + day - 1;
+  year = std::clamp(year, -kLastYear, kLastYear);
+  int64_t days = days_before(year);
   for (int64_t m = 1; m < month && m <= 12; ++m) days += days_in(year, m);
-  return ((days * 24 + hour) * 60 + minute) * 60 + second;
+  // Without signs, for wrap().
+  const uint64_t hours = (static_cast<uint64_t>(days) + static_cast<uint64_t>(day) - 1) * 24 + static_cast<uint64_t>(hour);
+  return wrap((hours * 60 + static_cast<uint64_t>(minute)) * 60 + static_cast<uint64_t>(second));
 }
 
 }  // namespace costar

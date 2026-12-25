@@ -134,6 +134,13 @@ TEST_CASE("errors in board files name the file and line") {
         "x.toml:3: [peripheral.new]: there is nothing of that name to remove");
   CHECK(files.error(chip + "[peripheral.alpha]\nbase = 0x40000200\n") == "chip.toml:18: [peripheral.alpha] overlaps zeta");
   CHECK(files.error(chip + "[memory.sram]\nbase = 0xFFFFF800\n").find("is no range of addresses") != std::string::npos);
+  CHECK(files.error(chip + "[memory.new]\nbase = 0\nsize = 1000\n") ==
+        "x.toml:2: [memory.new]: addresses and sizes must be multiples of 1024");
+  CHECK(files.error(chip + "[alias.new]\nbase = 0x100\ntarget = 0x20000000\nsize = 1024\n") ==
+        "x.toml:2: [alias.new]: addresses and sizes must be multiples of 1024");
+  CHECK(files.error(chip + "[alias.new]\nbase = 0\ntarget = 0x70000000\nsize = 1024\n") ==
+        "x.toml:2: [alias.new]: its target, 0x400 bytes at 0x70000000, is not in one memory");
+  CHECK(files.error(chip + "[core]\nhz = 20000000000\n") == "x.toml:3: [core]: hz must be a whole number from 0 to 10000000000");
 }
 
 TEST_CASE("find_board looks through the directories in order") {

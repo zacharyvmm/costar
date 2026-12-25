@@ -27,6 +27,7 @@
 #ifndef _WIN32
     #define CLOCK_GETTIME    clock_gettime
     #define TIMESPEC         struct timespec
+    #define TIMEGM           timegm
 #endif
 #ifdef __APPLE__
     #define SETSTATE_ARGUMENT    const char *
@@ -252,6 +253,18 @@ IMAGE_LIBC time_t time(time_t *out)
     return now;
 }
 
+IMAGE_LIBC int timespec_get(struct timespec *now, int base)
+{
+    const costar_time ns = virtual_time();
+
+    if (base != TIME_UTC) {
+        return 0;
+    }
+    now->tv_sec = (time_t)(ns / 1000000000u);
+    now->tv_nsec = (long)(ns % 1000000000u);
+    return base;
+}
+
 IMAGE_LIBC clock_t clock(void) { return (clock_t)(virtual_time() / (1000000000u / CLOCKS_PER_SEC)); }
 
 /* Local time is UTC, not the time zone of the host that happens to run this. */
@@ -262,6 +275,7 @@ IMAGE_LIBC struct tm *gmtime(const time_t *t) { return gmtime_r(t, &calendar_tim
 IMAGE_LIBC struct tm *localtime_r(const time_t *restrict t, struct tm *restrict out) { return gmtime_r(t, out); }
 #endif
 IMAGE_LIBC struct tm *localtime(const time_t *t) { return gmtime(t); }
+IMAGE_LIBC time_t mktime(struct tm *t) { return TIMEGM(t); }
 
 IMAGE_LIBC char *asctime(const struct tm *t)
 {
@@ -270,3 +284,10 @@ IMAGE_LIBC char *asctime(const struct tm *t)
 }
 
 IMAGE_LIBC char *ctime(const time_t *t) { return asctime(localtime(t)); }
+#ifndef _WIN32
+IMAGE_LIBC char *ctime_r(const time_t *t, char *text)
+{
+    struct tm calendar;
+    return asctime_r(localtime_r(t, &calendar), text);
+}
+#endif
