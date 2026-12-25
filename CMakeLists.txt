@@ -55,7 +55,11 @@ add_library(costar
   src/costar/session.cpp
   src/costar/target/bus.cpp
   src/costar/target/catalog.cpp
+  src/costar/target/coverage.cpp
   src/costar/target/elf.cpp
+  src/costar/target/gdb.cpp
+  src/costar/target/history.cpp
+  src/costar/target/line_table.cpp
   src/costar/target/riscv/boards.cpp
   src/costar/target/riscv/clic.cpp
   src/costar/target/riscv/code_cache.cpp

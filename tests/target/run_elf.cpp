@@ -4,7 +4,8 @@
 //   costar_run_elf [options] FILE
 //
 //   --board NAME       qemu-virt (default), hifive1, or bare: 4 MiB of RAM at
-//                      0x80000000 with a CLINT and a PLIC, for test suites
+//                      0x80000000 with a CLINT and a PLIC, for test suites;
+//                      qemu-virt-clic: with a CLIC in place of the PLIC
 //   --isa ISA          the core's, on qemu-virt and bare
 //   --hz N             its clock, there too
 //   --param KEY=N      a core parameter
@@ -17,6 +18,11 @@
 //   --signature FILE   write the memory from begin_signature to end_signature
 //   --dump A:N:FILE    write the N bytes of memory from address A
 //   --registers        print the registers at the end
+//   --gdb PORT         wait for a debugger on this port (0: any; it is printed),
+//                      which can go backwards; once it detaches, run on
+//   --coverage FILE    write which lines, functions and branches were executed,
+//                      for lcov and genhtml
+//   --trace FILE       write every run of instructions executed
 //   --speed            print instructions per second on stderr
 //
 // Console and UART output go to stdout.  It ends when firmware exits (its
@@ -29,10 +35,14 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "costar/target/coverage.hpp"
+#include "costar/target/gdb.hpp"
+#include "costar/target/history.hpp"
 #include "costar/target/riscv/boards.hpp"
 #include "costar/target/system.hpp"
 
@@ -52,6 +62,8 @@ struct Options {
   Params params;
   std::map<std::string, uint32_t> memory_sizes;
   Time start = 0, end = milliseconds(10'000), slice = 0;
+  std::optional<uint16_t> gdb_port;
+  std::string coverage, trace;
   uint64_t instructions = UINT64_MAX;
   bool registers = false, speed = false;
 };
@@ -85,6 +97,9 @@ Options parse(int argc, char** argv) {
     else if (argument == "--for-ms") options.end = milliseconds(number());
     else if (argument == "--instructions") options.instructions = number();
     else if (argument == "--until") options.until = value();
+    else if (argument == "--gdb") options.gdb_port = static_cast<uint16_t>(number());
+    else if (argument == "--coverage") options.coverage = value();
+    else if (argument == "--trace") options.trace = value();
     else if (argument == "--slice") options.slice = number();
     else if (argument == "--signature") options.signature = value();
     else if (argument == "--dump") {
@@ -101,6 +116,9 @@ Options parse(int argc, char** argv) {
     else if (argument.starts_with("--")) throw std::invalid_argument("no option " + argument);
     else options.file = argument;
   }
+  if (options.gdb_port && !(options.coverage + options.trace).empty()) {
+    throw std::invalid_argument("--gdb can go back and execute instructions again: not with --coverage or --trace");
+  }
   if (options.file.empty()) throw std::invalid_argument("which ELF file?");
   options.end += options.start;
   return options;
@@ -112,6 +130,10 @@ BoardSpec board(const Options& options) {
   if (options.hz != 0) virt.hz = options.hz;
   if (options.board == "bare") virt.ram_size = 4 << 20;
   BoardSpec spec = options.board == "hifive1" ? riscv::hifive1() : riscv::qemu_virt(virt);
+  if (options.board == "qemu-virt-clic") {
+    std::erase_if(spec.peripherals, [](const auto& p) { return p.type == "riscv-plic"; });
+    spec.peripherals.push_back({.type = "riscv-clic", .name = "clic", .base = 0x0D00'0000, .size = 0x5000});
+  }
   if (options.board == "bare") std::erase_if(spec.peripherals, [](const auto& p) { return p.type == "ns16550"; });
   for (const auto& [name, size] : options.memory_sizes) {
     const auto memory = std::ranges::find(spec.memories, name, &MemorySpec::name);
@@ -151,6 +173,36 @@ struct Terminal : Outside {
   void log(Time, std::string_view text) override { show(text); }
 };
 
+// What --coverage and --trace write.
+struct Records final : InstructionObserver {
+  Records(const Options& options, System& system) : options(options), system(system) {
+    if (options.coverage.empty() && options.trace.empty()) return;
+    lines = load_line_table(options.file);
+    if (!options.trace.empty()) {
+      trace_file.open(options.trace);
+      trace.emplace(trace_file, system, lines);
+    }
+    if (!system.core().observe(this)) throw std::runtime_error("this core can't be observed");
+  }
+  void executed(uint32_t pc, uint32_t next) override {
+    if (!options.coverage.empty()) coverage.executed(pc, next);
+    if (trace) trace->executed(pc, next);
+  }
+  void write() {
+    if (trace) trace->finish();
+    if (options.coverage.empty()) return;
+    std::ofstream out(options.coverage);
+    coverage.write_lcov(out, system.firmware(), lines);
+  }
+
+  const Options& options;
+  System& system;
+  LineTable lines;
+  Coverage coverage;
+  std::ofstream trace_file;
+  std::optional<ExecutionTrace> trace;
+};
+
 uint32_t word(const System& system, Bus& bus, const char* symbol) {
   const ElfImage::Symbol* found = system.firmware().find(symbol);
   return found == nullptr ? 0 : bus.peek(found->address, 4).value_or(0);
@@ -168,7 +220,16 @@ void write_signature(System& system, const std::string& file) {
 
 int run(const Options& options) {
   Terminal terminal(options.until);
-  System system(board(options), load_elf(options.file), terminal, options.start);
+  History history(terminal);
+  Outside& outside = options.gdb_port ? static_cast<Outside&>(history) : terminal;
+  System system(board(options), load_elf(options.file), outside, options.start);
+  if (options.gdb_port) {
+    history.start(system);
+    GdbServer server(*options.gdb_port);
+    std::fprintf(stderr, "waiting for GDB: target remote :%u\n", server.port());
+    if (server.serve(history) == GdbSession::End::Killed) return 0;
+  }
+  Records records(options, system);
   const auto began = std::chrono::steady_clock::now();
   // HTIF firmware spins after writing tohost.
   const bool has_tohost = system.firmware().find("tohost") != nullptr;
@@ -198,6 +259,7 @@ int run(const Options& options) {
   }
   const std::chrono::duration<double> took = std::chrono::steady_clock::now() - began;
   std::fflush(stdout);
+  records.write();
   if (options.speed) {
     const double millions = static_cast<double>(system.core().cycles()) / 1e6;
     std::fprintf(stderr, "%.1f M cycles, %.6f s virtual, %.4f s real, %.1f MIPS\n", millions,

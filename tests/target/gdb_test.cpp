@@ -1,0 +1,231 @@
+// The GDB server's side of the protocol, and visiting a system's past.  With a
+// real GDB: riscv_gdb.py.
+#include <doctest/doctest.h>
+
+#include <deque>
+
+#include "costar/target/gdb.hpp"
+#include "costar/target/history.hpp"
+#include "riscv_program.hpp"
+
+using namespace costar;
+using namespace costar::target;
+using namespace costar::target::riscv::test;
+
+namespace {
+
+// A debugger that sends its packets one by one, without waiting, and hangs up.
+struct Script final : GdbSession::Line {
+  explicit Script(std::vector<std::string> packets) : packets(packets.begin(), packets.end()) {}
+  std::deque<std::string> packets;
+  std::string output;
+
+  void write(std::string_view bytes) override { output += bytes; }
+  std::optional<std::string> read(bool wait) override {
+    if (!wait) return "";
+    if (packets.empty()) return std::nullopt;
+    const std::string packet = packets.front();
+    packets.pop_front();
+    uint8_t sum = 0;
+    for (const char c : packet) sum = static_cast<uint8_t>(sum + static_cast<uint8_t>(c));
+    return std::format("${}#{:02x}", packet, sum);
+  }
+};
+
+// The answers to `packets`.
+std::vector<std::string> talk(DebugTarget& target, std::vector<std::string> packets) {
+  Script script(std::move(packets));
+  GdbSession(target, script).serve();
+  std::vector<std::string> answers;
+  for (size_t at = 0; (at = script.output.find('$', at)) != std::string::npos;) {
+    const size_t end = script.output.find('#', at);
+    answers.push_back(script.output.substr(at + 1, end - at - 1));
+    at = end;
+  }
+  return answers;
+}
+
+std::string hex(std::string_view text) {
+  std::string result;
+  for (const char c : text) result += std::format("{:02x}", static_cast<uint8_t>(c));
+  return result;
+}
+
+// Counts in s0, stores the count, prints its low byte every 256 rounds, and
+// sleeps for 1 ms after 1024.
+Program counting() {
+  Program program;
+  program.li(a0, kData).li(tp, kUart).li(t0, kClint + 0x4000).li(t1, 10'000)({sw(zero, t0, 4), sw(t1, t0, 0)});
+  program.li(t0, 0x80)({csrw(kMie, t0)}).li(a2, 1024);
+  program({addi(s0, s0, 1), sw(s0, a0, 0), i_type(0x13, 7, t2, s0, 0xFF), bne(t2, zero, 8), sb(s0, tp, 0),
+           bne(s0, a2, -20), kWfi, addi(s1, s1, 1), kSelf});
+  return program;
+}
+constexpr uint32_t kLoop = kCode + 0x3C;
+
+struct Reversible {
+  explicit Reversible(const Program& program, History::Limits limits = {})
+      : history(out, limits), system(board(), program.image(), history) {
+    history.start(system);
+  }
+  Recorder out;
+  History history;
+  System system;
+};
+
+}  // namespace
+
+TEST_CASE("a debugger reads and writes registers and memory") {
+  Machine machine(counting());
+  DebugTarget target(machine.system);
+  const std::vector<std::string> answers =
+      talk(target, {"?", "p20", "P8=78563412", "p8", "m80004000,4", "M80004000,2:beef", "m80004000,4", "m40000000,4",
+                    "mc000000,4", "m10000005,1", "X80004001,2:}]}\x03", "m80004000,4", "nonsense", "p999"});
+  CHECK(answers == std::vector<std::string>{"T05thread:1;", "00000080", "OK", "78563412", "00000000", "OK", "beef0000", "E0e",
+                                            "00000000", "60", "OK", "be7d2300", "", "E01"});
+  CHECK(machine.system.now() == 0);
+}
+
+TEST_CASE("a debugger learns the registers from their description") {
+  Machine machine(counting());
+  DebugTarget target(machine.system);
+  const std::vector<std::string> answers = talk(target, {"qXfer:features:read:target.xml:0,3fff", "g"});
+  REQUIRE(answers.size() == 2);
+  CHECK(answers[0].starts_with("l<?xml"));
+  CHECK(answers[0].find("<feature name=\"org.gnu.gdb.riscv.cpu\"><reg name=\"zero\" bitsize=\"32\"") != std::string::npos);
+  size_t digits = 0;
+  for (const Core::Register& reg : machine.system.core().registers()) digits += (reg.bits + 7) / 8 * 2;
+  CHECK(answers[1].size() == digits);
+}
+
+TEST_CASE("breakpoints, watchpoints and steps stop at exact times") {
+  Machine machine(counting());
+  DebugTarget target(machine.system);
+  const std::string loop = std::format("{:x}", kLoop);
+  const std::vector<std::string> answers = talk(
+      target, {"qSupported:swbreak+;hwbreak+", "Z0," + loop + ",4", "vCont;c", "vCont;c:1", "z0," + loop + ",4", "Z2,80004002,1",
+               "vCont;c", "z2,80004002,1", "Z2,80004000,4", "vCont;c", "z2,80004000,4", "qRcmd," + hex("time"), "vCont;s:1",
+               "qRcmd," + hex("time"), "vCont;r" + loop + ",80000054:1", "qRcmd," + hex("run-for 1us"), "D"});
+  REQUIRE(answers.size() == 17);
+  CHECK(answers[2] == "T05swbreak:;thread:1;");
+  CHECK(answers[3] == "T05swbreak:;thread:1;");
+  // Byte 2 is never written on its own: the word store covers it.
+  CHECK(answers[6] == "T05watch:80004002;thread:1;");
+  CHECK(answers[9] == "T05watch:80004000;thread:1;");
+  CHECK(answers[11] == hex("27 ns, cycle 27\n"));
+  CHECK(answers[12] == "T05thread:1;");
+  CHECK(answers[13] == hex("28 ns, cycle 28\n"));
+  CHECK(answers[14] == "T05thread:1;");
+  CHECK(answers[15] == hex("6139 ns, cycle 6139\n"));
+  CHECK(answers[16] == "OK");
+}
+
+TEST_CASE("a debugged run is the run that nobody debugs") {
+  const Program program = counting();
+  Machine alone(program), debugged(program);
+  alone.run(2'000'000);
+  DebugTarget target(debugged.system);
+  std::vector<std::string> packets = {std::format("Z0,{:x},4", kLoop + 16)};  // the output
+  for (int i = 0; i < 4; ++i) packets.insert(packets.end(), {"vCont;c", "vCont;s"});
+  packets.insert(packets.end(), {"vCont;s", "vCont;s", "vCont;s", "vCont;s", "qRcmd," + hex("run-until 2ms")});
+  talk(target, packets);
+  CHECK(debugged.system.now() == 2'000'000);
+  CHECK(debugged.x(s1) == 1);
+  CHECK(alone.out.events == debugged.out.events);
+  CHECK(alone.system.save() == debugged.system.save());
+}
+
+TEST_CASE("firmware that fails stops once to be looked at; one that ends is gone") {
+  const auto ending = [](uint32_t status) {
+    Program program;
+    program.li(a0, 0x10'0000).li(a1, status)({sw(a1, a0, 0), kSelf});
+    return program;
+  };
+  Machine good(ending(0x5555)), bad(ending(0x7'3333));
+  DebugTarget good_target(good.system), bad_target(bad.system);
+  CHECK(talk(good_target, {"vCont;c", "?"}) == std::vector<std::string>{"W00", "W00"});
+  CHECK(talk(bad_target, {"vCont;c", "p20", "vCont;c"}) == std::vector<std::string>{"T06thread:1;", "14000080", "W07"});
+}
+
+TEST_CASE("every instruction can be stepped back, through sleep and output, and the outside sees nothing twice") {
+  Reversible machine(counting());
+  Recorder reference_out;
+  System reference(board(), counting().image(), reference_out);
+  std::vector<std::vector<uint8_t>> states;
+  // The last instructions before the core sleeps, and two after it wakes.
+  while (machine.history.run(4090) == System::Stop::Sent) {
+  }
+  while (machine.system.core().read_register(s1) == 0) {
+    const bool awake = machine.system.core().idle_cycles() == 0;
+    if (awake) states.push_back(machine.system.save());
+    machine.history.run(awake ? machine.system.now() + 1 : machine.system.next_event());
+  }
+  REQUIRE(states.size() > 1000);
+  const std::vector<std::string> events = machine.out.events;
+  const std::vector<uint8_t> last = machine.system.save();
+  const Time end = machine.system.now();
+
+  for (size_t i = 0; i < 40; ++i) {
+    REQUIRE(machine.history.step_back());
+    REQUIRE(machine.system.save() == states[states.size() - 1 - i]);
+  }
+  while (machine.system.now() < end) machine.history.run(end);
+  CHECK(machine.system.save() == last);
+  CHECK(machine.out.events == events);
+}
+
+TEST_CASE("going back finds the last breakpoint, and the beginning") {
+  Reversible machine(counting(), {.interval = 700, .bytes = 2'000'000});  // so that snapshots are dropped
+  while (machine.history.run(1'500'000) != System::Stop::Horizon) {
+  }
+  machine.system.core().set_breakpoint(kLoop, true);
+  for (uint32_t count = 1023; count > 1000; --count) {
+    REQUIRE(machine.history.run_back() == System::Stop::Breakpoint);
+    CHECK(machine.system.core().pc() == kLoop);
+    CHECK(machine.system.core().read_register(s0) == count);
+  }
+  machine.system.core().set_breakpoint(kLoop, false);
+  CHECK(machine.history.run_back() == System::Stop::Horizon);
+  CHECK(machine.system.now() == 0);
+  CHECK(!machine.history.step_back());
+}
+
+TEST_CASE("what arrived is part of the past; a change there starts another future") {
+  Program program;
+  program.li(a0, kUart).li(t0, 3)({sb(t0, a0, 3), lbu(a1, a0, 5), i_type(0x13, 7, a1, a1, 1), beq(a1, zero, -8), lbu(a2, a0, 0),
+                                   add(s0, s0, a2), beq(zero, zero, -20)});
+  Reversible machine(program);
+  machine.history.run(1000);
+  machine.history.receive("uart0", {40});
+  machine.history.run(2000);
+  machine.history.receive("uart0", {2});
+  machine.history.run(100'000);
+  const auto sum = [&] { return machine.system.core().read_register(s0); };
+  CHECK(sum() == 42);
+  const std::vector<uint8_t> after = machine.system.save();
+
+  machine.system.core().set_watchpoint(kUart, 1, Core::Watch::Read, true);
+  CHECK(machine.history.run_back() == System::Stop::Breakpoint);
+  CHECK(sum() == 40);
+  machine.system.core().set_watchpoint(kUart, 1, Core::Watch::Read, false);
+  while (machine.system.now() < 100'000) machine.history.run(100'000);
+  CHECK(machine.system.save() == after);
+
+  machine.system.core().set_watchpoint(kUart, 1, Core::Watch::Read, true);
+  CHECK(machine.history.run_back() == System::Stop::Breakpoint);
+  machine.system.core().set_watchpoint(kUart, 1, Core::Watch::Read, false);
+  machine.system.core().write_register(s0, 100);
+  machine.history.changed();
+  const Time changed_at = machine.system.now();
+  machine.history.run(changed_at + 20);
+  CHECK(sum() == 102);
+  while (machine.system.now() > changed_at) REQUIRE(machine.history.step_back());
+  CHECK(sum() == 100);
+}
+
+TEST_CASE("the server listens on this computer, on a port of its own") {
+  const GdbServer first(0), second(0);
+  CHECK(first.port() != 0);
+  CHECK(first.port() != second.port());
+  CHECK_THROWS_AS(GdbServer(first.port()), std::system_error);
+}

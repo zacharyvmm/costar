@@ -16,6 +16,7 @@ class InstructionObserver {
  public:
   // The instruction at `pc` was executed, and `next` comes after it: the one
   // behind it, a branch's target, or the handler of the exception it raised.
+  // The core's cycles() count it already.
   virtual void executed(uint32_t pc, uint32_t next) = 0;
 
  protected:
