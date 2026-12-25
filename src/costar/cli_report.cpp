@@ -31,12 +31,6 @@ std::string read_file(const fs::path& file) {
   return text;
 }
 
-void write_file(const fs::path& file, const std::string& content) {
-  Output out(file);
-  out.append(content);
-  out.commit();
-}
-
 // `text`, each line indented by `indent`.
 std::string indented(std::string_view text, std::string_view indent) {
   std::string out;
@@ -82,65 +76,11 @@ std::vector<std::string> stack_failures(const Scenario& scenario, const std::vec
   return out;
 }
 
-// One <testsuite> for the run, a <testcase> per scenario.
-std::string junit_xml(const std::vector<Result>& results, double seconds) {
-  const auto count = [&](Result::Status status) {
-    return std::ranges::count(results, status, &Result::status);
-  };
-  std::string xml = std::format(
-      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-      "<testsuites name=\"costar\" tests=\"{0}\" failures=\"{1}\" skipped=\"{2}\" time=\"{3:.3f}\">\n"
-      "  <testsuite name=\"costar test\" tests=\"{0}\" failures=\"{1}\" errors=\"0\" skipped=\"{2}\" time=\"{3:.3f}\">\n",
-      results.size(), count(Result::Status::Fail), count(Result::Status::Skip), seconds);
-  for (const Result& r : results) {
-    const std::string directory = r.file.parent_path().string();
-    xml += std::format("    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" time=\"{:.3f}\"",
-                       xml_escaped(directory.empty() ? "." : directory, true), xml_escaped(r.name, true),
-                       xml_escaped(r.file.string(), true), r.seconds);
-    switch (r.status) {
-      case Result::Status::Pass: xml += "/>\n"; break;
-      case Result::Status::Skip:
-        xml += std::format(">\n      <skipped message=\"{}\"/>\n    </testcase>\n",
-                           xml_escaped(r.problems.empty() ? "" : r.problems.front(), true));
-        break;
-      case Result::Status::Fail: {
-        std::string body;
-        for (const std::string& problem : r.problems) body += problem + '\n';
-        xml += std::format(">\n      <failure message=\"{}\">{}</failure>\n    </testcase>\n",
-                           xml_escaped(r.headline, true), xml_escaped(body, false));
-        break;
-      }
-    }
-  }
-  xml += "  </testsuite>\n</testsuites>\n";
-  return xml;
-}
-
 // Characters safe in a directory name; the rest become '_'.
 std::string file_name(std::string_view name) {
   std::string out;
   for (const char c : name) out += std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '.' ? c : '_';
   return out.empty() || out == "." || out == ".." ? "_" + out : out;
-}
-
-// A scenario's directory under --artifacts: its name, made safe and cut to
-// kArtifactNameMax characters (a file name has at most 255 bytes), then a
-// hash of its file's canonical path and its whole name.  Scenarios whose
-// names look alike once made safe or cut ("a/b", "a?b"), or share a name in
-// different files, never share a directory, so neither removes the other's
-// artifacts (in one run, or in ctest processes running side by side).
-constexpr size_t kArtifactNameMax = 64;
-
-fs::path artifact_dir(const fs::path& root, const Scenario& scenario) {
-  std::error_code error;
-  fs::path canonical = fs::weakly_canonical(fs::absolute(scenario.file), error);
-  if (error) canonical = fs::absolute(scenario.file);
-  uint64_t hash = 0xcbf29ce484222325;  // FNV-1a
-  for (const std::string& part : {canonical.string(), std::string(1, '\0'), scenario.name}) {
-    for (const char c : part) hash = (hash ^ static_cast<unsigned char>(c)) * 0x100000001b3;
-  }
-  return root / std::format("{}-{:012x}", file_name(scenario.name).substr(0, kArtifactNameMax),
-                            hash & 0xffff'ffff'ffff);
 }
 
 }  // namespace
@@ -168,15 +108,10 @@ std::string stack_report(const Scenario& scenario, uint32_t machine, const Threa
   return out;
 }
 
-GoldenCheck check_golden(const Scenario& scenario, const Trace& trace, bool update, bool full_diff) {
+GoldenCheck check_golden(const Scenario& scenario, const Trace& trace, bool full_diff) {
   GoldenCheck check;
   if (!scenario.expected_trace) return check;
   const std::string& actual = check.actual.emplace(trace.format(scenario.golden_filter));
-  if (update) {
-    write_file(*scenario.expected_trace, actual);
-    check.updated = true;
-    return check;
-  }
   std::string expected;
   try {
     expected = read_file(*scenario.expected_trace);
@@ -196,6 +131,12 @@ GoldenCheck check_golden(const Scenario& scenario, const Trace& trace, bool upda
 }
 
 // ── Writing ───────────────────────────────────────────────────────────
+
+void write_file(const fs::path& file, const std::string& content) {
+  Output out(file);
+  out.append(content);
+  out.commit();
+}
 
 void say(int fd, std::string_view text) noexcept {
   for (size_t done = 0; done < text.size();) {
@@ -221,12 +162,6 @@ Output::~Output() {
   close(fd_);
   std::error_code error;
   fs::remove(temporary_, error);
-}
-
-void Output::append(std::string_view text) {
-  const std::lock_guard lock(mutex_);
-  buffer_ += text;
-  if (buffer_.size() >= kBlock) flush();
 }
 
 void Output::sync() {
@@ -287,7 +222,7 @@ void TraceOutputs::record(const TraceRecord& r) {
   if (!filter_.keeps(r)) return;
   if (trace_) {
     switch (format_) {
-      case TraceFormat::Text: trace_->append(format(r) + '\n'); break;
+      case TraceFormat::Text: trace_->append_with([&](std::string& out) { lines_.add(r, out); }); break;
       case TraceFormat::JsonLines: trace_->append(format_json(r, names_.at(r.machine)) + '\n'); break;
       case TraceFormat::Console:
         if (r.label != "log" || !r.text) break;
@@ -315,8 +250,29 @@ void TraceOutputs::sync() {
   if (perfetto_file_) perfetto_file_->sync();
 }
 
-Artifacts::Artifacts(const fs::path& root, const Scenario& scenario, bool keep_passing)
-    : dir_(artifact_dir(root, scenario)),
+// The scenario's name, made safe and cut to kArtifactNameMax characters (a
+// file name has at most 255 bytes), then a hash of its file's canonical path
+// and its whole name.  Scenarios whose names look alike once made safe or cut
+// ("a/b", "a?b"), or share a name in different files, never share a directory,
+// so neither removes the other's artifacts (in one run, or in ctest processes
+// running side by side).
+fs::path artifact_dir(const fs::path& root, const Scenario& scenario) {
+  constexpr size_t kArtifactNameMax = 64;
+  std::error_code error;
+  fs::path canonical = fs::weakly_canonical(fs::absolute(scenario.file), error);
+  if (error) canonical = fs::absolute(scenario.file);
+  uint64_t hash = 0xcbf29ce484222325;  // FNV-1a
+  for (const std::string& part : {canonical.string(), std::string(1, '\0'), scenario.name}) {
+    for (const char c : part) hash = (hash ^ static_cast<unsigned char>(c)) * 0x100000001b3;
+  }
+  return root / std::format("{}-{:012x}", file_name(scenario.name).substr(0, kArtifactNameMax),
+                            hash & 0xffff'ffff'ffff);
+}
+
+Artifacts::Artifacts(fs::path dir, const Scenario& scenario, bool keep_passing)
+    : dir_(std::move(dir)),
+      scenario_(scenario.name),
+      file_(scenario.file.string()),
       keep_passing_(keep_passing),
       names_(machine_names(scenario)),
       perfetto_format_(scenario.name, names_) {
@@ -341,7 +297,7 @@ Artifacts::~Artifacts() {
 void Artifacts::record(const TraceRecord& r) {
   const std::lock_guard lock(mutex_);
   ++records_;
-  trace_->append(format(r) + '\n');
+  trace_->append_with([&](std::string& out) { lines_.add(r, out); });
   perfetto_->append(perfetto_format_.event(r));
   if (r.label == "log" && r.text) {
     std::unique_ptr<Output>& console = consoles_[r.machine];
@@ -350,90 +306,71 @@ void Artifacts::record(const TraceRecord& r) {
   }
 }
 
-void Artifacts::finish(bool failed, const std::string& summary, const std::optional<std::string>& actual,
-                       const std::string& diff) {
+void Artifacts::finish(const std::vector<std::string>& problems, const Run& run, const GoldenCheck& golden) {
   const std::lock_guard lock(mutex_);
+  const bool failed = !problems.empty();
   if (!failed && !keep_passing_) return;
-  commit(summary);
-  if (actual) write_file(dir_ / "actual.trace", *actual);
-  if (!diff.empty()) write_file(dir_ / "diff.txt", diff);
+  commit(failed ? "FAIL" : "PASS", problems,
+         std::format("virtual time: {} ns\nrecords: {} (trace.txt)\n", run.end, run.trace.records().size()));
+  if (golden.actual) write_file(dir_ / "actual.trace", *golden.actual);
+  if (!golden.full_diff.empty()) write_file(dir_ / "diff.txt", golden.full_diff);
 }
 
-void Artifacts::abandon(const std::string& summary) noexcept {
+void Artifacts::abandon(std::string_view result, const std::vector<std::string>& problems) noexcept {
   const std::lock_guard lock(mutex_);
   try {
-    commit(summary + std::format("records so far: {} (trace.txt)\n", records_));
+    commit(result, problems, std::format("records so far: {} (trace.txt)\n", records_));
   } catch (...) {
     // Leave what could be written.
   }
 }
 
-void Artifacts::commit(const std::string& summary) {
+void Artifacts::commit(std::string_view result, const std::vector<std::string>& problems, const std::string& more) {
   committed_ = true;
   perfetto_->append(PerfettoTrace::end());
   trace_->try_commit();
   perfetto_->try_commit();
   for (auto& [machine, console] : consoles_) console->try_commit();
-  Output out(dir_ / "summary.txt");
-  out.append(summary);
-  out.try_commit();
+  Output summary(dir_ / "summary.txt");
+  summary.append(std::format("scenario: {}\nfile: {}\nresult: {}\n", scenario_, file_, result));
+  for (const std::string& problem : problems) summary.append(indented(problem, "  ").replace(0, 2, "- "));
+  summary.append(more);
+  summary.try_commit();
 }
 
-std::string summary_text(const Scenario& scenario, const fs::path& file, std::string_view result,
-                         const std::vector<std::string>& problems) {
-  std::string out = std::format("scenario: {}\nfile: {}\nresult: {}\n", scenario.name, file.string(), result);
-  for (const std::string& problem : problems) out += indented(problem, "  ").replace(0, 2, "- ");
-  return out;
-}
+// ── JUnit ─────────────────────────────────────────────────────────────
 
-void Report::add(Result result) {
-  const std::lock_guard lock(mutex_);
-  results_.push_back(std::move(result));
-}
-
-size_t Report::count(Result::Status status) {
-  const std::lock_guard lock(mutex_);
-  return std::ranges::count(results_, status, &Result::status);
-}
-
-Report::Running::Running(Report& report, const Scenario& scenario, const fs::path& file, Artifacts* artifacts)
-    : report_(report) {
-  const std::lock_guard lock(report_.mutex_);
-  report_.running_ = {&scenario, file, artifacts};
-  report_.started_ = Clock::now();
-}
-
-Report::Running::~Running() {
-  const std::lock_guard lock(report_.mutex_);
-  report_.running_ = {};
-}
-
-void Report::write() {
-  const std::lock_guard lock(mutex_);
-  if (junit_) write_file(*junit_, junit_xml(results_, seconds_since(begun_)));
-}
-
-void Report::time_out(const std::string& message) noexcept {
-  const std::lock_guard lock(mutex_);
-  if (running_.scenario == nullptr) return;
-  try {
-    const Scenario& scenario = *running_.scenario;
-    if (running_.artifacts) {
-      running_.artifacts->abandon(summary_text(scenario, running_.file, "TIMEOUT", {message}));
+std::string junit_xml(const std::vector<Result>& results, double seconds) {
+  const auto count = [&](Result::Status status) {
+    return std::ranges::count(results, status, &Result::status);
+  };
+  std::string xml = std::format(
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      "<testsuites name=\"costar\" tests=\"{0}\" failures=\"{1}\" skipped=\"{2}\" time=\"{3:.3f}\">\n"
+      "  <testsuite name=\"costar test\" tests=\"{0}\" failures=\"{1}\" errors=\"0\" skipped=\"{2}\" time=\"{3:.3f}\">\n",
+      results.size(), count(Result::Status::Fail), count(Result::Status::Skip), seconds);
+  for (const Result& r : results) {
+    const std::string directory = r.file.parent_path().string();
+    xml += std::format("    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" time=\"{:.3f}\"",
+                       xml_escaped(directory.empty() ? "." : directory, true), xml_escaped(r.name, true),
+                       xml_escaped(r.file.string(), true), r.seconds);
+    switch (r.status) {
+      case Result::Status::Pass: xml += "/>\n"; break;
+      case Result::Status::Skip:
+        xml += std::format(">\n      <skipped message=\"{}\"/>\n    </testcase>\n",
+                           xml_escaped(r.problems.empty() ? "" : r.problems.front(), true));
+        break;
+      case Result::Status::Fail: {
+        std::string body;
+        for (const std::string& problem : r.problems) body += problem + '\n';
+        xml += std::format(">\n      <failure message=\"{}\">{}</failure>\n    </testcase>\n",
+                           xml_escaped(r.headline, true), xml_escaped(body, false));
+        break;
+      }
     }
-    if (!junit_) return;
-    results_.push_back({.name = scenario.name,
-                        .file = running_.file,
-                        .status = Result::Status::Fail,
-                        .problems = {message},
-                        .headline = message,
-                        .seconds = seconds_since(started_)});
-    Output out(*junit_);
-    out.append(junit_xml(results_, seconds_since(begun_)));
-    out.try_commit();
-  } catch (...) {
-    // The process is about to end: keep what was written.
   }
+  xml += "  </testsuite>\n</testsuites>\n";
+  return xml;
 }
 
 }  // namespace costar::cli

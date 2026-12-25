@@ -23,6 +23,12 @@ if(CONFIG)
   list(APPEND CONSUMER_ARGS_LIST -DCMAKE_BUILD_TYPE=${CONFIG})  # single-config generators
 endif()
 run(${CMAKE_COMMAND} --install ${BUILD} --prefix ${DIR}/prefix ${config})
+foreach(name LICENSE THIRD_PARTY_LICENSES.md)
+  file(GLOB installed ${DIR}/prefix/share/doc/*/${name})
+  if(NOT installed)
+    message(FATAL_ERROR "${name} is not installed")
+  endif()
+endforeach()
 # Through the environment: a list can't be one execute_process() argument.
 string(REPLACE "|" ":" prefix_path "${DIR}/prefix|${PREFIX_PATH}")
 string(REPLACE "|" ";" consumer_args "${CONSUMER_ARGS}")

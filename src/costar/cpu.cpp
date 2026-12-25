@@ -1,9 +1,9 @@
 #include "costar/cpu.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <utility>
 
@@ -66,12 +66,21 @@ constexpr uint64_t kPaint = 0x6b617473'6b617473;  // "stakstak"
   }
 }
 
-[[gnu::no_sanitize("address")]] bool painted(const char* from, const char* to) {
-  for (auto* word = reinterpret_cast<const volatile uint64_t*>(from);
-       word < reinterpret_cast<const volatile uint64_t*>(to); ++word) {
-    if (*word != kPaint) return false;
+// The painted words just past a thread's limit that must stay painted.
+constexpr size_t kCanary = 512;
+
+// Looked at whenever firmware leaves its stack: a loop of known length,
+// without an early exit, that compiles to a few vector instructions.
+[[gnu::no_sanitize("address")]] bool canary_intact(const char* canary) {
+  const auto* words = reinterpret_cast<const uint64_t*>(canary);
+  uint64_t a = 0, b = 0, c = 0, d = 0;
+  for (size_t i = 0; i < kCanary / sizeof(uint64_t); i += 8) {
+    a |= (words[i] ^ kPaint) | (words[i + 4] ^ kPaint);
+    b |= (words[i + 1] ^ kPaint) | (words[i + 5] ^ kPaint);
+    c |= (words[i + 2] ^ kPaint) | (words[i + 6] ^ kPaint);
+    d |= (words[i + 3] ^ kPaint) | (words[i + 7] ^ kPaint);
   }
-  return true;
+  return (a | b | c | d) == 0;
 }
 
 // The lowest bytes of a thread stack belong to its RTOS, not to its frames.
@@ -123,13 +132,18 @@ namespace costar {
 namespace {
 // RTOS stacks are sized for the target; host code (libc, tracing) needs more.
 constexpr size_t kMinHostStack = 64 * 1024;
-// The painted words just past a thread's limit that must stay painted.
-constexpr size_t kCanary = 512;
 // Passed to a suspended thread to make it switch away for good (retire()).
 int kRetire;
+
+// A port that names a line there isn't has a bug that would corrupt the CPU.
+void check_irq(unsigned irq) {
+  if (irq < COSTAR_IRQ_LINES) return;
+  std::fprintf(stderr, "costar: firmware used IRQ line %u; there are %d\n", irq, COSTAR_IRQ_LINES);
+  std::abort();
+}
 }  // namespace
 
-Cpu::Cpu(const Time& now) : now_(now) { timers_.fill(kNever); }
+Cpu::Cpu(const Time& now) : now_(now) {}
 
 Cpu::~Cpu() { retire_all(); }
 
@@ -150,10 +164,10 @@ void Cpu::power_off() {
   request_ = {Request::Exit};
   state_ = State::Exited;
   busy_until_ = 0;
-  pending_irqs_ = 0;
+  pending_irqs_ = {};
   irqs_enabled_ = true;
   in_isr_ = false;
-  timers_.fill(kNever);
+  timers_.cancel_all();
   isr_ = nullptr;
   switch_context_ = nullptr;
 }
@@ -182,7 +196,7 @@ Cpu::State Cpu::run() {
       case Request::Halt: state_ = State::Halted; break;
       case Request::Poll:
         state_ = State::Busy;
-        busy_until_ = now_ + request_.cost;
+        busy_until_ = time_add(now_, request_.cost);
         break;
       case Request::Exit: state_ = State::Exited; break;
     }
@@ -192,29 +206,30 @@ Cpu::State Cpu::run() {
 }
 
 void Cpu::advance_to(Time now) {
-  for (unsigned irq = 0; irq < COSTAR_IRQ_LINES; ++irq) {
-    if (timers_[irq] <= now) {
-      timers_[irq] = kNever;
-      pending_irqs_ |= uint64_t{1} << irq;
-    }
-  }
-  const bool interrupted = state_ == State::Halted && pending_irqs_ != 0;
-  const bool done_busy = state_ == State::Busy && busy_until_ <= now;
-  if (interrupted || done_busy) state_ = State::Awake;
+  timers_.expire(now, pending_irqs_);
+  if (state_ == State::Busy && busy_until_ <= now) state_ = State::Awake;
+  wake_for_interrupts();
 }
 
 void Cpu::raise_irq(unsigned irq) {
-  if (irq >= COSTAR_IRQ_LINES) std::abort();
-  pending_irqs_ |= uint64_t{1} << irq;
-  if (state_ == State::Halted) state_ = State::Awake;
+  check_irq(irq);
+  pending_irqs_.add(irq);
+  wake_for_interrupts();
+}
+
+// A pending IRQ wakes a halted CPU even if it is masked (WFI), and a busy one
+// only if it can be delivered.
+void Cpu::wake_for_interrupts() {
+  if (pending_irqs_.empty()) return;
+  if (state_ == State::Halted || (state_ == State::Busy && interruptible())) state_ = State::Awake;
 }
 
 Time Cpu::next_event() const {
   switch (state_) {
     case State::Awake: return now_;
     case State::Exited: return kNever;
-    case State::Busy: return std::min(busy_until_, *std::ranges::min_element(timers_));
-    case State::Halted: return *std::ranges::min_element(timers_);
+    case State::Busy: return std::min(busy_until_, timers_.next());
+    case State::Halted: return timers_.next();
   }
   return kNever;
 }
@@ -235,14 +250,20 @@ void Cpu::init(costar_isr_fn isr, void (*switch_context)()) {
 }
 
 void Cpu::halt() {
-  if (pending_irqs_ == 0) yield({Request::Halt});
+  if (pending_irqs_.empty()) yield({Request::Halt});
   deliver_interrupts();
 }
 
 void Cpu::poll(Time cost) {
   if (!in_run_) return;  // on the host thread (an image's constructor or destructor)
-  yield({Request::Poll, nullptr, cost});
   deliver_interrupts();
+  Time left = cost;
+  do {
+    const Time from = now_;
+    yield({Request::Poll, nullptr, left});
+    left -= now_ - from;
+    deliver_interrupts();  // an ISR's own time, and other threads', isn't this one's work
+  } while (left > 0);
 }
 
 void Cpu::stop() {
@@ -261,9 +282,16 @@ void Cpu::irq_unlock(unsigned key) {
   deliver_interrupts();
 }
 
+void Cpu::irq_pend(unsigned irq) {
+  check_irq(irq);
+  if (!in_run_) return;  // on the host thread (an image's destructor)
+  pending_irqs_.add(irq);
+  deliver_interrupts();
+}
+
 void Cpu::timer_set(unsigned irq, Time at) {
-  if (irq >= COSTAR_IRQ_LINES) std::abort();
-  timers_[irq] = at;
+  check_irq(irq);
+  timers_.set(irq, at);
 }
 
 costar_thread Cpu::thread_new(void (*entry)(void*), void* arg, size_t stack_hint) {
@@ -355,7 +383,7 @@ size_t Cpu::limit_for(const costar_thread_s* thread, size_t declared) const {
 void Cpu::check_canary(costar_thread thread) {
   if (thread->limit == 0 || thread->overran || overrun_) return;
   const char* canary = thread->top() - thread->limit;
-  if (painted(canary - kCanary, canary)) return;
+  if (canary_intact(canary - kCanary)) return;
   thread->overran = true;
   overrun_ = stack_of(*thread);
 }
@@ -445,16 +473,12 @@ void Cpu::retire_all() {
 // An interrupt point: run the ISR for every pending IRQ, then let the port
 // switch threads if any ISR asked for it.
 void Cpu::deliver_interrupts() {
-  if (!irqs_enabled_ || in_isr_ || pending_irqs_ == 0 || isr_ == nullptr) return;
+  if (pending_irqs_.empty() || !interruptible()) return;
 
   in_isr_ = true;
   irqs_enabled_ = false;
   bool switch_needed = false;
-  while (pending_irqs_ != 0) {
-    const unsigned irq = std::countr_zero(pending_irqs_);
-    pending_irqs_ &= pending_irqs_ - 1;
-    switch_needed |= isr_(irq) != 0;
-  }
+  while (!pending_irqs_.empty()) switch_needed |= isr_(pending_irqs_.take_lowest()) != 0;
   irqs_enabled_ = true;
   in_isr_ = false;
 

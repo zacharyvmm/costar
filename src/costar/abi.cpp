@@ -24,6 +24,7 @@ const costar_host kHost = {
     .cpu_stop = [](void* m, int status) { on(m).stop(status); },
     .irq_lock = [](void* m) { return cpu(m).irq_lock(); },
     .irq_unlock = [](void* m, unsigned key) { cpu(m).irq_unlock(key); },
+    .irq_pend = [](void* m, unsigned irq) { cpu(m).irq_pend(irq); },
     .timer_set = [](void* m, unsigned irq, costar_time at) { cpu(m).timer_set(irq, at); },
     .thread_new = [](void* m, void (*entry)(void*), void* arg,
                      size_t stack_hint) { return cpu(m).thread_new(entry, arg, stack_hint); },

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -11,6 +10,7 @@
 #include <boost/context/detail/fcontext.hpp>
 
 #include "costar.h"
+#include "costar/irq.hpp"
 #include "costar/time.hpp"
 
 namespace costar {
@@ -61,9 +61,10 @@ class Cpu {
   // Run firmware until the CPU stops being awake.
   State run();
 
-  // Raise the IRQs whose timers are due and end a finished busy period.
+  // Raise the IRQs whose timers are due, and end a busy period that is over.
   void advance_to(Time now);
-  // A device raises an interrupt line; wakes a halted CPU.
+  // A device raises an interrupt line: wakes a halted CPU, and interrupts a
+  // busy one unless its interrupts are masked.
   void raise_irq(unsigned irq);
 
   State state() const { return state_; }
@@ -112,10 +113,16 @@ class Cpu {
   bool break_in_call(std::string why);
   void init(costar_isr_fn isr, void (*switch_context)());
   void halt();
+  // Busy for `cost`.  Interrupts that become due meanwhile are delivered at
+  // their time, unless masked, and the rest of the busy time follows once
+  // this thread runs again.
   void poll(Time cost);
   [[noreturn]] void stop();
   unsigned irq_lock();
   void irq_unlock(unsigned key);
+  // Software raises an interrupt line: delivered at once, or when interrupts
+  // are next enabled if they are masked or an ISR is running.
+  void irq_pend(unsigned irq);
   void timer_set(unsigned irq, Time at);
   costar_thread thread_new(void (*entry)(void*), void* arg, size_t stack_hint);
   void thread_switch(costar_thread next);
@@ -142,6 +149,9 @@ class Cpu {
   void retire(costar_thread thread);
   void retire_all();
   [[noreturn, gnu::noinline]] void retired(boost::context::detail::fcontext_t to);
+  // Whether an IRQ raised now would be delivered at once.
+  bool interruptible() const { return irqs_enabled_ && !in_isr_ && isr_ != nullptr; }
+  void wake_for_interrupts();
   void deliver_interrupts();
   // The bytes `thread` may use for a declared stack of `declared` bytes
   // (0: unchecked).
@@ -170,10 +180,10 @@ class Cpu {
   size_t retirer_stack_size_ = 0;
   Request request_{Request::Exit};
 
-  uint64_t pending_irqs_ = 0;
+  IrqSet pending_irqs_;
   bool irqs_enabled_ = true;
   bool in_isr_ = false;
-  std::array<Time, COSTAR_IRQ_LINES> timers_;
+  IrqTimers timers_;
   costar_isr_fn isr_ = nullptr;
   void (*switch_context_)() = nullptr;
 };

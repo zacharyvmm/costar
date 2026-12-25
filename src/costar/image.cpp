@@ -39,7 +39,13 @@ std::filesystem::path private_copy(const std::filesystem::path& file) {
   const int fd = mkstemps(path.data(), 3);
   if (fd < 0) throw std::runtime_error("cannot create a temporary copy of " + file.string());
   close(fd);
-  std::filesystem::copy_file(file, path, std::filesystem::copy_options::overwrite_existing);
+  try {
+    std::filesystem::copy_file(file, path, std::filesystem::copy_options::overwrite_existing);
+  } catch (...) {
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    throw;
+  }
   return path;
 }
 

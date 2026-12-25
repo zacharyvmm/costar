@@ -17,11 +17,11 @@ stop just before it goes wrong" a reliable workflow.
 ## Build for debugging
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug   # -g -O0 for the engine and FreeRTOS images
-cmake --build build -j
+cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug   # -g -O0 for the engine and FreeRTOS images
+cmake --build build-debug -j
 ```
 
-Without a debug build you still get function names in backtraces (from the
+A plain build is optimized (`-O2`). Without a debug build you still get function names in backtraces (from the
 symbol tables), but no line numbers or variables. Zephyr images always have
 debug information: Zephyr builds with `-g`. The extension works in any
 build, because costar always compiles the engine types it reads with
@@ -70,7 +70,9 @@ have had anyway. Both options stop with `SIGTRAP`, and only when a debugger
 is attached. Without one, `costar run` prints `costar: break ... (no
 debugger attached: carrying on)` and goes on, which is a quick way to check
 that a break triggers where you expect. They are options of `costar run`
-only. Don't combine them with `--timeout-s`, which keeps counting while you
+only. (`costar test` can be debugged too: it notices the debugger and runs
+its scenarios in the process you are debugging, one by one and without a
+time limit.) Don't combine them with `--timeout-s`, which keeps counting while you
 sit at a breakpoint.
 
 Breakpoints by function name work before the image is loaded: GDB makes

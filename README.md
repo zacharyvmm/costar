@@ -25,6 +25,9 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
+This gives an optimized build of costar and of the firmware images it builds.
+Pass `-DCMAKE_BUILD_TYPE=Debug` to debug firmware or costar.
+
 You need a C/C++20 toolchain and CMake ≥ 3.28. Boost.Context comes from the
 system if it's installed; otherwise CMake fetches it.
 
@@ -54,8 +57,14 @@ between them, timed inputs, and plants. See
 ```bash
 build/costar run tests/scenarios/link_nodes.toml --images build/firmware
 build/costar test tests/scenarios --images build/firmware            # check goldens and expectations
+build/costar test tests/scenarios --images build/firmware -j 8       # eight at a time
 build/costar test tests/scenarios --images build/firmware --update   # re-bless the goldens
 ```
+
+`costar test` runs each scenario in its own process. Firmware that crashes
+or hangs fails its own scenario, with the signal's name or `timed out`, and
+the rest still run. The output is the same, in the same order, whatever `-j`
+is.
 
 `run` can narrow and reshape its trace:
 
@@ -100,9 +109,9 @@ Zephyr's `ti,tmp112` and `atmel,at24` drivers read a temperature and log it
 to an EEPROM, and [`spi.toml`](tests/scenarios/zephyr/spi.toml), where its
 `jedec,spi-nor` driver erases, programs and reads a flash.
 
-In CI, register scenarios as tests, one per scenario. Each one is its own
-process, so `ctest -j` runs them in parallel and a crash in one doesn't take
-the rest down. `ctest --output-junit` writes a report:
+In CI, use `costar test -j` as above, or register scenarios with CTest, one
+test per scenario, so `ctest -j` runs them in parallel and `ctest
+--output-junit` writes a report:
 
 ```cmake
 include(path/to/costar/cmake/CostarScenarios.cmake)  # costar's own build includes it
@@ -115,7 +124,7 @@ costar_add_scenario_tests(scenarios
 
 With `ARTIFACTS` (`costar test --artifacts DIR`), each failing scenario
 leaves `DIR/<scenario>-<hash>/` behind (the hash tells apart scenarios
-whose names look alike), even if it timed out. Upload it from CI
+whose names look alike), even if it timed out or crashed. Upload it from CI
 when tests fail:
 - the whole trace, as text and for Perfetto;
 - each machine's console text;
@@ -124,7 +133,7 @@ when tests fail:
 
 `costar test --junit FILE` writes a JUnit report of its own, with each
 failure's reason (a golden diff's first hunk, a failed expectation, a
-timeout).
+timeout, a crash).
 
 A golden trace can cover only what matters, so unrelated timing changes
 don't churn it: `trace_machines`, `trace_labels` and `trace_exclude_labels`
@@ -137,6 +146,10 @@ Firmware that never lets time pass can't hang CI:
   thread-switching loop) is stopped as **stalled**, and the run fails.
 - `--timeout-s N` gives each scenario a wall-clock budget, for loops that make
   no calls at all.
+
+`rand()`, `time()` and other libc functions with hidden state are each
+machine's own and restart when it boots, so a run always repeats
+([ARCHITECTURE.md §4](docs/ARCHITECTURE.md#4-firmware-images-and-multiple-machines)).
 
 Firmware that overruns a thread's stack fails the run too. Threads run on
 big host stacks, so costar checks each one against the size its RTOS gave it,
@@ -470,3 +483,9 @@ The same image works as a dev container for your project:
 `costar` is on the `PATH`.
 
 [`docs/RELEASING.md`](docs/RELEASING.md) is how a release is made.
+
+## License
+
+costar is under the [MIT licence](LICENSE).
+[`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) lists the software it
+uses: FreeRTOS, Boost.Context, toml++ and doctest.

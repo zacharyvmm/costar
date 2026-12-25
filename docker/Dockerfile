@@ -31,7 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN git clone --depth 1 --branch ${ZEPHYR_VERSION} https://github.com/zephyrproject-rtos/zephyr.git /opt/zephyr \
     && python3 -m venv /opt/zephyr-venv \
     && /opt/zephyr-venv/bin/pip install --no-cache-dir -r /opt/zephyr/scripts/requirements-base.txt \
-         natsort ply junitparser grpcio grpcio-tools pytest
+         natsort ply junitparser "setuptools>=77" grpcio grpcio-tools pytest
 # Zephyr caches compiler checks in ~/.cache/zephyr, or in $ZEPHYR_BASE/.cache
 # if there is no writable home (docker run --user): any user may write there.
 RUN mkdir -m 1777 /opt/zephyr/.cache

@@ -175,6 +175,19 @@ TEST_CASE("probe: an IRQ held off by a critical section runs at unmask and preem
                                   });
 }
 
+TEST_CASE("probe: an IRQ during busy time preempts it, and the rest follows") {
+  Probe probe(7);
+  probe.world.at(microseconds(1500), [&] { probe.machine.set_register("irq", 0, 1); });
+  probe.world.run_until(milliseconds(10));
+  CHECK(probe.firmware_trace() == std::vector<TraceRecord>{
+                                      {microseconds(1500), 0, "high_woken_us", 1500},
+                                      {milliseconds(6), 0, "busy_done_us", 6000},
+                                      {milliseconds(6), 0, "pended_us", 6000},
+                                      {milliseconds(6), 0, "high_woken_us", 6000},
+                                      {milliseconds(7), 0, "busy_after_us", 7000},
+                                  });
+}
+
 TEST_CASE("probe: a periodic timer interrupt between ticks wakes its task on time") {
   Probe probe(3);
   probe.world.run_until(milliseconds(30));

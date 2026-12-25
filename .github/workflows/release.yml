@@ -55,7 +55,7 @@ jobs:
           git clone --depth 1 --branch v4.5.0 https://github.com/zephyrproject-rtos/zephyr.git "$RUNNER_TEMP/zephyr"
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install -r "$RUNNER_TEMP/zephyr/scripts/requirements-base.txt"
-          "$RUNNER_TEMP/venv/bin/pip" install grpcio grpcio-tools pytest natsort ply junitparser build
+          "$RUNNER_TEMP/venv/bin/pip" install "setuptools>=77" grpcio grpcio-tools pytest natsort ply junitparser build
 
       - name: Configure
         run: >

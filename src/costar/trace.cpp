@@ -7,6 +7,78 @@
 
 namespace costar {
 
+// Appends short pieces to a string through a buffer, which takes far less time
+// than as many appends.  What is left goes out at the end of its scope.
+class TextWriter {
+ public:
+  explicit TextWriter(std::string& out) : out_(out) {}
+  ~TextWriter() { flush(); }
+  TextWriter(const TextWriter&) = delete;
+  TextWriter& operator=(const TextWriter&) = delete;
+
+  void add(std::string_view text) {
+    if (text.size() > room()) flush();
+    if (text.size() > room()) {
+      out_ += text;
+      return;
+    }
+    end_ = std::copy(text.begin(), text.end(), end_);
+  }
+  void add(char c) {
+    if (room() == 0) flush();
+    *end_++ = c;
+  }
+  void add(uint64_t number) {
+    constexpr size_t kDigits = 20;  // in the largest
+    if (kDigits > room()) flush();
+    if (number < 10) {
+      *end_++ = static_cast<char>('0' + number);
+      return;
+    }
+    end_ = std::to_chars(end_, end_ + kDigits, number).ptr;
+  }
+
+ private:
+  size_t room() const { return static_cast<size_t>(buffer_ + sizeof(buffer_) - end_); }
+  void flush() {
+    out_.append(buffer_, static_cast<size_t>(end_ - buffer_));
+    end_ = buffer_;
+  }
+
+  std::string& out_;
+  char buffer_[256];
+  char* end_ = buffer_;
+};
+
+void TraceText::write(TextWriter& out) const {
+  out.add(text_);
+  if (kind_ != Kind::Register) return;
+  out.add('[');
+  out.add(uint64_t{reg_});
+  out.add("]=");
+  out.add(uint64_t{value_});
+}
+
+std::string TraceText::operator*() const {
+  if (kind_ != Kind::Register) return text_;
+  std::string out;
+  {
+    TextWriter writer(out);
+    write(writer);
+  }
+  return out;
+}
+
+bool TraceText::is(std::string_view text) const {
+  if (kind_ != Kind::Register) return kind_ == Kind::Text && text_ == text;
+  return text.starts_with(text_) && **this == text;
+}
+
+bool operator==(const TraceText& a, const TraceText& b) {
+  if (a.kind_ == b.kind_) return a.text_ == b.text_ && a.reg_ == b.reg_ && a.value_ == b.value_;
+  return a.has_value() && b.has_value() && *a == *b;
+}
+
 std::vector<TraceRecord> Trace::for_machine(uint32_t machine) const {
   std::vector<TraceRecord> out;
   std::ranges::copy_if(records_, std::back_inserter(out),
@@ -118,7 +190,8 @@ bool parse_whole(std::string_view text, uint32_t& value) {
 void add_fields(JsonObject& out, const TraceRecord& r) {
   out.add("value", r.value);
   if (!r.text) return;
-  const std::string_view text = *r.text;
+  const std::string whole = *r.text;
+  const std::string_view text = whole;
   const std::string& label = r.label;
   const size_t space = text.find(' ');
   if ((label == "tx" || label == "rx") && space != std::string_view::npos) {
@@ -213,6 +286,7 @@ std::string xml_escaped(std::string_view text, bool attribute) {
 }
 
 bool TraceFilter::keeps(const TraceRecord& r) const {
+  if (empty()) return true;
   if (!machines.empty() && std::ranges::find(machines, r.machine) == machines.end()) return false;
   const auto matches = [&r](const std::string& pattern) { return label_matches(pattern, r.label); };
   if (!labels.empty() && std::ranges::none_of(labels, matches)) return false;
@@ -248,30 +322,53 @@ std::string PerfettoTrace::event(const TraceRecord& r) const {
   std::string out = ",\n" + instant.add("name", r.label).add_json("args", args.str()).str();
   // A register's counter: "<machine> <device>" with a series per register,
   // which Perfetto shows as "<machine> <device> [<reg>]".
-  const size_t open = r.text ? r.text->find('[') : std::string::npos;
-  const size_t close = r.text ? r.text->find("]=") : std::string::npos;
-  if ((r.label == "reg" || r.label == "set") && open != std::string::npos && close != std::string::npos) {
+  if (r.label != "reg" && r.label != "set") return out;
+  const std::string text = *r.text;
+  const size_t open = text.find('[');
+  const size_t close = text.find("]=");
+  if (open != std::string::npos && close != std::string::npos) {
     const std::string machine = r.machine < machines_.size() ? machines_[r.machine] : "m" + std::to_string(r.machine);
     JsonObject counter;
-    counter.add("ph", "C").add("pid", 1).add_json("ts", ts).add("name", machine + " " + r.text->substr(0, open));
-    const std::string series = r.text->substr(open, close + 1 - open);
+    counter.add("ph", "C").add("pid", 1).add_json("ts", ts).add("name", machine + " " + text.substr(0, open));
+    const std::string series = text.substr(open, close + 1 - open);
     out += ",\n" + counter.add_json("args", JsonObject().add(series, r.value).str()).str();
   }
   return out;
 }
 
+// Not with std::format(): `costar run` writes a line per record, and this is
+// a large part of the cost of a register write.
+void TraceLines::add(const TraceRecord& r, std::string& out) {
+  if (start_.empty() || r.at != at_ || r.machine != machine_) {
+    start_ = std::format("{} m{} ", r.at, r.machine);
+    at_ = r.at;
+    machine_ = r.machine;
+  }
+  TextWriter line(out);
+  line.add(start_);
+  line.add(r.label);
+  if (!r.text) {
+    line.add(' ');
+    line.add(uint64_t{r.value});
+  } else if (!r.text.empty()) {
+    line.add(' ');
+    r.text.write(line);
+  }
+  line.add('\n');
+}
+
 std::string format(const TraceRecord& r) {
-  if (!r.text) return std::format("{} m{} {} {}", r.at, r.machine, r.label, r.value);
-  if (r.text->empty()) return std::format("{} m{} {}", r.at, r.machine, r.label);
-  return std::format("{} m{} {} {}", r.at, r.machine, r.label, *r.text);
+  std::string out;
+  TraceLines().add(r, out);
+  out.pop_back();
+  return out;
 }
 
 std::string Trace::format(const TraceFilter& filter) const {
   std::string out;
+  TraceLines lines;
   for (const TraceRecord& r : records_) {
-    if (!filter.keeps(r)) continue;
-    out += costar::format(r);
-    out += '\n';
+    if (filter.keeps(r)) lines.add(r, out);
   }
   return out;
 }

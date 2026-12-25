@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 /* Bump whenever the table below changes, so stale images are rejected. */
-#define COSTAR_HOST_VERSION 5
+#define COSTAR_HOST_VERSION 6
 
 struct costar_host {
     uint32_t version;
@@ -29,6 +29,7 @@ struct costar_host {
     void (*cpu_stop)(void *machine, int status);
     unsigned (*irq_lock)(void *machine);
     void (*irq_unlock)(void *machine, unsigned key);
+    void (*irq_pend)(void *machine, unsigned irq);
     void (*timer_set)(void *machine, unsigned irq, costar_time at);
     costar_thread (*thread_new)(void *machine, void (*entry)(void *), void *arg, size_t stack_hint);
     void (*thread_switch)(void *machine, costar_thread next);

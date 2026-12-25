@@ -59,7 +59,9 @@ class Devices {
   size_t size() const { return devices_.size(); }
   // Handle of the named device, or -1.
   int find(std::string_view name) const;
-  Device* at(int handle);
+  Device* at(int handle) {
+    return handle < 0 || static_cast<size_t>(handle) >= devices_.size() ? nullptr : &devices_[handle];
+  }
   const Device& at(int handle) const { return devices_.at(handle); }
 
   // The device's state if `handle` names a device of shape T, else nullptr.

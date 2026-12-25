@@ -1,7 +1,7 @@
 [build-system]
 # grpcio-tools generates the costar.v1 stubs from ../proto while building
 # (see setup.py).
-requires = ["setuptools>=64", "grpcio-tools>=1.60"]
+requires = ["setuptools>=77", "grpcio-tools>=1.60"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,6 +9,8 @@ name = "costar"
 version = "0.2.0"
 description = "Python client and pytest plugin for costar simulation sessions"
 requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]  # a copy of ../LICENSE: it must be in this directory
 # grpcio and protobuf, at least as new as what generates the stubs (setup.py).
 dynamic = ["dependencies"]
 

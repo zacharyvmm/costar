@@ -163,3 +163,10 @@ if(COSTAR_ZEPHYR_BASE)
   costar_add_zephyr_image(zephyr_data_model
     APP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/zephyr_data_model)
 endif()
+
+# An image without an RTOS: costar.h, a reset vector and an ISR.
+add_library(bare_probe MODULE bare_probe/main.c ${PROJECT_SOURCE_DIR}/ports/common/image_stub.c)
+target_include_directories(bare_probe PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_options(bare_probe PRIVATE -Wl,--version-script=${PROJECT_SOURCE_DIR}/ports/common/image.map)
+set_target_properties(bare_probe PROPERTIES PREFIX "" POSITION_INDEPENDENT_CODE ON)
+costar_instrument(bare_probe)
