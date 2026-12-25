@@ -890,6 +890,7 @@ cpu = { ns_per_block = 12.5 }         # optional: time per basic block of INSTRU
 name = "sensor"
 image = "sensor.elf"                  # a target binary: found by looking at the file
 board = "stm32f4_disco"               # a board's name, or a file; its devices are the machine's
+translate = "auto"                    # optional: "auto", "wait" or "off" (§15, Translated code)
 devices = [{ name = "console", board_device = "usart2" }]   # optional: other names for some
 
 # A machine may have a [machine.qemu] table instead of an image: §17.
@@ -2239,6 +2240,78 @@ and IDAU, priority bits, interrupt lines, bit-banding.
 - **Consoles.** Semihosting (console, clock, exit; no host files) and ITM's
   stimulus ports.
 
+### Translated code
+
+The interpreters run 100 to 200 million instructions a second. For longer runs
+`target/translate/` turns a firmware's functions into C++, which the host's
+compiler makes into a shared library that the same core runs. It changes speed
+only: time, traces, interrupts, breakpoints and snapshots are those of the
+interpreter, instruction by instruction, and a snapshot of either goes on in the
+other.
+
+```
+ELF ─Frontend::decode→ blocks ─program.cpp→ C++ ─Compiler→ library.so ─Cache→ Tier, in Hart or CortexM
+```
+
+- **One definition per instruction.** Generated code calls `ops.hpp`, as the
+  interpreter does. A frontend says which registers each instruction reads and
+  writes and where it goes; `program.cpp` keeps registers in local variables
+  between the places that need them in memory. `costar` has a copy of the
+  headers that it compiles with.
+- **Cycles.** A function gets the cycles left. At the start, in every loop and
+  after every call it checks that they suffice up to the next such place;
+  otherwise it returns, and the interpreter does the rest. After a load or store
+  that reached a peripheral it returns if the core has to look at something, such
+  as an interrupt.
+- **The interpreter stays in charge.** It enters a function where one begins,
+  and executes whatever isn't translated: code without a function symbol or that
+  is copied to RAM, exception returns, `WFI`, and code whose bytes aren't those
+  of the ELF file. `Tier` compares them before a function first runs, and again
+  after a write to it. A function with a breakpoint is interpreted, and so is
+  everything while there is an observer (coverage, traces).
+- **Arm's flags** are set far more often than used, but have to be right
+  wherever a function returns. Such an exit finds them out from the operands of
+  the instruction that set them last; functions only keep track of which one
+  that is (`Instruction::later`).
+- **Memory.** Loads and stores go directly to one window of RAM and one of
+  read-only memory, the largest parts that the MPU or PMP allows; on Arm those
+  relative to SP go to the part that the stack is in. The core does the others.
+  With watchpoints there are no windows. The constants that Arm compilers put
+  behind a function count as its code.
+- **All or nothing.** Functions run only while all of their pages may be
+  executed. So firmware with Secure and Non-secure code in one ELF file is only
+  interpreted.
+- **The host's stack** holds a frame for each nested call, up to 128 KiB. Below
+  that the interpreter takes over.
+
+| `translate` | |
+|---|---|
+| `"auto"` | The default in scenarios: use the cache, else interpret, and compile in the background once the firmware has run 100 million instructions. |
+| `"wait"` | Compile first, then run. |
+| `"off"` | Interpret. |
+
+It is a machine's key in a scenario, and `--translate` of `costar run` and
+`costar test`, which goes first. `costar translate <scenario.toml | DIR>...`
+fills the cache without running anything, for CI; it fails if some firmware
+can't be translated. Without a compiler, or without symbols in the ELF file, the
+interpreter goes on, and costar says so once on stderr.
+
+The cache is `~/.cache/costar` (`XDG_CACHE_HOME`; `%LOCALAPPDATA%` on Windows).
+An entry's key is a digest of the firmware, the core's configuration, the
+translator, the compiler and its options.
+
+| Variable | |
+|---|---|
+| `COSTAR_CACHE_DIR` | Another directory. |
+| `COSTAR_CACHE_SIZE` | Its limit in MiB (512). What wasn't used for longest is deleted first. |
+| `COSTAR_CXX` | The compiler, with arguments if need be. Otherwise it is the first of `c++`, `g++` and `clang++`. |
+
+The cache holds code that costar will run, so its directory has to belong to the
+user and be closed to others; costar refuses it otherwise. A library is loaded
+only if its manifest has the right key and its checksum is right. Entries are
+renamed into place, and one process compiles while others that want the same wait
+or interpret.
+
 ### Debugging
 
 `GdbServer` speaks GDB's remote protocol for a system of any architecture:
@@ -2296,7 +2369,8 @@ defaults say that it can't; GDB then falls back to stepping for watchpoints.
 ### Tests
 
 `costar_target_tests` needs no tools and no firmware. It replays a committed
-program of random instructions with the state that QEMU ended in. The other
+program of random instructions with the state that QEMU ended in, and compares
+translated code with the interpreter on them if there is a C++ compiler. The other
 tests are registered in CTest, with the label `riscv` or `arm`, if CMake finds
 their tools:
 

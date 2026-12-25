@@ -124,13 +124,18 @@ class Machine {
   // A handler that reports its exception number, 5 instructions.
   static Code report_number() { return Code().ipsr(0).set(1, Probe::kReport).store(0, 1).give_back(); }
 
-  System& start() { return start(console); }
-  System& start(Outside& outside) {
+  ElfImage image() const {
     ElfImage image;
     image.machine = ElfImage::kArm;
     image.segments.push_back({code_base_, bytes(vectors_), false});
     for (const auto& [address, code] : code_) image.segments.push_back({address, bytes(code.halfwords), true});
-    system_.emplace(board_, image, outside, 0, types_);
+    return image;
+  }
+  const Catalog& types() const { return types_; }
+
+  System& start() { return start(console); }
+  System& start(Outside& outside) {
+    system_.emplace(board_, image(), outside, 0, types_);
     return *system_;
   }
   System& system() { return *system_; }

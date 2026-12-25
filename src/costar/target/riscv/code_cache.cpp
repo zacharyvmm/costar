@@ -67,4 +67,8 @@ void CodeCache::forget(uint32_t address) {
   if (it != pages_.end()) it->second->slots[address % Bus::kPageSize / 2].op = kNotDecoded;
 }
 
+void CodeCache::forget_all() {
+  for (const auto& [address, page] : pages_) page->clear();
+}
+
 }  // namespace costar::target::riscv

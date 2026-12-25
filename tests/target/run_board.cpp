@@ -30,6 +30,7 @@
 //                        time instead: "@1000", in ms.  Exit 1 if that
 //                        never came
 //     --trace            print warnings and other traces too
+//     --translate MODE   off (default), auto or wait: run translated code
 //
 // For the driver suites of docs/ARCHITECTURE.md, which need no scenario.
 // To debug firmware, or measure it: costar_run_elf.
@@ -48,6 +49,7 @@
 #include "costar/os.hpp"
 #include "costar/target/board_file.hpp"
 #include "costar/target/system.hpp"
+#include "costar/target/translate/digest.hpp"
 
 using namespace costar;
 using namespace costar::target;
@@ -88,6 +90,7 @@ struct Options {
   std::string until, fail, peer;
   uint64_t ms = 10'000;
   bool trace = false;
+  translate::Mode translate = translate::Mode::Off;
   std::vector<Wire> analog;
   std::vector<std::pair<std::string, std::string>> links, typed;
   std::vector<Register> watched;
@@ -277,6 +280,7 @@ int run(int argc, char** argv) {
     else if (option == "--fail") options.fail = value;
     else if (option == "--ms") options.ms = std::stoull(value);
     else if (option == "--analog") options.analog.push_back(parse_wire(value));
+    else if (option == "--translate") options.translate = translate::parse_mode(value).value();
     else if (option == "--pwm") options.pwms.push_back(parse_pwm(value));
     else if (option == "--link") options.links.push_back(split(value, '='));
     else if (option == "--type") options.typed.push_back(split(value, '='));
@@ -320,6 +324,9 @@ int run(int argc, char** argv) {
   const auto began = std::chrono::steady_clock::now();
   const ElfImage firmware = load_elf(argv[2]);
   System system(board, firmware, terminal);
+  const auto translation =
+      translate::Translation::of(system.firmware(), argv[2], system.core().translator(), options.translate);
+  if (translation) system.use(translation);
   PeerOutside peer_outside(terminal);
   std::optional<System> peer;
   if (!options.peer.empty()) peer.emplace(board, load_elf(options.peer), peer_outside);
@@ -404,9 +411,9 @@ int run(int argc, char** argv) {
     if (value < low || value > high) status = 1;
   }
   const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-  std::fprintf(stderr, "\n[%.3f s of virtual time, %.1f million instructions or idle cycles, %.2f s, pc 0x%08x]\n",
+  std::fprintf(stderr, "\n[%.3f s of virtual time, %.1f million instructions or idle cycles, %.2f s, pc 0x%08x, state %016llx]\n",
                static_cast<double>(system.now()) / 1e9, static_cast<double>(system.core().cycles()) / 1e6, took,
-               system.core().pc());
+               system.core().pc(), static_cast<unsigned long long>(translate::checksum(system.save())));
   return status;
 }
 

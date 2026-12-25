@@ -107,10 +107,24 @@ System::Stop System::run_awake(Time horizon) {
       core_->skip(std::min(idle, budget));
       continue;
     }
-    core_->run(budget);
+    run_core(budget);
     if (core_->at_breakpoint() && !stopped()) return Stop::Breakpoint;
   }
   return Stop::Stopped;
+}
+
+// Without translated code, a piece at a time while there may be some soon.
+void System::run_core(uint64_t budget) {
+  constexpr uint64_t kPiece = 10'000'000;
+  if (translation_ != nullptr) {
+    if (auto library = translation_->poll(0)) core_->use(std::move(library));
+    else if (translation_->pending()) budget = std::min(budget, kPiece);
+  }
+  const uint64_t before = core_->cycles();
+  core_->run(budget);
+  if (translation_ == nullptr) return;
+  translation_->poll(core_->cycles() - before);
+  if (!translation_->pending()) translation_ = nullptr;
 }
 
 void System::run_deadlines() {

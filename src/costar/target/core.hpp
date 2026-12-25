@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -10,6 +11,11 @@
 #include "costar/target/state_io.hpp"
 
 namespace costar::target {
+
+namespace translate {
+class Frontend;
+struct Library;
+}  // namespace translate
 
 // Told about every instruction a core executes: for traces and coverage.
 class InstructionObserver {
@@ -86,6 +92,13 @@ class Core {
   // Report every instruction to `observer`, or to nobody (nullptr).  False:
   // this core can't.  Execution is the same, only slower.
   virtual bool observe(InstructionObserver* observer) { return observer == nullptr; }
+
+  // ── Translated code ─────────────────────────────────────────────────
+  // How to translate firmware for this core; nullptr: it can't.
+  virtual std::shared_ptr<const translate::Frontend> translator() const { return nullptr; }
+  // Execute functions from `library`, made with translator(), where it has
+  // them.  Not during run(); nothing but the speed changes.
+  virtual void use(std::shared_ptr<const translate::Library> library) { (void)library; }
 
   virtual void state(StateIo& io) = 0;
 };

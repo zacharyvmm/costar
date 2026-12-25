@@ -20,6 +20,7 @@
 #include "costar/cli_run.hpp"
 #include "costar/debug.hpp"
 #include "costar/os.hpp"
+#include "costar/target/target_cpu.hpp"
 #include "costar/terminal.hpp"
 
 namespace costar::cli {
@@ -34,11 +35,13 @@ constexpr const char* kUsage =
     "              [--realtime] [--timeout-s N] [--stacks]\n"
     "              [--console MACHINE.DEVICE] [--format text|jsonl|console] [--perfetto FILE]\n"
     "              [--machine NAME]... [--label LABEL]... [--exclude-label LABEL]...\n"
-    "              [--break-at-ms N] [--break-on [MACHINE:]LABEL[=VALUE]]...\n"
+    "              [--break-at-ms N] [--break-on [MACHINE:]LABEL[=VALUE]]... [--translate off|auto|wait]\n"
     "              [--pcap FILE] [--record FILE]\n"
     "              [--gdb PORT [--gdb-machine NAME]] [--coverage FILE] [--execution-trace FILE]\n"
     "  costar test <scenario.toml | DIR>... [--images DIR]... [--set KEY=VALUE]... [-j N] [--update]\n"
     "              [--timeout-s N] [--artifacts DIR [--all-artifacts]] [--junit FILE] [--coverage FILE]\n"
+    "              [--translate off|auto|wait]\n"
+    "  costar translate <scenario.toml | DIR>... [--images DIR]... [--set KEY=VALUE]...\n"
     "--gdb, --coverage and --execution-trace are for machines that run target binaries (ELF files for Arm or\n"
     "RISC-V).  For images built for the host: run costar itself under GDB, with --break-at-ms or --break-on; and\n"
     "build them with COSTAR_COVERAGE for gcov.\n";
@@ -54,6 +57,7 @@ struct Options {
   std::vector<fs::path> paths = {};
   std::vector<fs::path> image_dirs = {};
   std::vector<Override> overrides = {};  // --set, in order
+  std::optional<target::translate::Mode> translate = {};  // for every target binary; none: what the scenario says
   std::optional<Time> until = {};
   std::optional<fs::path> trace_file = {};
   size_t jobs = 1;  // test: scenarios run at once
@@ -109,6 +113,10 @@ Options parse_args(int argc, char** argv) {
       } catch (const std::invalid_argument& error) {
         throw UsageError(error.what());
       }
+    } else if (arg == "--translate") {
+      const std::string mode = value();
+      options.translate = target::translate::parse_mode(mode);
+      if (!options.translate) throw UsageError("--translate is off, auto or wait, not '" + mode + "'");
     } else if (arg == "--until-ms") {
       options.until = milliseconds(parse_whole(value(), arg, 0, kNever / 1'000'000, "milliseconds"));
     } else if (arg == "--trace") {
@@ -245,6 +253,15 @@ std::vector<fs::path> scenario_files(const std::vector<fs::path>& paths) {
   return files;
 }
 
+Scenario load(const Options& options, const fs::path& file, const std::vector<Override>& overrides,
+              const BoardSource& boards) {
+  Scenario scenario = load_scenario(file, options.image_dirs, overrides, boards);
+  for (MachineSpec& machine : scenario.machines) {
+    if (machine.target && options.translate) machine.target->translate = *options.translate;
+  }
+  return scenario;
+}
+
 // --console: "machine.device", a channel of the scenario's.
 Console console_of(const Scenario& scenario, const std::string& text) {
   const size_t dot = text.find('.');
@@ -287,7 +304,7 @@ std::optional<std::string> skip_reason(const Scenario& scenario) {
 // standard error and make the command fail.  Expectations are checked
 // against the whole trace, whatever the filter.
 int run_command(const Options& options, const PlantFactories& plants, const BoardSource& boards) {
-  const Scenario scenario = load_scenario(options.paths.front(), options.image_dirs, options.overrides, boards);
+  const Scenario scenario = load(options, options.paths.front(), options.overrides, boards);
   std::optional<Debugger> gdb;
   if (options.gdb_port) {
     const uint32_t machine = gdb_machine(scenario, options.gdb_machine);
@@ -414,7 +431,7 @@ std::vector<TestCase> test_cases(const Options& options, const BoardSource& boar
   for (const fs::path& file : scenario_files(options.paths)) {
     TestCase base{.name = file.string(), .file = file, .golden = true};
     try {
-      base.scenario = load_scenario(file, options.image_dirs, options.overrides, boards);
+      base.scenario = load(options, file, options.overrides, boards);
     } catch (const std::exception& error) {
       base.result = failed_result(base, error.what());
       add(std::move(base));
@@ -435,7 +452,7 @@ std::vector<TestCase> test_cases(const Options& options, const BoardSource& boar
       TestCase variant{.name = combination_name(scenario.name, combination), .file = file,
                        .reproduce = reproduce_command(options, file, overrides)};
       try {
-        variant.scenario = load_scenario(file, options.image_dirs, overrides, boards);
+        variant.scenario = load(options, file, overrides, boards);
         variant.scenario->name = variant.name;
       } catch (const std::exception& error) {
         variant.result = failed_result(variant, error.what());
@@ -691,6 +708,46 @@ int test_command(const Options& options, const PlantFactories& plants, const Boa
   return count(Result::Status::Fail) == 0 ? 0 : 1;
 }
 
+// ── costar translate ──────────────────────────────────────────────────
+
+// Fills the cache with what the scenarios' target binaries need, for CI.
+int translate_command(const Options& options, const BoardSource& boards) {
+  struct Nobody final : target::Outside {
+    void send(Time, std::string_view, Frame) override {}
+    void set_output(Time, std::string_view, uint32_t, uint32_t) override {}
+    void trace(Time, std::string_view, uint32_t, std::string) override {}
+    void log(Time, std::string_view) override {}
+  } nobody;
+  bool all_translated = true;
+  const auto translate = [&](const Scenario& scenario) {
+    for (const MachineSpec& machine : scenario.machines) {
+      if (!machine.target) continue;
+      target::TargetSpec spec = *machine.target;
+      spec.translate = target::translate::Mode::Wait;
+      target::TargetCpu cpu(*machine.image, std::move(spec), nobody);
+      cpu.power_on(0);
+      const target::translate::Translation* translation = cpu.translation();
+      const bool translated = translation != nullptr && translation->failure().empty();
+      all_translated = all_translated && translated;
+      const size_t count = translated ? translation->instructions() : 0;
+      std::cout << std::format("{}, {}: {}\n", scenario.name, machine.name,
+                               !translated  ? "not translated"
+                               : count == 0 ? "in the cache already"
+                                            : std::format("{} instructions translated", count));
+    }
+  };
+  for (const fs::path& file : scenario_files(options.paths)) {
+    const Scenario scenario = load(options, file, options.overrides, boards);
+    translate(scenario);
+    for (const std::vector<Override>& combination : sweep_combinations(scenario)) {
+      std::vector<Override> overrides = options.overrides;
+      overrides.insert(overrides.end(), combination.begin(), combination.end());
+      translate(load(options, file, overrides, boards));
+    }
+  }
+  return all_translated ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv, const PlantFactories& plants, const BoardSource& boards) {
@@ -702,6 +759,8 @@ int main(int argc, char** argv, const PlantFactories& plants, const BoardSource&
       status = run_command(options, plants, boards);
     } else if (options.command == "test") {
       status = test_command(options, plants, boards);
+    } else if (options.command == "translate") {
+      status = translate_command(options, boards);
     } else {
       throw UsageError("unknown command " + options.command);
     }

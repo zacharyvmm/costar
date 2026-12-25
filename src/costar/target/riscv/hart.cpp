@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "costar/target/params.hpp"
+#include "costar/target/translate/riscv_frontend.hpp"
 
 namespace costar::target::riscv {
 
@@ -209,7 +210,7 @@ void Hart::interpret() {
       COSTAR_RISCV_OPS(COSTAR_RISCV_OP)
 #undef COSTAR_RISCV_OP
           &&decode_first,
-      &&next_page, &&breakpoint};
+      &&next_page, &&breakpoint, &&translated};
 
   Env env{*this, limit_ - cycles_, state_.pc};
   uint32_t& pc = env.pc;
@@ -257,6 +258,26 @@ breakpoint:
   }
   at_breakpoint_ = true;
   goto finish;
+translated:
+  if (!tier_stale_ || prepare_tier()) {
+    env.slowly();
+    const translate::Exit out = tier_->run(pc, env.left);
+    const bool executed = out.left != env.left;
+    env.left = out.left;
+    pc = static_cast<uint32_t>(out.where);
+    if ((out.where & translate::kTrapped) != 0) {
+      next = Next::Trap;
+      length = 0;
+      goto leave;
+    }
+    if ((out.where & translate::kLeave) != 0) goto finish;
+    if (executed) COSTAR_RISCV_GO_TO_PC();
+  }
+  // It doesn't run now, or needs more cycles than are left.
+  alone_[0] = decode(insn->bits, isa_);
+  if (!tier_->enters(pc)) code_.forget(pc);
+  insn = &alone_[0];
+  COSTAR_RISCV_DISPATCH();
 
 #define COSTAR_RISCV_OP(name)                                    \
   execute_##name : {                                             \
@@ -335,6 +356,10 @@ CodePage& Hart::code_page(uint32_t page, const uint8_t* memory) {
         if (entry.memory == memory) entry.write = Tlb::kNothing;
       }
     }
+    if (tier_) {
+      tier_->hold(memory);
+      allow_nothing_yet();
+    }
   }
   return code_.page(page, memory);
 }
@@ -350,6 +375,7 @@ const Insn* Hart::decode_here(uint32_t pc) {
   }
   Insn& slot = code_page(page_of(pc), memory).slots[offset / 2];
   slot = decode(bits, isa_);
+  if (tier_ && observer_ == nullptr && tier_->enters(pc)) slot.op = kTranslatedHere;
   if (breakpoints_.contains(pc)) slot.op = kBreakpointHere;
   return &slot;
 }
@@ -381,6 +407,7 @@ Hart::Tlb::Entry& Hart::Tlb::claim(uint32_t page, uint8_t* memory) {
 
 void Hart::flush_tlbs() {
   for (Tlb& tlb : tlbs_) tlb.entries.fill({});
+  allow_nothing_yet();
 }
 
 // Let further accesses to the page go straight to memory, if nothing there
@@ -389,7 +416,7 @@ void Hart::cache_data_page(uint32_t address, Access access) {
   const uint32_t page = page_of(address);
   uint8_t* memory = access == kWrite ? bus_.direct_write(page, Bus::kPageSize)
                                      : const_cast<uint8_t*>(bus_.direct_read(page, Bus::kPageSize));
-  if (access == kWrite && memory != nullptr && code_.holds(memory)) return;
+  if (access == kWrite && memory != nullptr && (code_.holds(memory) || (tier_ && tier_->holds(memory)))) return;
   const std::optional<uint8_t> permissions = pmp_.uniform_permissions(page, Bus::kPageSize, data_privilege_);
   if (!permissions || (*permissions & access) == 0) return;
   // Read-only memory has no `memory` for stores, but those fault on the bus.
@@ -471,12 +498,136 @@ void Hart::memory_changed(uint32_t address, uint32_t size) {
       if (entry.page == page && entry.memory != memory) entry = {};
     }
     if (memory != nullptr) code_.written(memory, offset_of(static_cast<uint32_t>(at)), part);
+    if (tier_ && tier_->remapped(page, memory)) {
+      allow_nothing_yet();
+      leave_ = true;
+    }
+    if (tier_ && memory != nullptr && tier_->written(memory + offset_of(static_cast<uint32_t>(at)), part)) leave_ = true;
     at += part;
   }
   // Whether our own stores come through here depends on the caches, so they
   // must leave the reservation alone.
   const bool breaks_reservation = !storing_ && state_.reservation < end && address < uint64_t{state_.reservation} + 4;
   if (breaks_reservation) state_.reservation = State::kNoReservation;
+}
+
+// ── Translated code ───────────────────────────────────────────────────
+
+std::shared_ptr<const translate::Frontend> Hart::translator() const {
+  return std::make_shared<translate::RiscvFrontend>(isa_);
+}
+
+void Hart::use(std::shared_ptr<const translate::Library> library) {
+  tier_ = std::make_unique<translate::Tier>(bus_, std::move(library));
+  translate::Context& context = tier_->context();
+  context.state = &state_;
+  context.core = this;
+  context.load = &Hart::load_for_tier;
+  context.store = &Hart::store_for_tier;
+  context.execute = &Hart::execute_for_tier;
+  context.raise = [](translate::Context& c, uint32_t cause, uint32_t value) {
+    hart_of(c).raise(static_cast<Cause>(cause), value);
+  };
+  for (const uint32_t address : breakpoints_) tier_->set_breakpoint(address, true);
+  code_.forget_all();
+  flush_tlbs();
+}
+
+void Hart::allow_nothing_yet() {
+  tier_stale_ = true;
+  for (DirectMemory& memory : direct_memory_) memory.known = false;
+  code_allowed_ = {};
+}
+
+// Finds out what translated code may do in this privilege mode.  False: not
+// even run.
+bool Hart::prepare_tier() {
+  const auto allows = [&](uint8_t access, Privilege privilege) {
+    return [this, access, privilege](uint32_t address) -> translate::Tier::Answer {
+      // By naturally aligned blocks, the largest that the PMP treats alike.
+      uint32_t size = 0x8000'0000;
+      while (size > Bus::kPageSize && (address % size != 0 || !pmp_.uniform_permissions(address, size, privilege))) size /= 2;
+      const std::optional<uint8_t> permissions = pmp_.uniform_permissions(address, size, privilege);
+      return {permissions && (*permissions & access) == access, address + (size - 1)};
+    };
+  };
+  std::optional<bool>& code_allowed = code_allowed_[privilege_ == Privilege::Machine];
+  if (!code_allowed) code_allowed = tier_->may_run(allows(kExecute, privilege_));
+  DirectMemory& memory = direct_memory_[data_privilege_ == Privilege::Machine];
+  if (!memory.known) {
+    memory = {};
+    memory.known = true;
+    if (watchpoints_.empty()) {
+      memory.ram = tier_->window_for_stores(allows(kRead | kWrite, data_privilege_));
+      memory.rom = tier_->window_for_loads(allows(kRead, data_privilege_));
+    }
+  }
+  tier_->context().ram = memory.ram;
+  tier_->context().rom = memory.rom;
+  tier_stale_ = !*code_allowed;
+  return *code_allowed;
+}
+
+// How translated code goes on after the hart has done something for it.
+translate::Outcome Hart::outcome(Next next) {
+  if (next == Next::Trap) return translate::Outcome::Trapped;
+  const bool may_go_on = !tier_stale_ || prepare_tier();
+  return next == Next::Sequential && may_go_on ? translate::Outcome::Done : translate::Outcome::Leave;
+}
+
+translate::Loaded Hart::load_for_tier(translate::Context& context, uint32_t address, uint32_t how, uint32_t pc, uint64_t left) {
+  Hart& hart = hart_of(context);
+  Env env{hart, left, pc};
+  uint32_t value = 0;
+  Next next;
+  switch (how) {
+    case 1: next = env.load<uint8_t>(address, value); break;
+    case 2: next = env.load<uint16_t>(address, value); break;
+    case 4: next = env.load<uint32_t>(address, value); break;
+    default: next = env.slowly().load_for_atomic(address, value);
+  }
+  return {value, hart.outcome(next)};
+}
+
+translate::Outcome Hart::store_for_tier(translate::Context& context, uint32_t address, uint32_t how, uint32_t value,
+                                        uint32_t pc, uint64_t left) {
+  Hart& hart = hart_of(context);
+  Env env{hart, left, pc};
+  switch (how) {
+    case 1: return hart.outcome(env.store<uint8_t>(address, value));
+    case 2: return hart.outcome(env.store<uint16_t>(address, value));
+    default: return hart.outcome(env.store<uint32_t>(address, value));
+  }
+}
+
+// One of the instructions that need the hart's own state.
+translate::Exit Hart::execute_for_tier(translate::Context& context, uint32_t pc, uint64_t left) {
+  Hart& hart = hart_of(context);
+  const Tlb::Entry& entry = hart.fetch_tlb_->at(pc);
+  const Insn* insn = entry.execute == page_of(pc) ? entry.code + offset_of(pc) / 2 : hart.find_code(pc);
+  if (insn->op == kNotDecoded) insn = hart.decode_here(pc);
+  const Insn executed = insn->op == kTranslatedHere ? decode(insn->bits, hart.isa_) : *insn;
+  Env env{hart, left, pc};
+  Next next;
+  switch (executed.op) {
+#define COSTAR_RISCV_EXECUTE(name) \
+  case Op::name: next = ops::name(hart.state_, executed, pc, env); break;
+    COSTAR_RISCV_EXECUTE(Csrrw)
+    COSTAR_RISCV_EXECUTE(Csrrs)
+    COSTAR_RISCV_EXECUTE(Csrrc)
+    COSTAR_RISCV_EXECUTE(Csrrwi)
+    COSTAR_RISCV_EXECUTE(Csrrsi)
+    COSTAR_RISCV_EXECUTE(Csrrci)
+    COSTAR_RISCV_EXECUTE(LrW)
+    COSTAR_RISCV_EXECUTE(ScW)
+#undef COSTAR_RISCV_EXECUTE
+    default: return {pc, left};  // the interpreter does it
+  }
+  switch (hart.outcome(next)) {
+    case translate::Outcome::Trapped: return {pc | translate::kTrapped, left};
+    case translate::Outcome::Leave: return {(pc + executed.length) | translate::kLeave, left - 1};
+    default: return {uint64_t{pc} + executed.length, left - 1};
+  }
 }
 
 // ── Traps ─────────────────────────────────────────────────────────────
@@ -613,8 +764,10 @@ void Hart::select_tlbs() {
   const bool as_previous = privilege_ == Privilege::Machine && (state_.mstatus & mstatus::kMprv) != 0;
   const bool previous_was_user = (state_.mstatus & mstatus::kMpp) == 0;
   data_privilege_ = as_previous && previous_was_user ? Privilege::User : privilege_;
+  const Tlb* const before[] = {fetch_tlb_, data_tlb_};
   fetch_tlb_ = &tlbs_[privilege_ == Privilege::Machine];
   data_tlb_ = &tlbs_[data_privilege_ == Privilege::Machine];
+  if (before[0] != fetch_tlb_ || before[1] != data_tlb_) tier_stale_ = true;
 }
 
 void Hart::set_irq(unsigned line, bool level) {
@@ -645,8 +798,12 @@ void Hart::interrupts_changed() {
 
 void Hart::set_breakpoint(uint32_t address, bool on) {
   if (on) {
-    breakpoints_.insert(address);
+    if (breakpoints_.insert(address).second && tier_) tier_->set_breakpoint(address, true);
   } else {
+    if (breakpoints_.erase(address) != 0 && tier_) {
+      tier_->set_breakpoint(address, false);
+      code_.forget_all();  // to enter the function again
+    }
     breakpoints_.erase(address);
     if (passed_breakpoint_ == address) passed_breakpoint_.reset();
   }
@@ -678,12 +835,14 @@ void Hart::check_watchpoints(uint32_t address, unsigned width, Watch kind) {
 
 bool Hart::observe(InstructionObserver* observer) {
   observer_ = observer;
+  if (tier_) code_.forget_all();  // it holds where to enter translated code, which nobody can observe
   return true;
 }
 
 // ── Snapshots ─────────────────────────────────────────────────────────
 
 void Hart::state(StateIo& io) {
+  state_.x[kNoRegister] = 0;  // what was last written to x0 depends on who executed it
   io(state_.x, state_.pc, state_.mstatus, state_.reservation, state_.f, state_.fflags, state_.frm);
   io(privilege_, asleep_, cycles_, not_retired_, lines_);
   io(mie_, mtvec_, mscratch_, mepc_, mcause_, mtval_, mcounteren_, menvcfg_);

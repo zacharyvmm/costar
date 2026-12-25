@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "costar/target/arm/cortex_m.hpp"
+#include "costar/target/translate/arm_frontend.hpp"
 
 namespace costar::target::arm {
 
@@ -92,6 +93,7 @@ enum Handler : uint16_t {
   kInBlock,     // in an IT block: `inner` executes it if its condition holds
   kSelfBranch,  // to itself: only an interrupt gets out
   kStartBlock,  // IT
+  kTranslated,  // enter translated code; `inner` executes the instruction if that can't run
   kFirstOp,     // one for each Op
   kLastOp = kFirstOp + kOpCount - 1,
 #define X(name, op, condition) k##name,
@@ -236,6 +238,10 @@ bool CortexM::decode_at(CodePage& page) {
   Insn& insn = page.insns[index];
   insn = decode(isa_, pc, halfword, second, static_cast<uint8_t>(s.it));
   choose_handler(insn, pc);
+  if (tier_ && insn.it == 0 && tier_->enters(pc)) {
+    insn.inner = insn.handler;
+    insn.handler = kTranslated;
+  }
   if (!breakpoints_.empty() && breakpoints_.contains(pc)) insn.handler = kBreakpoint;
   return true;
 }
@@ -258,6 +264,11 @@ CortexM::CodePage& CortexM::code_page(uint32_t address, const uint8_t* host) {
   reset_page(*page);
   attach(*page, host);
   if (bus_.direct_write(address, 1) == nullptr) return *page;
+  if (tier_) {
+    tier_->hold(host);
+    for (View& view : views_) view.windows_known = false;
+    tier_stale_ = true;
+  }
   // From now on stores to it have to be noticed.
   for (View& view : views_) {
     for (unsigned n = 0; n < kDirectEntries && view.valid; ++n) {
@@ -298,6 +309,13 @@ void CortexM::memory_changed(uint32_t address, uint32_t size) {
     const auto pages = pages_by_host_.find(host);
     if (pages != pages_by_host_.end()) {
       for (CodePage* page : pages->second) forget_code(*page, from, to);
+    }
+    if (tier_) {
+      const bool changed = tier_->remapped(base, host) || (host != nullptr && tier_->written(host + from, to - from + 1));
+      if (changed) {  // perhaps the function that is running
+        tier_stale_ = true;
+        cut();
+      }
     }
     if (base == last_page) break;
   }
@@ -457,7 +475,7 @@ struct Interpreter {
 // something needs the run loop.
 void CortexM::interpret(CodePage& first_page) {
   static const void* const kLabels[] = {
-      &&decode, &&page_end, &&breakpoint, &&in_block, &&self_branch, &&start_block,
+      &&decode, &&page_end, &&breakpoint, &&in_block, &&self_branch, &&start_block, &&translated,
 #define X(name) &&op_##name,
       COSTAR_ARM_OPS(X)
 #undef X
@@ -551,6 +569,14 @@ start_block: {  // IT: what follows has to have been decoded as part of it
   COSTAR_ADVANCE(2);
 }
 
+translated: {
+  const Ran ran = c.slow([](CortexM& to) { return to.run_translated(); });
+  if (ran == Ran::Stopped) return;
+  if (ran == Ran::Nothing) goto* kLabels[c.insn->inner];
+  if (c.left == 0) goto time_is_up_at_branch;
+  goto other_page;
+}
+
 #define COSTAR_OP_HANDLER(name)                            \
   op_##name: {                                             \
     const Insn i = *c.insn;                                \
@@ -592,6 +618,218 @@ fault:  // as if it hadn't been executed, but it took its cycle
   c.s.r[15] = c.pc();
   c.s.it = c.insn->it;
   left_ = c.left - 1;
+}
+
+// ── Translated code ───────────────────────────────────────────────────
+
+std::shared_ptr<const translate::Frontend> CortexM::translator() const {
+  return std::make_shared<translate::ArmFrontend>(isa_);
+}
+
+void CortexM::use(std::shared_ptr<const translate::Library> library) {
+  tier_ = std::make_unique<translate::Tier>(bus_, std::move(library));
+  translate::Context& context = tier_->context();
+  context.state = &s;
+  context.core = this;
+  context.load = &CortexM::load_for_tier;
+  context.store = &CortexM::store_for_tier;
+  context.load_block = &CortexM::load_block_for_tier;
+  context.store_block = &CortexM::store_block_for_tier;
+  context.execute = &CortexM::execute_for_tier;
+  for (const uint32_t address : breakpoints_) tier_->set_breakpoint(address, true);
+  for (const auto& [address, page] : pages_) {
+    reset_page(*page);
+    if (page->host != nullptr) tier_->hold(page->host);
+  }
+  forget_direct_accesses();
+}
+
+// Whether the present mode may access memory, for Tier.
+translate::Tier::Answer CortexM::allows(uint32_t address, bool write, bool fetch) {
+  Attributes attributes;
+  if (isa_.security) attributes = attribute(address, fetch, secure_);
+  // A Secure access to Non-secure memory is checked by the Secure MPU, but
+  // instructions have to be in memory of the state they run in.
+  const bool attributed = !isa_.security || (fetch ? attributes.secure == secure_ : secure_ || !attributes.secure);
+  const Permission permission = protect(address, write, fetch, privileged(), secure_, mpu_bypassed(secure_));
+  return {attributed && permission.allowed, std::min(attributes.last, permission.last)};
+}
+translate::Tier::Answer CortexM::allows_stores(uint32_t address) {
+  const translate::Tier::Answer read = allows(address, false, false), write = allows(address, true, false);
+  return {read.allowed && write.allowed, std::min(read.last, write.last)};
+}
+
+// Finds out what translated code may do in the present mode.  False: not even run.
+bool CortexM::prepare_tier() {
+  View& view = *view_;
+  if (!view.windows_known) {
+    // Protection is changed a register at a time, and for a short while: what
+    // follows takes as long as hundreds of instructions.
+    constexpr unsigned kPatience = 8;
+    if (++view.entries < kPatience) return false;
+    view.windows_known = true;
+    // Functions don't load the constants among their code, they contain them.
+    const auto in_code = [&](const Watched& watched) { return tier_->in_code(watched.address, watched.size); };
+    view.may_run = tier_->may_run([this](uint32_t address) { return allows(address, false, true); }) &&
+                   std::ranges::none_of(watchpoints_, in_code);
+    view.ram = view.rom = view.stack = {};
+    view.stack_top = 1;  // no stack's
+    if (view.may_run && watchpoints_.empty()) {
+      view.ram = tier_->window_for_stores([this](uint32_t address) { return allows_stores(address); });
+      view.rom = tier_->window_for_loads([this](uint32_t address) { return allows(address, false, false); });
+    }
+  }
+  tier_->context().ram = view.ram;
+  tier_->context().rom = view.rom;
+  if (view.may_run) prepare_stack();
+  tier_stale_ = !view.may_run;
+  return view.may_run;
+}
+
+// Memory protection may leave a gap between the stack and the rest, or make
+// the stack the only memory that a thread may use.
+void CortexM::prepare_stack() {
+  View& view = *view_;
+  const uint32_t top = s.r[13] - 4;  // it grows downwards from its end
+  if (is_in(view.ram, top)) {
+    tier_->context().stack = view.ram;
+    return;
+  }
+  if (!is_in(view.stack, top) && view.stack_top != s.r[13] && watchpoints_.empty()) {
+    view.stack = tier_->window_around(top, [this](uint32_t address) { return allows_stores(address); });
+    view.stack_top = s.r[13];
+  }
+  tier_->context().stack = view.stack;
+}
+
+CortexM::Ran CortexM::run_translated() {
+  if (tier_stale_ && !prepare_tier()) return Ran::Nothing;
+  if (!is_in(tier_->context().stack, s.r[13] - 4)) prepare_stack();
+  const uint32_t pc = s.r[15];
+  const uint64_t left = left_;
+  const translate::Exit out = tier_->run(pc, left);
+  s.r[15] = static_cast<uint32_t>(out.where);
+  if ((out.where & (translate::kTrapped | translate::kLeave)) != 0) {
+    // One of the calls below set left_, which counts the instruction too, and
+    // may have been cut short since.
+    left_ -= 1;
+    return Ran::Stopped;
+  }
+  left_ = out.left;
+  if (out.left != left) return Ran::Some;
+  if (!tier_->enters(pc)) {
+    Insn& insn = view_->code[(pc >> Bus::kPageBits) % kCodeEntries].page->insns[pc % CodePage::kSize / 2];
+    insn.handler = insn.inner;
+  }
+  return Ran::Nothing;
+}
+
+// How translated code goes on after the core has done something for it, which
+// had `left` cycles before.
+translate::Outcome CortexM::outcome(bool done, uint64_t left) const {
+  if (!done) return translate::Outcome::Trapped;
+  return left_ != left || tier_stale_ ? translate::Outcome::Leave : translate::Outcome::Done;
+}
+
+// Memory outside of the windows: as the interpreter finds it, by page.
+uint8_t* CortexM::direct_for_tier(uint32_t address, unsigned size, unsigned flags, bool write) const {
+  const DirectAccess& known = (write ? view_->write : view_->read)[(address >> Bus::kPageBits) % kDirectEntries];
+  const uint32_t must_be_0 = (size - 1) & ((flags & Insn::kAligned) != 0 ? ~0u : trapped_offsets_);
+  const bool ordinary = (flags & Insn::kUnprivileged) == 0;
+  const bool is_direct = address - known.start <= known.limit + (4 - size) && (address & must_be_0) == 0 && ordinary;
+  return is_direct ? reinterpret_cast<uint8_t*>(known.offset + address) : nullptr;
+}
+
+translate::Loaded CortexM::load_for_tier(translate::Context& context, uint32_t address, uint32_t how, uint32_t pc,
+                                         uint64_t left) {
+  CortexM& core = core_of(context);
+  const unsigned size = how & 0xFF, flags = how >> 8;
+  uint32_t value = 0;
+  if (const uint8_t* const direct = core.direct_for_tier(address, size, flags, false)) {
+    std::memcpy(&value, direct, size);
+    return {value, translate::Outcome::Done};
+  }
+  core.left_ = left;
+  core.s.r[15] = pc;
+  const bool done = core.load_slow(address, size, flags, value);
+  return {value, core.outcome(done, left)};
+}
+
+translate::Outcome CortexM::store_for_tier(translate::Context& context, uint32_t address, uint32_t how, uint32_t value,
+                                           uint32_t pc, uint64_t left) {
+  CortexM& core = core_of(context);
+  const unsigned size = how & 0xFF, flags = how >> 8;
+  if (uint8_t* const direct = core.direct_for_tier(address, size, flags, true)) {
+    std::memcpy(direct, &value, size);
+    return translate::Outcome::Done;
+  }
+  core.left_ = left;
+  core.s.r[15] = pc;
+  return core.outcome(core.store_slow(address, size, flags, value), left);
+}
+
+translate::Outcome CortexM::load_block_for_tier(translate::Context& context, uint32_t address, uint32_t* values,
+                                                uint32_t count, uint32_t pc, uint64_t left) {
+  CortexM& core = core_of(context);
+  core.left_ = left;
+  core.s.r[15] = pc;
+  bool done = true;
+  for (uint32_t n = 0; n < count && done; ++n) {
+    if (const uint8_t* const direct = core.direct_for_tier(address + 4 * n, 4, Insn::kAligned, false)) {
+      std::memcpy(&values[n], direct, 4);
+    } else {
+      done = core.load_slow(address + 4 * n, 4, Insn::kAligned, values[n]);
+    }
+  }
+  return core.outcome(done, left);
+}
+
+translate::Outcome CortexM::store_block_for_tier(translate::Context& context, uint32_t address, const uint32_t* values,
+                                                 uint32_t count, uint32_t pc, uint64_t left) {
+  CortexM& core = core_of(context);
+  core.left_ = left;
+  core.s.r[15] = pc;
+  bool done = true;
+  for (uint32_t n = 0; n < count && done; ++n) {
+    if (uint8_t* const direct = core.direct_for_tier(address + 4 * n, 4, Insn::kAligned, true)) {
+      std::memcpy(direct, &values[n], 4);
+    } else {
+      done = core.store_slow(address + 4 * n, 4, Insn::kAligned, values[n]);
+    }
+  }
+  return core.outcome(done, left);
+}
+
+// One of the instructions that need the core's own state.
+translate::Exit CortexM::execute_for_tier(translate::Context& context, uint32_t pc, uint64_t left) {
+  CortexM& core = core_of(context);
+  const DirectCode& known = core.view_->code[(pc >> Bus::kPageBits) % kCodeEntries];
+  if (known.address != page_of(pc)) return {pc, left};  // the interpreter does it
+  const Insn* const insn = &known.page->insns[pc % CodePage::kSize / 2];
+  core.left_ = left;
+  core.s.r[15] = pc;
+  if (insn->handler == kDecode && !core.decode_at(*known.page)) return {pc, left};
+  if (insn->it != 0) return {pc, left};
+
+  const Insn i = *insn;
+  Interpreter c{core, core.s, insn, known.page, left, core.view_};
+  Flow flow;
+  switch (i.op) {
+#define COSTAR_ARM_EXECUTE(name) \
+  case Op::name: flow = op(Is<Op::name>{}, c, i); break;
+    COSTAR_ARM_EXECUTE(Mrs)
+    COSTAR_ARM_EXECUTE(Msr)
+    COSTAR_ARM_EXECUTE(Cps)
+    COSTAR_ARM_EXECUTE(Ldrex)
+    COSTAR_ARM_EXECUTE(Strex)
+    COSTAR_ARM_EXECUTE(Clrex)
+#undef COSTAR_ARM_EXECUTE
+    default: return {pc, left};
+  }
+  if (flow == Flow::Fault) return {pc | translate::kTrapped, left};
+  const uint32_t next = pc + i.length;
+  const bool leaves = flow != Flow::Next || core.outcome(true, left) == translate::Outcome::Leave;
+  return {next | (leaves ? translate::kLeave : 0), left - 1};
 }
 
 }  // namespace costar::target::arm

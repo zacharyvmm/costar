@@ -1,0 +1,24 @@
+#pragma once
+
+#include "costar/target/arm/decode.hpp"
+#include "costar/target/translate/program.hpp"
+
+namespace costar::target::translate {
+
+class ArmFrontend final : public Frontend {
+ public:
+  explicit ArmFrontend(const arm::Isa& isa) : isa_(isa) {}
+
+  // `mode` is ITSTATE.
+  Instruction decode(uint32_t address, std::span<const uint8_t> code, uint8_t mode) const override;
+  std::string register_name(size_t number) const override;
+  uint32_t code_address(uint32_t word) const override;
+  std::string prelude() const override;
+  std::vector<std::string> support() const override;
+  std::string configuration() const override;
+
+ private:
+  arm::Isa isa_;
+};
+
+}  // namespace costar::target::translate

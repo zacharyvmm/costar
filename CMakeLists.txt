@@ -139,6 +139,14 @@ add_library(costar
   src/costar/target/stm32/watchdog.cpp
   src/costar/target/system.cpp
   src/costar/target/target_cpu.cpp
+  src/costar/target/translate/arm_frontend.cpp
+  src/costar/target/translate/cache.cpp
+  src/costar/target/translate/compiler.cpp
+  src/costar/target/translate/digest.cpp
+  src/costar/target/translate/program.cpp
+  src/costar/target/translate/riscv_frontend.cpp
+  src/costar/target/translate/tier.cpp
+  src/costar/target/translate/translation.cpp
   src/costar/trace.cpp
   src/costar/wires.cpp
   src/costar/world.cpp
@@ -147,14 +155,14 @@ add_library(costar
 if(WIN32)
   target_sources(costar PRIVATE src/costar/cli_process_windows.cpp src/costar/forked_engine_none.cpp
                                 src/costar/host_windows.cpp src/costar/image_symbols_windows.cpp
-                                src/costar/os_windows.cpp
-                                src/costar/terminal_windows.cpp)
+                                src/costar/os_windows.cpp src/costar/terminal_windows.cpp
+                                src/costar/target/translate/host_windows.cpp)
   # windows.h otherwise defines min, max and interface as macros, which costar's headers use as names.
   target_compile_definitions(costar PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(costar PUBLIC ws2_32)
 else()
   target_sources(costar PRIVATE src/costar/cli_process_posix.cpp src/costar/host_posix.cpp src/costar/os_posix.cpp
-                                src/costar/terminal_posix.cpp)
+                                src/costar/terminal_posix.cpp src/costar/target/translate/host_posix.cpp)
   if(APPLE)
     target_sources(costar PRIVATE src/costar/forked_engine_none.cpp src/costar/host_macos.cpp
                                   src/costar/image_symbols_macos.cpp src/costar/os_macos.cpp)
@@ -168,6 +176,23 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 else()
   target_sources(costar PRIVATE src/costar/qemu/guest_cpu_elsewhere.cpp)
 endif()
+# Translated firmware is compiled with these headers, wherever costar runs.
+set(translated_with costar/uint128.hpp costar/target/host_fma.hpp costar/target/riscv/isa.hpp costar/target/riscv/decode.hpp costar/target/riscv/softfloat.hpp
+                    costar/target/riscv/ops.hpp costar/target/translate/runtime.hpp costar/target/translate/riscv_code.hpp
+                    costar/target/arm/decode.hpp costar/target/arm/state.hpp costar/target/arm/fp.hpp costar/target/arm/fp.cpp
+                    costar/target/arm/ops.hpp costar/target/translate/arm_code.hpp)
+set(translated_by costar/target/riscv/decode.cpp costar/target/translate/riscv_frontend.cpp costar/target/arm/decode.cpp
+                  costar/target/translate/arm_frontend.cpp costar/target/translate/program.cpp)
+set(embedded_headers ${CMAKE_CURRENT_BINARY_DIR}/costar_translate_headers.cpp)
+list(TRANSFORM translated_with PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/src/ OUTPUT_VARIABLE translated_with_files)
+list(TRANSFORM translated_by PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/src/ OUTPUT_VARIABLE translated_by_files)
+add_custom_command(OUTPUT ${embedded_headers}
+  COMMAND ${CMAKE_COMMAND} "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src" "-DOUTPUT=${embedded_headers}"
+          "-DHEADERS=${translated_with}" "-DSOURCES=${translated_by}"
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/src/costar/target/translate/embed.cmake
+  DEPENDS src/costar/target/translate/embed.cmake ${translated_with_files} ${translated_by_files}
+  VERBATIM)
+target_sources(costar PRIVATE ${embedded_headers})
 target_include_directories(costar PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

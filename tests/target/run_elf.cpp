@@ -26,6 +26,9 @@
 //   --coverage FILE    write which lines, functions and branches were executed,
 //                      for lcov and genhtml
 //   --trace FILE       write every run of instructions executed
+//   --translate MODE   off (default), auto or wait: run code translated to the
+//                      host's
+//   --hash             print a hash of the machine's whole state at the end
 //   --speed            print instructions per second on stderr
 //
 // Console and UART output go to stdout.  It ends when firmware exits (its
@@ -52,6 +55,7 @@
 #include "costar/target/history.hpp"
 #include "costar/target/riscv/boards.hpp"
 #include "costar/target/system.hpp"
+#include "costar/target/translate/digest.hpp"
 
 using namespace costar;
 using namespace costar::target;
@@ -72,7 +76,8 @@ struct Options {
   std::optional<uint16_t> gdb_port;
   std::string coverage, trace;
   uint64_t instructions = UINT64_MAX;
-  bool registers = false, speed = false;
+  bool registers = false, speed = false, hash = false;
+  translate::Mode translate = translate::Mode::Off;
 };
 
 Options parse(int argc, char** argv) {
@@ -120,6 +125,13 @@ Options parse(int argc, char** argv) {
     }
     else if (argument == "--registers") options.registers = true;
     else if (argument == "--speed") options.speed = true;
+    else if (argument == "--hash") options.hash = true;
+    else if (argument == "--translate") {
+      const std::string mode = value();
+      const auto known = translate::parse_mode(mode);
+      if (!known) throw std::invalid_argument("--translate is off, auto or wait, not " + mode);
+      options.translate = *known;
+    }
     else if (argument.starts_with("--")) throw std::invalid_argument("no option " + argument);
     else options.file = argument;
   }
@@ -237,6 +249,7 @@ int run(const Options& options) {
   History history(terminal);
   Outside& outside = options.gdb_port ? static_cast<Outside&>(history) : terminal;
   System system(board(options), load_elf(options.file), outside, options.start);
+  system.use(translate::Translation::of(system.firmware(), options.file, system.core().translator(), options.translate));
   if (options.gdb_port) {
     history.start(system);
     GdbServer server(*options.gdb_port);
@@ -285,6 +298,7 @@ int run(const Options& options) {
       std::printf("%s %llx\n", names[i].name.c_str(), static_cast<unsigned long long>(system.core().read_register(i)));
     }
   }
+  if (options.hash) std::printf("state %s\n", translate::Digest().add(std::span<const uint8_t>(system.save())).hex().c_str());
   for (const Options::Dump& dump : options.dumps) {
     std::vector<uint8_t> bytes(dump.size);
     if (!system.bus().read_block(dump.address, bytes)) throw std::runtime_error("--dump: no memory there");
