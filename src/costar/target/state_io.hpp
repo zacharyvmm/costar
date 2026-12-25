@@ -1,0 +1,77 @@
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace costar::target {
+
+// Saves or restores the state of a core or peripheral.  Each names its fields
+// once, in one function that serves both directions:
+//
+//   void state(StateIo& io) override { io(control_, status_, fifo_); }
+//
+// State is plain data: no pointers.  A snapshot is only ever restored into the
+// same board built by the same program, so there is no versioning.
+class StateIo {
+ public:
+  // Save into an empty buffer.
+  StateIo() = default;
+  // Restore from a saved one.
+  explicit StateIo(std::span<const uint8_t> saved) : saved_(saved), restoring_(true) {}
+
+  bool restoring() const { return restoring_; }
+  // What was saved.
+  std::vector<uint8_t> take() { return std::move(bytes_); }
+
+  template <class... Fields>
+  void operator()(Fields&... fields) {
+    (field(fields), ...);
+  }
+
+  void raw(void* data, size_t size) {
+    if (size == 0) return;
+    if (!restoring_) {
+      const auto* from = static_cast<const uint8_t*>(data);
+      bytes_.insert(bytes_.end(), from, from + size);
+      return;
+    }
+    if (size > saved_.size()) throw std::runtime_error("snapshot: too short for this board");
+    std::memcpy(data, saved_.data(), size);
+    saved_ = saved_.subspan(size);
+  }
+
+ private:
+  template <class T>
+  void field(T& value) {
+    static_assert(std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>, "name the fields of this type one by one");
+    raw(&value, sizeof value);
+  }
+  void field(std::string& text) { sequence(text); }
+  template <class T>
+  void field(std::vector<T>& items) {
+    sequence(items);
+  }
+  template <class T>
+  void field(std::deque<T>& items) {
+    sequence(items);
+  }
+  template <class Items>
+  void sequence(Items& items) {
+    uint64_t count = items.size();
+    field(count);
+    if (restoring_) items.resize(count);
+    for (auto& item : items) field(item);
+  }
+
+  std::vector<uint8_t> bytes_;
+  std::span<const uint8_t> saved_;
+  bool restoring_ = false;
+};
+
+}  // namespace costar::target
