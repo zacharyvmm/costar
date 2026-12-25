@@ -1,0 +1,23 @@
+# The data model of a FreeRTOS image (firmware/data_model) in
+# a build for Windows: LLP64, whose long has 4 bytes.
+# Registered only there; freertos_lp64.toml and freertos_ilp32.toml are the others.
+name = "freertos-data-model-llp64"
+
+[[machine]]
+name = "target"
+image = "freertos_data_model.so"
+
+[expect]
+trace = "freertos_llp64.trace"
+
+[[expect.event]]
+label = "sizeof_pointer"
+value = 8
+
+[[expect.event]]
+label = "sizeof_long"
+value = 4
+
+[[expect.event]]
+label = "sizeof_size_t"
+value = 8

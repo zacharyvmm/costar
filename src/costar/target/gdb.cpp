@@ -1,16 +1,7 @@
 #include "costar/target/gdb.hpp"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <charconv>
 #include <format>
 #include <system_error>
@@ -601,84 +592,6 @@ std::string GdbSession::monitor(const std::string& command) {
     if (stop == System::Stop::Stopped) return "the firmware ended at " + show_time(target_);
   }
   return show_time(target_);
-}
-
-// ── TCP ───────────────────────────────────────────────────────────────
-
-namespace {
-
-[[noreturn]] void fail(const std::string& what) { throw std::system_error(errno, std::generic_category(), "GDB server: " + what); }
-
-class Socket final : public GdbSession::Line {
- public:
-  explicit Socket(int fd) : fd_(fd) {
-    const int on = 1;
-    ::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
-  }
-  ~Socket() { ::close(fd_); }
-  Socket(const Socket&) = delete;
-  Socket& operator=(const Socket&) = delete;
-
-  void write(std::string_view bytes) override {
-    while (!bytes.empty()) {
-      const ssize_t sent = ::send(fd_, bytes.data(), bytes.size(), MSG_NOSIGNAL);
-      if (sent < 0 && errno == EINTR) continue;
-      if (sent <= 0) return;  // read() will find out
-      bytes.remove_prefix(static_cast<size_t>(sent));
-    }
-  }
-
-  std::optional<std::string> read(bool wait) override {
-    for (;;) {
-      pollfd ready{.fd = fd_, .events = POLLIN, .revents = 0};
-      const int count = ::poll(&ready, 1, wait ? -1 : 0);
-      if (count == 0) return "";
-      if (count < 0 && errno == EINTR) continue;
-      std::array<char, 4096> buffer;
-      const ssize_t size = ::recv(fd_, buffer.data(), buffer.size(), 0);
-      if (size < 0 && errno == EINTR) continue;
-      if (size <= 0) return std::nullopt;
-      return std::string(buffer.data(), static_cast<size_t>(size));
-    }
-  }
-
- private:
-  int fd_;
-};
-
-}  // namespace
-
-GdbServer::GdbServer(uint16_t port) : listener_(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) {
-  if (listener_ < 0) fail("socket");
-  const int on = 1;
-  ::setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  address.sin_port = htons(port);
-  socklen_t size = sizeof address;
-  const bool listening = ::bind(listener_, reinterpret_cast<const sockaddr*>(&address), sizeof address) == 0 &&
-                         ::listen(listener_, 1) == 0 &&
-                         ::getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size) == 0;
-  if (!listening) {
-    const int error = errno;
-    ::close(listener_);
-    errno = error;
-    fail(std::format("port {}", port));
-  }
-  port_ = ntohs(address.sin_port);
-}
-
-GdbServer::~GdbServer() { ::close(listener_); }
-
-GdbSession::End GdbServer::serve(DebugTarget& target) {
-  int fd;
-  do {
-    fd = ::accept4(listener_, nullptr, nullptr, SOCK_CLOEXEC);
-  } while (fd < 0 && errno == EINTR);
-  if (fd < 0) fail("accept");
-  Socket line(fd);
-  return GdbSession(target, line).serve();
 }
 
 }  // namespace costar::target

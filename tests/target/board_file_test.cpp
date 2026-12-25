@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <set>
 #include <string>
 
@@ -22,7 +23,7 @@ struct Files {
   fs::path dir;
   Files() {
     static int next = 0;
-    dir = fs::temp_directory_path() / ("costar-boards-" + std::to_string(::getpid()) + "-" + std::to_string(next++));
+    dir = fs::temp_directory_path() / ("costar-boards-" + std::to_string(std::random_device{}()) + "-" + std::to_string(next++));
     fs::create_directories(dir);
   }
   ~Files() { fs::remove_all(dir); }
@@ -37,7 +38,7 @@ struct Files {
       load_board(file);
     } catch (const std::runtime_error& e) {
       std::string what = e.what();
-      const std::string prefix = dir.string() + "/";
+      const std::string prefix = (dir / "").string();
       for (size_t at; (at = what.find(prefix)) != std::string::npos;) what.erase(at, prefix.size());
       return what;
     }
@@ -154,9 +155,10 @@ TEST_CASE("a scenario's board is a name or a file, beside it, with the images or
   Files here, images;
   here.write("mine.toml", kChip);
   images.write("theirs.toml", kChip);
+  const std::string image = fs::absolute(ARM_DATA_DIR "/stm32_boots.elf").generic_string();
   const auto board = [&](const std::string& name) {
     const Scenario scenario =
-        parse_scenario("[[machine]]\nname = \"mcu\"\nimage = \"" + std::string(ARM_DATA_DIR) + "/stm32_boots.elf\"\nboard = \"" +
+        parse_scenario("[[machine]]\nname = \"mcu\"\nimage = \"" + image + "\"\nboard = \"" +
                            name + "\"\n", here.dir / "test.toml", {images.dir});
     return scenario.machines.at(0).target.value().board.name;
   };
@@ -164,7 +166,7 @@ TEST_CASE("a scenario's board is a name or a file, beside it, with the images or
   CHECK(board("mine.toml") == "mine");
   CHECK(board("theirs") == "theirs");
   CHECK(board("theirs.toml") == "theirs");
-  CHECK(board((images.dir / "theirs.toml").string()) == "theirs");
+  CHECK(board((images.dir / "theirs.toml").generic_string()) == "theirs");
   CHECK(board("stm32f4_disco") == "stm32f4_disco");
   CHECK_THROWS_WITH_AS(board("nothing"), doctest::Contains(("machine 'mcu': board 'nothing': no board 'nothing' (looked in " +
                                                             here.dir.string() + ", " + images.dir.string()).c_str()),

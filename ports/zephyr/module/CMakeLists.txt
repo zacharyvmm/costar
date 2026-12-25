@@ -7,6 +7,10 @@
 if(CONFIG_ARCH_POSIX AND NOT CONFIG_64BIT)
   zephyr_compile_options(-fPIC)
 endif()
+# The same results on every host: see costar_same_arithmetic_everywhere().
+if(CONFIG_ARCH_POSIX)
+  zephyr_compile_options(-ffp-contract=off)
+endif()
 
 if(CONFIG_COSTAR_UART OR CONFIG_COSTAR_FLASH OR CONFIG_COSTAR_ENTROPY OR CONFIG_COSTAR_GPIO OR CONFIG_COSTAR_CAN
    OR CONFIG_COSTAR_WDT OR CONFIG_COSTAR_THREAD_INFO OR CONFIG_COSTAR_I2C OR CONFIG_COSTAR_SPI

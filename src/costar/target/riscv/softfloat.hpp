@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "costar/target/host_fma.hpp"
 #include "costar/uint128.hpp"
 
 // IEEE 754 binary32 and binary64 as RISC-V defines them: every rounding mode,
@@ -14,8 +15,7 @@
 //
 // Computed with integers, so results and flags don't depend on the host.  Once
 // the inexact flag is up, most results come from the host's own arithmetic
-// instead, which can then only give the same answer (see host_result).  Files
-// that include this are compiled with -ffp-contract=off.
+// instead, which can then only give the same answer (see host_result).
 namespace costar::target::riscv::softfloat {
 
 enum class Round : uint8_t { NearestEven = 0, ToZero = 1, Down = 2, Up = 3, NearestMax = 4 };
@@ -272,7 +272,8 @@ Bits multiply(Context& context, Bits a, Bits b) {
 // a * b + c, rounded once.
 template <class Bits>
 Bits multiply_add(Context& context, Bits a, Bits b, Bits c) {
-  if (Bits quick; host_usable<Bits>(context) && host_result(std::fma(to_host(a), to_host(b), to_host(c)), quick)) {
+  if (Bits quick; kHostFma && host_usable<Bits>(context) &&
+                  host_result(std::fma(to_host(a), to_host(b), to_host(c)), quick)) {
     return quick;
   }
   const bool undefined_product = (is_infinite(a) && is_zero(b)) || (is_zero(a) && is_infinite(b));

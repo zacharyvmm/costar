@@ -6,11 +6,13 @@
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #endif
 
 #include <cstddef>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "costar/devices.hpp"
@@ -51,8 +53,35 @@ bool interrupted(int error);
 bool would_block(int error);  // or, from connect(), is under way
 [[noreturn]] void fail(const std::string& what, int error);
 
-// Whether the socket can be written now (a connection has been made or has failed).
-bool writable(SocketHandle socket);
+// Whether the socket can be written (a connection has been made or has failed),
+// or read (or a client is waiting, or the peer has closed it), within `wait_ms`;
+// negative: however long that takes, but a signal can end the wait.
+bool writable(SocketHandle socket, int wait_ms = 0);
+bool readable(SocketHandle socket, int wait_ms = 0);
+
+// An owned socket.
+class Socket {
+ public:
+  Socket() = default;
+  explicit Socket(int type) : handle_(open_socket(type)) {
+    if (!*this) fail("socket", last_error());
+  }
+  ~Socket() { reset(); }
+  Socket(Socket&& other) noexcept : handle_(std::exchange(other.handle_, kNoSocket)) {}
+  Socket& operator=(Socket&& other) noexcept {
+    reset(std::exchange(other.handle_, kNoSocket));
+    return *this;
+  }
+  SocketHandle get() const { return handle_; }
+  explicit operator bool() const { return handle_ != kNoSocket; }
+  void reset(SocketHandle handle = kNoSocket) {
+    if (*this) close_socket(handle_);
+    handle_ = handle;
+  }
+
+ private:
+  SocketHandle handle_ = kNoSocket;
+};
 
 // ── Streams (StreamLink), on file descriptors ─────────────────────────
 

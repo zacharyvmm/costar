@@ -13,7 +13,8 @@
 namespace costar {
 
 // The variables of a loaded firmware image (a shared object), by the names in
-// its file's symbol table: statics too, unless the file is stripped.
+// its file's symbol table: statics too, unless the file is stripped.  The
+// table is in the system's own format (image_symbols_<os>.cpp).
 class ImageSymbols final : public CpuMemory {
  public:
   // `inside` points to a function of the loaded copy of `file`.
@@ -31,6 +32,7 @@ class ImageSymbols final : public CpuMemory {
     uint64_t end;
     bool writable;
   };
+  void add(std::string_view name, Symbol symbol);
   const Range* find(uint64_t address, size_t size) const;
 
   std::string file_;

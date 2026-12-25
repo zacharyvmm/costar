@@ -85,7 +85,7 @@ class RegisterScript {
 };
 
 inline std::string machine(const std::string& name, const std::filesystem::path& firmware, const std::string& board) {
-  return "[[machine]]\nname = \"" + name + "\"\nimage = \"" + firmware.string() + "\"\nboard = \"" + board + "\"\n";
+  return "[[machine]]\nname = \"" + name + "\"\nimage = \"" + firmware.generic_string() + "\"\nboard = \"" + board + "\"\n";
 }
 
 inline uint32_t ram_word(World& world, uint32_t machine, uint32_t n) {

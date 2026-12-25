@@ -394,6 +394,13 @@ if(COSTAR_QEMU_PLUGIN AND COSTAR_CLANG AND CMAKE_OBJCOPY)
             --images ${qnx_images} --images ${image_dir})
   set_tests_properties(qemu_qnx_example PROPERTIES
     PASS_REGULAR_EXPRESSION "stand-in: gic v2, device tree" SKIP_REGULAR_EXPRESSION "${no_qemu}" TIMEOUT 120)
+elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME qemu COMMAND ${CMAKE_COMMAND} -E echo "SKIP: machines that QEMU emulates need a Linux host")
+  set_tests_properties(qemu PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+  add_test(NAME cli_qemu_needs_linux
+    COMMAND ${CMAKE_COMMAND} "-DCOMMAND=$<TARGET_FILE:costar-cli>;run;${CMAKE_CURRENT_SOURCE_DIR}/cli/qemu_machine.toml"
+            "-DMESSAGE=machine 'guest': costar runs machines that QEMU emulates on Linux only"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/expect_failure.cmake)
 endif()
 # Linux, given its images (tests/qemu/fetch_images.sh).
 set(COSTAR_QEMU_IMAGES "" CACHE PATH "Linux images for the qemu_linux_* tests, from tests/qemu/fetch_images.sh")
@@ -409,10 +416,13 @@ if(COSTAR_QEMU_PLUGIN AND COSTAR_QEMU_IMAGES AND Python3_FOUND)
 endif()
 
 # Images have the data model of the build: ILP32 in a 32-bit one
-# (cmake/toolchains/linux-i686.cmake), LP64 in a 64-bit one.  Only the
-# build's own expectations hold, so only those are registered.
+# (cmake/toolchains/linux-i686.cmake), LP64 in a 64-bit one, and LLP64 on
+# Windows.  Only the build's own expectations hold, so only those are
+# registered.
 if(CMAKE_SIZEOF_VOID_P EQUAL 4)
   set(data_model ilp32)
+elseif(WIN32)
+  set(data_model llp64)
 else()
   set(data_model lp64)
 endif()

@@ -80,6 +80,7 @@ add_library(costar
   src/costar/target/coverage.cpp
   src/costar/target/elf.cpp
   src/costar/target/gdb.cpp
+  src/costar/target/gdb_server.cpp
   src/costar/target/history.cpp
   src/costar/target/line_table.cpp
   src/costar/target/riscv/boards.cpp
@@ -144,7 +145,9 @@ add_library(costar
   src/costar/world_debug.cpp)
 # What depends on the operating system.
 if(WIN32)
-  target_sources(costar PRIVATE src/costar/cli_process_windows.cpp src/costar/forked_engine_none.cpp src/costar/host_windows.cpp src/costar/os_windows.cpp
+  target_sources(costar PRIVATE src/costar/cli_process_windows.cpp src/costar/forked_engine_none.cpp
+                                src/costar/host_windows.cpp src/costar/image_symbols_windows.cpp
+                                src/costar/os_windows.cpp
                                 src/costar/terminal_windows.cpp)
   # windows.h otherwise defines min, max and interface as macros, which costar's headers use as names.
   target_compile_definitions(costar PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -153,9 +156,11 @@ else()
   target_sources(costar PRIVATE src/costar/cli_process_posix.cpp src/costar/host_posix.cpp src/costar/os_posix.cpp
                                 src/costar/terminal_posix.cpp)
   if(APPLE)
-    target_sources(costar PRIVATE src/costar/forked_engine_none.cpp src/costar/host_macos.cpp src/costar/os_macos.cpp)
+    target_sources(costar PRIVATE src/costar/forked_engine_none.cpp src/costar/host_macos.cpp
+                                  src/costar/image_symbols_macos.cpp src/costar/os_macos.cpp)
   else()
-    target_sources(costar PRIVATE src/costar/forked_engine_linux.cpp src/costar/host_linux.cpp src/costar/os_linux.cpp)
+    target_sources(costar PRIVATE src/costar/forked_engine_linux.cpp src/costar/host_linux.cpp
+                                  src/costar/image_symbols_linux.cpp src/costar/os_linux.cpp)
   endif()
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -181,16 +186,12 @@ target_compile_options(costar PRIVATE -Wall -Wextra)
 set_source_files_properties(src/costar/debug.cpp src/costar/fiber_cpu.cpp
   PROPERTIES COMPILE_OPTIONS "-g;$<$<CXX_COMPILER_ID:Clang,AppleClang>:-fstandalone-debug>")
 costar_optimize_by_default(costar -O3)  # as in a Release build
-# Target arithmetic is defined operation by operation: the host's compiler must
-# not fuse a multiplication with the addition behind it.
-set_source_files_properties(src/costar/target/riscv/hart.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+costar_same_arithmetic_everywhere(costar)
 # Where an uninstalled costar finds its boards.
 set_source_files_properties(src/costar/target/board_file.cpp PROPERTIES
                             COMPILE_DEFINITIONS COSTAR_BOARDS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/boards")
 set_source_files_properties(src/costar/part_file.cpp PROPERTIES
                             COMPILE_DEFINITIONS COSTAR_PARTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/parts")
-# A part's arithmetic, like a target's, is the same whatever the host.
-set_source_files_properties(src/costar/part_script.cpp src/costar/part_model.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 costar_instrument(costar)
 
 # ── The QEMU plugin ───────────────────────────────────────────────────
@@ -224,6 +225,7 @@ add_executable(costar-cli apps/costar/main.cpp apps/costar/thermal_plant.cpp)
 target_link_libraries(costar-cli PRIVATE costar)
 set_target_properties(costar-cli PROPERTIES OUTPUT_NAME costar)
 costar_optimize_by_default(costar-cli)
+costar_same_arithmetic_everywhere(costar-cli)
 costar_instrument(costar-cli)
 
 # ── The gRPC server (optional) ────────────────────────────────────────
@@ -257,6 +259,7 @@ if(COSTAR_BUILD_GRPC)
   costar_optimize_by_default(costar_grpc)
   costar_instrument(costar_grpc)
   costar_optimize_by_default(costar-grpc)
+  costar_same_arithmetic_everywhere(costar-grpc)
   costar_instrument(costar-grpc)
 endif()
 

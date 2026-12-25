@@ -30,7 +30,7 @@ execute_process(
           ${SOURCE}/cli/failed_expectation.toml ${SOURCE}/cli/no_expect.toml ${SOURCE}/cli/hang.toml
           --images ${IMAGES} --artifacts ${DIR}/art --junit ${DIR}/junit.xml --timeout-s 1
   RESULT_VARIABLE result OUTPUT_VARIABLE out ERROR_VARIABLE out)
-if(NOT result EQUAL 1 OR NOT out MATCHES "\n  artifacts: [^\n]*/art/golden-diff-[0-9a-f]+\n")
+if(NOT result EQUAL 1 OR NOT out MATCHES "\n  artifacts: [^\n]*/art[/\\\\]golden-diff-[0-9a-f]+\n")
   message(FATAL_ERROR "costar test exited ${result}:\n${out}")
 endif()
 

@@ -30,7 +30,7 @@ class Outside {
 // A named piece of a firmware's memory.
 struct Symbol {
   uint64_t address;
-  uint64_t size;
+  uint64_t size;  // 0: not known
 };
 
 // A register of a CPU's, by the name that GDB has for it.

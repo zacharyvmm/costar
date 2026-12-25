@@ -44,6 +44,7 @@
 #include <utility>
 #include <vector>
 
+#include "costar/os.hpp"
 #include "costar/target/board_file.hpp"
 #include "costar/target/system.hpp"
 
@@ -407,6 +408,7 @@ int run(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  costar::os::keep_newlines();
   std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);  // a run that is cut short shows what it said
   try {
     return run(argc, argv);

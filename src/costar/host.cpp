@@ -49,30 +49,6 @@ std::string format_address(const sockaddr_in& address) {
   return std::string(host) + ":" + std::to_string(ntohs(address.sin_port));
 }
 
-// An owned socket.
-class Socket {
- public:
-  Socket() = default;
-  explicit Socket(int type) : handle_(open_socket(type)) {
-    if (!*this) fail("socket", last_error());
-  }
-  ~Socket() { reset(); }
-  Socket(Socket&& other) noexcept : handle_(std::exchange(other.handle_, kNoSocket)) {}
-  Socket& operator=(Socket&& other) noexcept {
-    reset(std::exchange(other.handle_, kNoSocket));
-    return *this;
-  }
-  SocketHandle get() const { return handle_; }
-  explicit operator bool() const { return handle_ != kNoSocket; }
-  void reset(SocketHandle handle = kNoSocket) {
-    if (*this) close_socket(handle_);
-    handle_ = handle;
-  }
-
- private:
-  SocketHandle handle_ = kNoSocket;
-};
-
 std::string bound_address(SocketHandle socket) {
   sockaddr_in address{};
   socklen_t length = sizeof(address);

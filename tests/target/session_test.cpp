@@ -27,7 +27,7 @@ const BoardSource& toy_boards() {
 
 Scenario parse(const std::string& text) { return parse_scenario(text, "test.toml", {}, {}, toy_boards()); }
 
-std::string quoted(const std::filesystem::path& file) { return "\"" + file.string() + "\""; }
+std::string quoted(const std::filesystem::path& file) { return "\"" + file.generic_string() + "\""; }
 
 std::string target_machine(const std::string& name, const std::filesystem::path& file, const std::string& more = "") {
   return "[[machine]]\nname = \"" + name + "\"\nimage = " + quoted(file) + "\nboard = \"toy\"\n" + more + "\n";

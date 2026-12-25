@@ -47,8 +47,8 @@ class ForkServer {
 
  private:
   ForkServer(int socket, int process) : socket_(socket), process_(process) {}
-  int socket_;   // to the process that waits
-  int process_;  // its number
+  [[maybe_unused]] int socket_;   // to the process that waits
+  [[maybe_unused]] int process_;  // its number
 };
 
 }  // namespace costar

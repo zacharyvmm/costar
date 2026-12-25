@@ -23,11 +23,12 @@ if(NOT result EQUAL 1 OR NOT "${lines}" STREQUAL "${expected}"
 endif()
 
 # The printed command reproduces the failure.
-separate_arguments(reproduce UNIX_COMMAND "${CMAKE_MATCH_1}")
+string(REPLACE "\\" "\\\\" command "${CMAKE_MATCH_1}")  # which CMake, unlike a shell, takes for escapes in quotes too
+separate_arguments(reproduce UNIX_COMMAND "${command}")
 execute_process(COMMAND ${reproduce} RESULT_VARIABLE result OUTPUT_VARIABLE trace ERROR_VARIABLE err)
 if(NOT result EQUAL 1 OR NOT err MATCHES "expect.event 1: expected initiator got_pong 2, but it never happened"
    OR NOT trace MATCHES "\n3000000 m1 rx link 5001\n")
-  message(FATAL_ERROR "${CMAKE_MATCH_1}\nexited ${result}:\n${err}")
+  message(FATAL_ERROR "${command}\nexited ${result}:\n${err}")
 endif()
 
 # JUnit: the base configuration and each combination.

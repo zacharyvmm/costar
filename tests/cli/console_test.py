@@ -198,20 +198,24 @@ def pty_bridge():
         trace = os.path.join(directory, "trace")
         process = subprocess.Popen([costar, "run", bridged, "--images", images, "--trace", trace],
                                    stderr=subprocess.PIPE)
-        said = process.stderr.readline()
-        assert b"echo.uart is bridged at /dev/pts/" in said, said
-        terminal = os.open(link, os.O_RDWR | os.O_NOCTTY)
-        os.write(terminal, b"ok")
-        read_until(terminal, b"OK")
-        os.close(terminal)
+        try:
+            said = process.stderr.readline()
+            address = os.readlink(link)  # /dev/pts/N on Linux, /dev/ttysN on macOS
+            assert address.startswith("/dev/") and f"echo.uart is bridged at {address}\n".encode() in said, (said, address)
+            terminal = os.open(link, os.O_RDWR | os.O_NOCTTY)
+            os.write(terminal, b"ok")
+            read_until(terminal, b"OK")
+            os.close(terminal)
 
-        process.send_signal(signal.SIGINT)
-        status = process.wait(timeout=5)
-        assert status == 0, f"exit status {status}: {process.stderr.read()!r}"
-        assert not os.path.lexists(link), "the pty's link was left behind"
-        with open(trace) as written:
-            assert "m0 rx uart 6f6b\n" in written.read()
-        assert sorted(os.listdir(directory)) == ["bridged.toml", "trace"]
+            process.send_signal(signal.SIGINT)
+            status = process.wait(timeout=5)
+            assert status == 0, f"exit status {status}: {process.stderr.read()!r}"
+            assert not os.path.lexists(link), "the pty's link was left behind"
+            with open(trace) as written:
+                assert "m0 rx uart 6f6b\n" in written.read()
+            assert sorted(os.listdir(directory)) == ["bridged.toml", "trace"]
+        finally:
+            process.kill()  # nothing, unless a check above failed
 
 
 console(lambda master, process: os.write(master, b"\x1d"))  # Ctrl-]

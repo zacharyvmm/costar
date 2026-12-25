@@ -74,10 +74,18 @@ void check_against_host() {
       std::fesetround(FE_TONEAREST);
       const Host expected = result;
       const Bits expected_bits = std::isnan(expected) ? sf::kNaN<Bits> : std::bit_cast<Bits>(expected);
+#ifdef __aarch64__
+      // Arm looks for underflow before rounding, RISC-V and x86 after it: they
+      // may differ where rounding makes the smallest normal number.
+      const bool any_underflow = (expected_bits & ~sf::kSign<Bits>) == Bits{1} << sf::kFractionBits<Bits>;
+#else
+      constexpr bool any_underflow = false;
+#endif
+      const uint8_t compared = any_underflow ? static_cast<uint8_t>(~sf::kUnderflow) : uint8_t{0xFF};
       uint8_t our_flags = before;
       sf::Context context{rounding.ours, our_flags};
       const Bits bits = ours(context);
-      if (bits == expected_bits && our_flags == (flags | before)) return;
+      if (bits == expected_bits && ((our_flags ^ (flags | before)) & compared) == 0) return;
       ++wrong;
       if (wrong <= 5) MESSAGE(what, " ", a, " ", b, " ", c, " rounding ", round % 4, ": ", bits, " not ", expected_bits, ", flags ", our_flags, " not ", flags);
     };
@@ -95,7 +103,7 @@ void check_against_host() {
     }
     // An infinity times zero plus a NaN: RISC-V says invalid, x86 leaves it open.
     const bool open = sf::is_nan(c) && ((sf::is_infinite(a) && sf::is_zero(b)) || (sf::is_zero(a) && sf::is_infinite(b)));
-    if (!open) {
+    if (!open && costar::target::kHostFma) {
       compare("multiply-add", [&](auto& context) { return sf::multiply_add(context, a, b, c); },
               [](Host x, Host y, Host z) { return std::fma(x, y, z); });
     }
