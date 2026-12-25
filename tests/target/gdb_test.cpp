@@ -27,9 +27,15 @@ Program counting() {
 }
 constexpr uint32_t kLoop = kCode + 0x3C;
 
+BoardSpec board_at(uint64_t hz) {
+  BoardSpec spec = board();
+  spec.core.hz = hz;
+  return spec;
+}
+
 struct Reversible {
-  explicit Reversible(const Program& program, History::Limits limits = {})
-      : history(out, limits), system(board(), program.image(), history) {
+  explicit Reversible(const Program& program, History::Limits limits = {}, uint64_t hz = 1'000'000'000)
+      : history(out, limits), system(board_at(hz), program.image(), history) {
     history.start(system);
   }
   Recorder out;
@@ -82,6 +88,21 @@ TEST_CASE("breakpoints, watchpoints and steps stop at exact times") {
   CHECK(answers[14] == "T05thread:1;");
   CHECK(answers[15] == hex("6139 ns, cycle 6139\n"));
   CHECK(answers[16] == "OK");
+}
+
+TEST_CASE("above 1 GHz a step is still one instruction") {
+  constexpr uint64_t kHz = 4'000'000'000;
+  Recorder out;
+  System system(board_at(kHz), counting().image(), out);
+  DebugTarget target(system);
+  Machine slower(counting());
+  for (uint64_t cycle = 1; cycle <= 200; ++cycle) {
+    CHECK(talk(target, {"s"}) == std::vector<std::string>{"T05thread:1;"});
+    slower.run(cycle);
+    REQUIRE(system.core().cycles() == cycle);
+    REQUIRE(system.now() == cycle / 4);
+    REQUIRE(system.core().pc() == slower.system.core().pc());
+  }
 }
 
 TEST_CASE("a debugged run is the run that nobody debugs") {
@@ -157,34 +178,43 @@ TEST_CASE("firmware that fails stops once to be looked at; one that ends is gone
 }
 
 TEST_CASE("every instruction can be stepped back, through sleep and output, and the outside sees nothing twice") {
-  Reversible machine(counting());
-  Recorder reference_out;
-  System reference(board(), counting().image(), reference_out);
+  uint64_t ghz = 1;
+  SUBCASE("at 1 GHz") {}
+  SUBCASE("at 3 GHz") { ghz = 3; }
+  SUBCASE("at 8 GHz") { ghz = 8; }
+  CAPTURE(ghz);
+  Reversible machine(counting(), {}, ghz * 1'000'000'000);
   std::vector<std::vector<uint8_t>> states;
   // The last instructions before the core sleeps, and two after it wakes.
-  while (machine.history.run(4090) == System::Stop::Sent) {
+  while (machine.history.run(4090 / ghz) == System::Stop::Sent) {
   }
   while (machine.system.core().read_register(s1) == 0) {
     const bool awake = machine.system.core().idle_cycles() == 0;
     if (awake) states.push_back(machine.system.save());
-    machine.history.run(awake ? machine.system.now() + 1 : machine.system.next_event());
+    const Time next = machine.system.next_event();
+    awake || next == machine.system.now() ? machine.history.step() : machine.history.run(next);
   }
   REQUIRE(states.size() > 1000);
   const std::vector<std::string> events = machine.out.events;
   const std::vector<uint8_t> last = machine.system.save();
   const Time end = machine.system.now();
+  const uint64_t cycles = machine.system.cycles();
 
   for (size_t i = 0; i < 40; ++i) {
     REQUIRE(machine.history.step_back());
     REQUIRE(machine.system.save() == states[states.size() - 1 - i]);
   }
   while (machine.system.now() < end) machine.history.run(end);
+  while (machine.system.cycles() < cycles) machine.history.step();
   CHECK(machine.system.save() == last);
   CHECK(machine.out.events == events);
 }
 
 TEST_CASE("going back finds the last breakpoint, and the beginning") {
-  Reversible machine(counting(), {.interval = 700, .bytes = 2'000'000});  // so that snapshots are dropped
+  uint64_t hz = 1'000'000'000;
+  SUBCASE("at 1 GHz") {}
+  SUBCASE("at 5 GHz") { hz *= 5; }
+  Reversible machine(counting(), {.interval = 700, .bytes = 2'000'000}, hz);  // so that snapshots are dropped
   while (machine.history.run(1'500'000) != System::Stop::Horizon) {
   }
   machine.system.core().set_breakpoint(kLoop, true);
@@ -230,6 +260,41 @@ TEST_CASE("what arrived is part of the past; a change there starts another futur
   CHECK(sum() == 102);
   while (machine.system.now() > changed_at) REQUIRE(machine.history.step_back());
   CHECK(sum() == 100);
+}
+
+TEST_CASE("the past is exact between two instructions of one nanosecond") {
+  Reversible machine(counting(), {}, 4'000'000'000);
+  const auto count = [&] { return machine.system.core().read_register(s0); };
+  const auto steps = [&](int n) {
+    while (n-- > 0) machine.history.step();
+  };
+  machine.history.run(100);
+  steps(2);
+  const uint64_t counted = count();
+  machine.system.core().write_register(s0, 500);
+  machine.history.changed();
+  machine.history.receive("uart0", {7});
+  REQUIRE(machine.system.core().cycles() == 402);
+  steps(1);
+  const std::vector<uint8_t> next = machine.system.save();
+  REQUIRE(machine.system.now() == 100);
+  const auto run_on = [&] {
+    while (machine.system.now() < 300) machine.history.run(300);
+  };
+  run_on();
+  const std::vector<uint8_t> later = machine.system.save();
+
+  while (machine.system.now() > 100) REQUIRE(machine.history.step_back());  // to its last cycle, 403
+  CHECK((machine.system.save() == next));
+  REQUIRE(machine.history.step_back());
+  CHECK(machine.system.core().cycles() == 402);
+  CHECK(count() == 500);
+  run_on();
+  CHECK((machine.system.save() == later));
+
+  while (machine.system.core().cycles() > 401) REQUIRE(machine.history.step_back());
+  steps(1);
+  CHECK(count() == counted);  // running again doesn't repeat what the debugger did
 }
 
 TEST_CASE("the server listens on this computer, on a port of its own") {

@@ -5,7 +5,7 @@
 namespace costar::target {
 
 // What a debugger drives: a system, and whatever makes its time pass.  This
-// one runs the system alone; a machine in a scenario overrides run() to take
+// one runs the system alone; a machine in a scenario overrides go() to take
 // the rest of its world along.
 class DebugTarget {
  public:
@@ -17,9 +17,14 @@ class DebugTarget {
   System& system() const { return *system_; }
   // Its time, which goes on while its machine is off.
   virtual Time now() const { return system_->now(); }
+  // The system's, and those of the systems before it.
+  virtual uint64_t cycles() const { return system_->cycles(); }
 
   // As System::run().
-  virtual System::Stop run(Time horizon) { return system_->run(horizon); }
+  System::Stop run(Time horizon) { return go(horizon, System::kNoPause); }
+  // One cycle: an instruction, if the core is awake.  It may stop before that,
+  // as run() does.
+  System::Stop step() { return go(time_add(now(), 1), cycles() + 1); }
   // As System::next_event(), for everything that run() runs.
   virtual Time next_event() const { return system_->next_event(); }
   // The debugger wrote registers or memory.
@@ -40,6 +45,13 @@ class DebugTarget {
 
  protected:
   DebugTarget() = default;
+  // Until `horizon`, or until cycles() is `pause`: Stop::Paused.
+  virtual System::Stop go(Time horizon, uint64_t pause) {
+    system_->pause_at(pause);
+    const System::Stop stop = system_->run(horizon);
+    system_->pause_at(System::kNoPause);
+    return stop;
+  }
   void attach(System& system) { system_ = &system; }
 
  private:

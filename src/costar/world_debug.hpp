@@ -51,7 +51,7 @@ class WorldDebugTarget final : public target::ReversibleTarget, private target::
 
   // ── DebugTarget ─────────────────────────────────────────────────────
   Time now() const override;
-  target::System::Stop run(Time horizon) override;
+  uint64_t cycles() const override;
   Time next_event() const override;
   void changed() override;
   bool reversible() const override { return reversible_; }
@@ -64,11 +64,12 @@ class WorldDebugTarget final : public target::ReversibleTarget, private target::
 
   std::vector<uint8_t> save() override;
   void restore(std::span<const uint8_t> saved) override;
-  target::System::Stop advance(Time horizon) override;
+  target::System::Stop go(Time horizon, uint64_t pause) override;
+  target::System::Stop advance(Time horizon, uint64_t pause) override;
   void forget_future() override;
   bool executes() const override { return cpu_.system() != nullptr && ReversibleTarget::executes(); }
 
-  target::System::Stop run_realtime(Time horizon);
+  target::System::Stop run_realtime(Time horizon, uint64_t pause);
 
   World& world_;
   const uint32_t machine_;
@@ -76,6 +77,7 @@ class WorldDebugTarget final : public target::ReversibleTarget, private target::
   const Options options_;
   bool reversible_ = false;
   Time reached_ = 0;  // everything before this has happened
+  uint64_t cycles_before_ = 0;  // of the systems that the machine had before this one
   std::unique_ptr<target::System> last_;  // the machine's, while it is off
   std::set<uint32_t> breakpoints_;
   std::set<std::tuple<uint32_t, uint32_t, target::Core::Watch>> watchpoints_;

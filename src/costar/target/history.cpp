@@ -12,22 +12,26 @@ void ReversibleTarget::begin() {
   take_snapshot(false);
 }
 
-System::Stop ReversibleTarget::run(Time horizon) {
+System::Stop ReversibleTarget::go(Time horizon, uint64_t pause) {
   for (;;) {
-    const bool due = now() >= time_add(snapshots_[snapshot_before(kNever)].at, interval_);
+    const bool due = now() >= time_add(snapshots_.back().at.at, interval_);
     if (due) take_snapshot(false);
     const Time next = std::max(now(), next_event());
     const Time stage = std::min(horizon, time_add(next, interval_));
-    const System::Stop stop = advance(stage);
+    const System::Stop stop = advance(stage, pause);
     if (stop != System::Stop::Horizon || now() >= horizon || stage == kNever) return stop;
   }
+}
+
+System::Stop ReversibleTarget::go_towards(Position to) {
+  return now() < to.at ? advance(to.at) : advance(time_add(now(), 1), to.cycles);
 }
 
 // ── Snapshots ─────────────────────────────────────────────────────────
 
 void ReversibleTarget::take_snapshot(bool keep) {
-  const auto place = std::ranges::upper_bound(snapshots_, now(), {}, &Snapshot::at);
-  const auto taken = snapshots_.insert(place, {.at = now(), .keep = keep, .state = save()});
+  const auto place = std::ranges::upper_bound(snapshots_, position(), {}, &Snapshot::at);
+  const auto taken = snapshots_.insert(place, {.at = position(), .keep = keep, .state = save()});
   bytes_ += taken->state.size();
   if (bytes_ > limits_.bytes) thin_out();
 }
@@ -47,15 +51,15 @@ void ReversibleTarget::thin_out() {
   snapshots_ = std::move(rest);
 }
 
-// The last one taken at `at` or before.
-size_t ReversibleTarget::snapshot_before(Time at) const {
-  const auto after = std::ranges::upper_bound(snapshots_, at, {}, &Snapshot::at);
+// The last one taken before `end`, or the first.
+size_t ReversibleTarget::snapshot_before(Position end) const {
+  const auto after = std::ranges::lower_bound(snapshots_, end, {}, &Snapshot::at);
   return static_cast<size_t>(std::max(after - snapshots_.begin(), std::ptrdiff_t{1}) - 1);
 }
 
 void ReversibleTarget::changed() {
   forget_future();
-  std::erase_if(snapshots_, [end = now()](const Snapshot& snapshot) { return snapshot.at > end; });
+  std::erase_if(snapshots_, [end = position()](const Snapshot& snapshot) { return snapshot.at > end; });
   bytes_ = 0;
   for (const Snapshot& snapshot : snapshots_) bytes_ += snapshot.state.size();
   take_snapshot(true);
@@ -64,20 +68,20 @@ void ReversibleTarget::changed() {
 // ── Backwards ─────────────────────────────────────────────────────────
 
 bool ReversibleTarget::step_back() {
-  const Time end = now();
-  for (size_t index = end == 0 ? 0 : snapshot_before(end - 1);; --index) {
+  const Position end = position();
+  for (size_t index = snapshot_before(end);; --index) {
     if (snapshots_[index].at >= end) return false;
     index = come_closer(index, end);
-    const Time from = snapshots_[index].at;
+    const Time from = snapshots_[index].at.at;
     // Look among the last instructions, then among more: one of a sleeping
     // core may be long ago.
     for (Time window = microseconds(10);; window = time_add(window, 15 * window)) {
       go_to(index);
-      const bool everything = window >= end - from;
-      const std::optional<Time> last = last_instruction_before(end, everything ? from : end - window);
+      const bool everything = window >= end.at - from;
+      const std::optional<Position> last = last_instruction_before(end, everything ? from : end.at - window);
       if (last) {
         go_to(index);
-        while (now() < *last) advance(*last);
+        while (position() < *last) go_towards(*last);
         return true;
       }
       if (everything) break;
@@ -91,41 +95,46 @@ bool ReversibleTarget::step_back() {
 
 // Stepping back is seldom done once: leave a snapshot not far before `end`, if
 // there is room for it, for the next time.  The snapshot to start from.
-size_t ReversibleTarget::come_closer(size_t index, Time end) {
+size_t ReversibleTarget::come_closer(size_t index, Position end) {
   const Snapshot& snapshot = snapshots_[index];
-  const bool far = end - snapshot.at > 2 * limits_.interval;
+  const bool far = end.at - snapshot.at.at > 2 * limits_.interval;
   const bool room = bytes_ + snapshot.state.size() <= limits_.bytes;
   if (!far || !room) return index;
   go_to(index);
-  const Time near = end - limits_.interval;
+  const Time near = end.at - limits_.interval;
   while (now() < near) advance(near);
-  if (now() >= end) return index;
+  if (now() >= end.at) return index;
   take_snapshot(false);
-  return snapshot_before(end - 1);
+  return snapshot_before(end);
 }
 
-// When the last instruction before `end` began, if that was at `from` or later.
-std::optional<Time> ReversibleTarget::last_instruction_before(Time end, Time from) {
+// Where the last instruction before `end` began, if that was at `from` or later.
+std::optional<ReversibleTarget::Position> ReversibleTarget::last_instruction_before(Position end, Time from) {
   while (now() < from) advance(from);
-  std::optional<Time> last;
-  while (now() < end) {
+  std::optional<Position> last;
+  while (position() < end) {
+    const Position here = position();
+    const Time next = std::min(next_event(), end.at);
     const bool awake = executes();
-    if (awake) last = now();
-    const Time next = awake ? now() + 1 : std::clamp(next_event(), now() + 1, end);
-    while (now() < next) advance(next);
+    if (awake) last = here;
+    if (!awake && next > here.at) {
+      while (now() < next) advance(next);
+    } else {
+      while (position() == here) go_towards({here.at, here.cycles + 1});
+    }
   }
   return last;
 }
 
 System::Stop ReversibleTarget::run_back() {
-  Time end = now();
-  for (size_t index = end == 0 ? 0 : snapshot_before(end - 1);; --index) {
-    const Time from = snapshots_[index].at;
+  Position end = position();
+  for (size_t index = snapshot_before(end);; --index) {
+    const Position from = snapshots_[index].at;
     go_to(index);
     unsigned stops = 0;
     const auto run_to_a_stop = [&] {
-      while (now() < end) {
-        if (advance(end) == System::Stop::Breakpoint) return now() < end;
+      while (position() < end) {
+        if (go_towards(end) == System::Stop::Breakpoint) return position() < end;
       }
       return false;
     };
@@ -139,7 +148,7 @@ System::Stop ReversibleTarget::run_back() {
       go_to(0);
       return System::Stop::Horizon;
     }
-    end = std::min(end, from + 1);  // a stop where the snapshot was taken is among the earlier ones
+    end = std::min(end, {from.at, from.cycles + 1});  // a stop where the snapshot was taken is among the earlier ones
   }
 }
 
@@ -171,14 +180,21 @@ void History::forget_future() {
   effects_shown_ = effects_;
 }
 
-System::Stop History::advance(Time horizon) {
+System::Stop History::advance(Time horizon, uint64_t pause) {
   System& s = system();
+  const Position never{kNever, System::kNoPause};
   for (;;) {
     const bool more = next_arrival_ < arrivals_.size();
-    const Time arrives = more ? arrivals_[next_arrival_].at : kNever;
-    const System::Stop stop = s.run(std::min(horizon, arrives));
-    const bool arrived = more && stop == System::Stop::Horizon && s.now() >= arrives;
-    if (!arrived) return stop;
+    const Position arrives = more ? arrivals_[next_arrival_].at : never;
+    const bool soon = s.now() >= arrives.at;  // in this nanosecond
+    const System::Stop stop = soon ? DebugTarget::go(horizon, std::min(pause, arrives.cycles))
+                                   : DebugTarget::go(std::min(horizon, arrives.at), pause);
+    const bool held = stop == System::Stop::Horizon || stop == System::Stop::Paused;
+    if (!more || !held) return stop;
+    if (position() < arrives) {
+      if (stop == System::Stop::Horizon && s.now() < horizon) continue;
+      return stop;
+    }
     const Arrival& arrival = arrivals_[next_arrival_++];
     if (arrival.frame) {
       s.receive(arrival.device, *arrival.frame);
@@ -189,11 +205,11 @@ System::Stop History::advance(Time horizon) {
 }
 
 void History::receive(std::string_view device, Frame frame) {
-  arrive({.at = system().now(), .device = std::string(device), .frame = std::move(frame)});
+  arrive({.at = position(), .device = std::string(device), .frame = std::move(frame)});
 }
 
 void History::input(std::string_view device, uint32_t reg, uint32_t value) {
-  arrive({.at = system().now(), .device = std::string(device), .frame = std::nullopt, .reg = reg, .value = value});
+  arrive({.at = position(), .device = std::string(device), .frame = std::nullopt, .reg = reg, .value = value});
 }
 
 void History::arrive(Arrival arrival) {
@@ -207,7 +223,7 @@ void History::arrive(Arrival arrival) {
 void History::settle() {
   const Time now = system().now();
   while (next_arrival_ < arrivals_.size() && !system().stopped()) {
-    if (advance(now) == System::Stop::Horizon) break;
+    if (advance(now, System::kNoPause) == System::Stop::Horizon) break;
   }
 }
 

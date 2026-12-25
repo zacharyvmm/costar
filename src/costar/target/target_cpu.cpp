@@ -88,7 +88,7 @@ void TargetCpu::watch(SystemWatcher* watcher) {
 Cpu::State TargetCpu::run(Time horizon) {
   if (!system_) return State::Exited;
   const System::Stop stop = system_->run_awake(horizon);
-  at_breakpoint_ = stop == System::Stop::Breakpoint;
+  at_breakpoint_ = stop == System::Stop::Breakpoint || stop == System::Stop::Paused;
   executed_to_ = stop == System::Stop::Horizon ? horizon : 0;
   report_stop();
   return state();
