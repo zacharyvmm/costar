@@ -17,13 +17,16 @@
 #include <thread>
 #include <string>
 #include <system_error>
+#include <utility>
 
 #include "costar/session.hpp"
 #include "costar/world.hpp"
 
 using costar::DeviceKind;
+using costar::Endpoint;
 using costar::Frame;
 using costar::milliseconds;
+using costar::Time;
 using costar::World;
 using costar::host_os::SocketHandle;
 
@@ -119,6 +122,50 @@ TEST_CASE("a UDP bridge connects firmware to a host socket") {
 
   world.run_realtime(milliseconds(50));
   CHECK(read_some(host) == Frame{'R', 7});  // answered to the last sender
+}
+
+TEST_CASE("what the host sent can be recorded, and sent again without it") {
+  // Frames that are there when polled at 5, 5 and 12 ms, two of them at once,
+  // among a plant-like timer's events and a wire's.
+  struct FakeLink final : costar::HostLink {
+    std::vector<Frame> waiting;
+    void send(const Frame&) override {}
+    std::vector<Frame> receive() override { return std::exchange(waiting, {}); }
+  };
+  const auto build = [](World& world) {
+    add_responder(world);
+    world.at(milliseconds(5) + 1, [&world] { world.machine(0).deliver("link", {'P', 9}); });
+  };
+  struct Arrival {
+    Time at;
+    Endpoint endpoint;
+    Frame frame;
+  };
+  std::vector<Arrival> recorded;
+  World live;
+  build(live);
+  auto owned = std::make_unique<FakeLink>();
+  FakeLink& link = *owned;
+  live.bridge({0, "link"}, std::move(owned));
+  live.record_host([&](Time at, const Endpoint& endpoint, const Frame& frame) { recorded.push_back({at, endpoint, frame}); });
+  for (const auto& [at, frames] : {std::pair{milliseconds(5), std::vector<Frame>{{'P', 1}, {'P', 2}}},
+                                   {milliseconds(12), std::vector<Frame>{{'P', 3}}}}) {
+    live.run_until(at);
+    link.waiting = frames;
+    live.poll_host();
+  }
+  live.run_until(milliseconds(20));
+  REQUIRE(recorded.size() == 3);
+  CHECK(recorded[0].at > milliseconds(5) + 1);  // the instant that something else had already
+  CHECK(recorded[1].at > recorded[0].at);
+
+  World again;
+  build(again);
+  for (const Arrival& arrival : recorded) {
+    again.at(arrival.at, [&again, &arrival] { again.machine(0).deliver(arrival.endpoint.device, arrival.frame); });
+  }
+  again.run_until(milliseconds(20));
+  CHECK(again.trace().format() == live.trace().format());
 }
 
 TEST_CASE("a TCP bridge carries length-prefixed frames, listening or connecting") {

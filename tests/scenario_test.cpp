@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 #include "costar/scenario.hpp"
@@ -392,6 +393,46 @@ address = "127.0.0.1:0"
   CHECK_THROWS_WITH(with({{"machine.mcu.cpu.ns_per_block", "0"}}), doctest::Contains("ns_per_block must be a number"));
   CHECK_THROWS_WITH(with({{"model.1.adress", "1"}}), doctest::Contains("unknown key 'adress'"));
   CHECK_THROWS_WITH(with({{"bridge.1.framing", "slip"}}), doctest::Contains("framing must be length or raw"));
+}
+
+TEST_CASE("a scenario extends another: its own keys come on top") {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "costar_extends_test";
+  std::filesystem::create_directories(dir / "base");
+  const auto write = [&](const char* name, const std::string& text) { std::ofstream(dir / name) << text; };
+  write("base/base.toml", kTwoBoards + std::string("[expect]\ntrace = \"base.trace\"\n"));
+  write("middle.toml", "extends = \"base/base.toml\"\nset = [\"machine.a.devices.uart.irq=9\"]\nduration_ms = 30\n");
+  const auto extended = [&](const std::string& text) { return parse_scenario(text, dir / "test.toml"); };
+
+  const Scenario s = extended(R"(
+extends = "middle.toml"
+name = "more"
+[[machine]]
+name = "c"
+[[input]]
+at_ms = 9
+target = "b.uart"
+send = "x"
+)");
+  CHECK(s.name == "more");
+  CHECK(s.duration == milliseconds(30));
+  REQUIRE(s.machines.size() == 3);
+  CHECK(s.machines[0].devices[0].irq == 9);
+  CHECK(s.machines[2].name == "c");
+  REQUIRE(s.inputs.size() == 4);
+  CHECK(s.inputs[3].at == milliseconds(9));
+  // Files that the base names are the base's.
+  CHECK(std::filesystem::weakly_canonical(*s.expected_trace) == std::filesystem::weakly_canonical(dir / "base" / "base.trace"));
+
+  CHECK(extended("extends = \"middle.toml\"\ninput = []\n").inputs.empty());
+  CHECK(extended("extends = \"middle.toml\"\nduration_ns = 7\n").duration == 7);
+  // --set reaches what was extended.
+  CHECK(parse_scenario("extends = \"middle.toml\"\n", dir / "test.toml", {}, {{"machine.a.devices.uart.irq", "4"}})
+            .machines[0].devices[0].irq == 4);
+  CHECK_THROWS(extended("extends = \"nowhere.toml\"\n"));
+  CHECK_THROWS(extended("set = [\"duration_ms=1\"]\n"));
+  write("loop.toml", "extends = \"loop.toml\"\n");
+  CHECK_THROWS(extended("extends = \"loop.toml\"\n"));
+  std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("sweeps: values or a range per key, and every combination") {

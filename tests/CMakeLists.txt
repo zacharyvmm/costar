@@ -5,7 +5,7 @@ FetchContent_Declare(doctest
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(doctest)
 
-add_executable(costar_tests main.cpp cpu_test.cpp freertos_test.cpp devices_test.cpp host_test.cpp models_test.cpp scenario_test.cpp
+add_executable(costar_tests main.cpp cpu_test.cpp freertos_test.cpp devices_test.cpp host_test.cpp models_test.cpp pcap_test.cpp scenario_test.cpp
   session_test.cpp trace_test.cpp wires_test.cpp)
 target_link_libraries(costar_tests PRIVATE costar doctest::doctest)
 if(NOT WIN32)

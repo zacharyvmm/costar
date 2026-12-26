@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -26,6 +27,18 @@ struct TargetSpec {
 
 // The board's devices, under the machine's names.
 std::vector<DeviceSpec> devices_of(const TargetSpec& spec);
+
+// Who needs to know a TargetCpu's Systems, which come and go: debuggers and
+// observers (Core::observe()).
+class SystemWatcher {
+ public:
+  virtual ~SystemWatcher() = default;
+  // The power came on, or a snapshot was restored: nothing has been executed yet.
+  virtual void started(System& system) = 0;
+  // The power went, or another System is about to replace it.  It stays as it
+  // was then for as long as the watcher keeps it.
+  virtual void ended(std::unique_ptr<System>) {}
+};
 
 // A machine's CPU that runs a target binary: a System, built again at every
 // power-on.  Persistent memories and the levels the world drives on inputs
@@ -57,7 +70,10 @@ class TargetCpu final : public Cpu, private Outside, private CpuMemory {
   bool at_breakpoint() const override { return at_breakpoint_; }
 
   // For debuggers: nullptr when off.
-  System* system() { return system_ ? &*system_ : nullptr; }
+  System* system() { return system_.get(); }
+  // Tell `watcher` (nullptr: nobody any more) about each System from now on,
+  // and about the one there is, if there is one.
+  void watch(SystemWatcher* watcher);
 
  private:
   std::string kind() const override { return "a target binary"; }
@@ -77,11 +93,14 @@ class TargetCpu final : public Cpu, private Outside, private CpuMemory {
   std::string_view machine_name(std::string_view board_device) const;
   std::string_view board_name(std::string_view machine_device) const;
   void report_stop();
+  void end_system();
+  void start_system();
 
   const ElfImage firmware_;
   const TargetSpec spec_;
   Outside& machine_;
-  std::optional<System> system_;
+  std::unique_ptr<System> system_;
+  SystemWatcher* watcher_ = nullptr;
   // Everything that starts before this has been executed (0: unknown, as
   // after a frame was sent).
   Time executed_to_ = 0;

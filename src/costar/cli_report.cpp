@@ -8,6 +8,7 @@
 #include <iterator>
 #include <stdexcept>
 
+#include "costar/cli_run.hpp"
 #include "costar/diff.hpp"
 #include "costar/os.hpp"
 
@@ -198,7 +199,8 @@ void Output::flush() noexcept {
 }
 
 TraceOutputs::TraceOutputs(const Scenario& scenario, TraceFilter filter, TraceFormat format, bool trace,
-                           std::optional<fs::path> trace_file, std::optional<fs::path> perfetto_file)
+                           std::optional<fs::path> trace_file, std::optional<fs::path> perfetto_file,
+                           std::optional<fs::path> pcap_file)
     : filter_(std::move(filter)),
       names_(machine_names(scenario)),
       format_(format),
@@ -209,9 +211,15 @@ TraceOutputs::TraceOutputs(const Scenario& scenario, TraceFilter filter, TraceFo
     perfetto_file_.emplace(std::move(perfetto_file));
     perfetto_file_->append(perfetto_.begin());
   }
+  if (pcap_file) {
+    capture_.emplace(scenario);
+    pcap_file_.emplace(std::move(pcap_file));
+    pcap_file_->append(capture_->begin());
+  }
 }
 
 void TraceOutputs::record(const TraceRecord& r) {
+  if (capture_) pcap_file_->append(capture_->packet(r));
   if (!filter_.keeps(r)) return;
   if (trace_) {
     switch (format_) {
@@ -231,16 +239,64 @@ void TraceOutputs::commit() {
   if (perfetto_file_) perfetto_file_->append(PerfettoTrace::end());
   if (trace_) trace_->commit();
   if (perfetto_file_) perfetto_file_->commit();
+  if (pcap_file_) pcap_file_->commit();
 }
 
 void TraceOutputs::try_commit() noexcept {
   if (trace_) trace_->try_commit();
   if (perfetto_file_) perfetto_file_->try_commit();
+  if (pcap_file_) pcap_file_->try_commit();
 }
 
 void TraceOutputs::sync() {
   if (trace_) trace_->sync();
   if (perfetto_file_) perfetto_file_->sync();
+  if (pcap_file_) pcap_file_->sync();
+}
+
+// ── Recording the host ────────────────────────────────────────────────
+
+namespace {
+
+std::string toml_string(std::string_view text) {
+  std::string out = "\"";
+  for (const char c : text) {
+    if (c == '"' || c == '\\') out += '\\';
+    out += c;
+  }
+  return out + '"';
+}
+
+}  // namespace
+
+HostRecording::HostRecording(fs::path file, const Scenario& scenario, const std::vector<Override>& overrides)
+    : file_(std::move(file)), scenario_(scenario), overrides_(overrides) {}
+
+void HostRecording::add(Time at, const Endpoint& endpoint, const Frame& frame) {
+  std::string hex;
+  for (const uint8_t byte : frame) hex += std::format("{:02x}", byte);
+  const std::string target = scenario_.machines.at(endpoint.machine).name + "." + endpoint.device;
+  arrivals_.push_back({at, std::format("\n[[input]]\nat_ns = {}\ntarget = {}\ndeliver_hex = \"{}\"\n", at,
+                                       toml_string(target), hex)});
+}
+
+void HostRecording::write(const Run& run) {
+  fs::path golden = file_;
+  golden.replace_extension(".trace");
+  std::string text = "# Recorded by costar run --record: what came from the host, as inputs.\n";
+  text += "extends = " + toml_string(fs::relative(scenario_.file, fs::absolute(file_).parent_path()).generic_string()) + '\n';
+  if (!overrides_.empty()) {
+    text += "set = [";
+    for (size_t i = 0; i < overrides_.size(); ++i) text += (i == 0 ? "" : ", ") + toml_string(overrides_[i].text());
+    text += "]\n";
+  }
+  text += std::format("name = {}\nduration_ns = {}\nbridge = []\nsweep = []\n", toml_string(scenario_.name + " (recorded)"), run.end);
+  text += "\n[expect]\ntrace = " + toml_string(golden.filename().string()) + '\n';
+  for (const Arrival& arrival : arrivals_) {
+    if (arrival.at <= run.end) text += arrival.text;
+  }
+  write_file(golden, run.trace.format(scenario_.golden_filter));
+  write_file(file_, text);
 }
 
 // The scenario's name, made safe and cut to kArtifactNameMax characters (a

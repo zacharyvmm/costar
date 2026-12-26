@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <chrono>
 #include <iterator>
-#include <map>
 #include <stdexcept>
 #include <thread>
 
@@ -119,12 +118,12 @@ void World::add_plant(std::unique_ptr<Plant> plant, Time period) {
 
 void World::at(Time when, std::function<void()> action) {
   actions_nest_ |= in_step_;
-  events_.schedule(when, kEveryMachine, HostEvent::Action{std::move(action), actions_++});
+  events_.schedule(when, kEveryMachine, remembered({std::move(action), actions_++}));
 }
 
 void World::at(Time when, uint32_t machine, std::function<void()> action) {
   actions_nest_ |= in_step_;
-  events_.schedule(when, machines_.at(machine)->id(), HostEvent::Action{std::move(action), actions_++});
+  events_.schedule(when, machines_.at(machine)->id(), remembered({std::move(action), actions_++}));
 }
 
 void World::bridge(Endpoint endpoint, std::unique_ptr<HostLink> link) {
@@ -206,6 +205,28 @@ bool World::run_to_breakpoint(uint32_t id, uint64_t address, Time until) {
   ahead_to_ = std::max(ahead_to_, reached);
   trace_.release(ahead_to_);
   return true;
+}
+
+Time World::run_led_by(uint32_t id, Time limit) {
+  leader_ = id;
+  ends_with_leader_ = true;
+  Time reached = limit;
+  try {
+    reached = advance(limit);
+  } catch (...) {
+    leader_.reset();
+    ends_with_leader_ = false;
+    throw;
+  }
+  leader_.reset();
+  ends_with_leader_ = false;
+  if (reached == kNever) return reached;
+  if (reached > 0) now_ = std::max(now_, reached - 1);
+  ahead_to_ = std::max(ahead_to_, reached);
+  trace_.release(ahead_to_);
+  if (reached < limit) return reached;
+  while (next_event_time() == limit && step_due(limit)) take_step(limit);
+  return reached;
 }
 
 // Each round does what comes first.  At one instant: what the world does
@@ -364,9 +385,10 @@ void World::run_ahead(Time at, Time& limit) {
     // and they follow no further than it got, or than something could still
     // wake it.
     if (ahead_times_.of(*leader_) <= at) {
-      run(*leader_, horizon_of(*leader_, at, limit));
       const Cpu& cpu = machines_[*leader_]->cpu();
-      if (cpu.at_breakpoint()) limit = std::min(limit, cpu.clock());
+      run(*leader_, horizon_of(*leader_, at, limit));
+      const bool ended = ends_with_leader_ && cpu.state() == Cpu::State::Exited;
+      if (cpu.at_breakpoint() || ended) limit = std::min(limit, cpu.clock());
     }
     others = std::min(ahead_times_.of(*leader_), horizon_of(*leader_, at, limit));
   }
@@ -455,8 +477,27 @@ void World::run_realtime(Time until, const std::function<bool()>& stop) {
 
 void World::poll_host() {
   for (auto& [endpoint, link] : bridges_) {
-    for (Frame& frame : link->receive()) machine(endpoint.machine).deliver(endpoint.device, std::move(frame));
+    for (Frame& frame : link->receive()) {
+      if (host_sink_) {
+        record_frame(endpoint, std::move(frame));
+      } else {
+        machine(endpoint.machine).deliver(endpoint.device, std::move(frame));
+      }
+    }
   }
+}
+
+// Everything until now() is done, so an event at the next nanosecond comes first
+// there, unless others wait for that time already.  An input that was there from
+// the start would come before those: so let them pass, for an instant of its own.
+void World::record_frame(const Endpoint& endpoint, Frame frame) {
+  while (events_.next_time() == after(now_)) run_until(after(now_));
+  const Time arrives = after(now_);
+  host_sink_(arrives, endpoint, frame);
+  at(arrives, endpoint.machine, [this, endpoint, frame = std::move(frame)] {
+    machine(endpoint.machine).deliver(endpoint.device, frame);
+  });
+  run_until(arrives);
 }
 
 std::vector<std::pair<Endpoint, std::string>> World::bridge_addresses() const {
@@ -513,11 +554,33 @@ World::Saved World::save() {
 }
 
 void World::restore(const Saved& saved, std::vector<TraceRecord> before) {
+  restore_state(saved);
+  trace_.restore(std::move(before));
+}
+
+void World::rewind(const Saved& saved, size_t records) {
+  if (!remembers_actions_) throw std::logic_error("World::rewind: this world forgets its actions");
+  restore_state(saved);
+  trace_.rewind(records);
+}
+
+void World::restore_state(const Saved& saved) {
   if (saved.size() != machines_.size() + 1) throw std::logic_error("World::restore: of another world");
   target::StateIo io(saved[0]);
   state(io);
   for (const auto& machine : machines_) machine->restore(saved[machine->id() + 1]);
-  trace_.restore(std::move(before));
+}
+
+void World::remember_actions() {
+  remembers_actions_ = true;
+  for (const HostEvent& event : events_.waiting()) {
+    if (const auto* action = std::get_if<HostEvent::Action>(&event.what)) remembered(*action);
+  }
+}
+
+HostEvent::Action World::remembered(HostEvent::Action action) {
+  if (remembers_actions_) past_actions_.emplace(action.number, action.run);
+  return action;
 }
 
 void World::state(target::StateIo& io) {
@@ -535,7 +598,7 @@ void World::state(target::StateIo& io) {
 
   // Host actions are code: a snapshot has their numbers, and the world it is
   // restored into the actions.
-  std::map<uint64_t, std::function<void()>> actions;
+  std::map<uint64_t, std::function<void()>> actions = past_actions_;
   std::vector<HostEvent> events;
   if (io.restoring()) {
     for (const HostEvent& event : events_.waiting()) {

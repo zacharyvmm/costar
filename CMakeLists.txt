@@ -40,9 +40,11 @@ FetchContent_MakeAvailable(tomlplusplus)
 add_library(costar
   src/costar/abi.cpp
   src/costar/cli.cpp
+  src/costar/cli_firmware.cpp
   src/costar/cli_report.cpp
   src/costar/cli_run.cpp
   src/costar/debug.cpp
+  src/costar/debug_types.cpp
   src/costar/devices.cpp
   src/costar/diff.cpp
   src/costar/events.cpp
@@ -53,6 +55,7 @@ add_library(costar
   src/costar/lookahead.cpp
   src/costar/machine.cpp
   src/costar/models.cpp
+  src/costar/pcap.cpp
   src/costar/scenario.cpp
   src/costar/session.cpp
   src/costar/target/arm/cortex_m.cpp
@@ -113,7 +116,8 @@ add_library(costar
   src/costar/target/target_cpu.cpp
   src/costar/trace.cpp
   src/costar/wires.cpp
-  src/costar/world.cpp)
+  src/costar/world.cpp
+  src/costar/world_debug.cpp)
 # What depends on the operating system.
 if(WIN32)
   target_sources(costar PRIVATE src/costar/cli_process_windows.cpp src/costar/host_windows.cpp src/costar/os_windows.cpp

@@ -199,6 +199,14 @@ class TraceRecords {
     return blocks_.back().emplace_back(InPlace{make});
   }
 
+  // Drop all but the first `count`.
+  void truncate(size_t count) {
+    if (count >= size_) return;
+    blocks_.resize((count + kBlock - 1) / kBlock);
+    if (count % kBlock != 0) blocks_.back().erase(blocks_.back().begin() + static_cast<std::ptrdiff_t>(count % kBlock), blocks_.back().end());
+    size_ = count;
+  }
+
   friend bool operator==(const TraceRecords& a, const TraceRecords& b) { return a.blocks_ == b.blocks_; }
   friend bool operator==(const TraceRecords& a, const std::vector<TraceRecord>& b) {
     return a.size() == b.size() && std::equal(b.begin(), b.end(), a.begin());
@@ -244,6 +252,8 @@ class Trace {
     records_ = {};
     for (TraceRecord& record : records) records_.add([&] { return std::move(record); });
   }
+  // Drop all but the first `count` records, without telling the sink.
+  void rewind(size_t count) { records_.truncate(count); }
   // Called with each record as it is recorded.
   void set_sink(Sink sink) { sink_ = std::move(sink); }
   const TraceRecords& records() const { return records_; }

@@ -177,8 +177,8 @@ std::optional<Time> parse_time(std::string_view text) {
   return static_cast<Time>(number * scale + 0.5);
 }
 
-std::string show_time(const System& system, const Core& core) {
-  return std::format("{} ns, cycle {}\n", system.now(), core.cycles());
+std::string show_time(const DebugTarget& target) {
+  return std::format("{} ns, cycle {}\n", target.now(), target.system().core().cycles());
 }
 
 constexpr std::string_view kHelp =
@@ -411,13 +411,12 @@ std::string GdbSession::description() const {
 std::string GdbSession::change_breakpoint(char type, std::string_view arguments, bool on) {
   const std::optional<Range> range = parse_range(arguments);
   if (!range) return kMalformed;
-  Core& core = target_.system().core();
   if (type == '0' || type == '1') {
     std::set<uint32_t>& mine = type == '0' ? software_ : hardware_;
     const std::set<uint32_t>& others = type == '0' ? hardware_ : software_;
     if (on) mine.insert(range->begin);
     if (!on) mine.erase(range->begin);
-    if (!others.contains(range->begin)) core.set_breakpoint(range->begin, on);
+    if (!others.contains(range->begin)) target_.set_breakpoint(range->begin, on);
     return "OK";
   }
   if (type < '2' || type > '4') return "";
@@ -425,18 +424,17 @@ std::string GdbSession::change_breakpoint(char type, std::string_view arguments,
   const Watchpoint watchpoint{range->begin, range->size, kind};
   const bool repeated = watchpoints_.contains(watchpoint) == on;
   if (repeated) return "OK";
-  if (!core.set_watchpoint(range->begin, range->size, kind, on)) return "";
+  if (!target_.set_watchpoint(range->begin, range->size, kind, on)) return "";
   if (on) watchpoints_.insert(watchpoint);
   if (!on) watchpoints_.erase(watchpoint);
   return "OK";
 }
 
 void GdbSession::remove_breakpoints() {
-  Core& core = target_.system().core();
   for (const std::set<uint32_t>* addresses : {&software_, &hardware_}) {
-    for (const uint32_t address : *addresses) core.set_breakpoint(address, false);
+    for (const uint32_t address : *addresses) target_.set_breakpoint(address, false);
   }
-  for (const Watchpoint& w : watchpoints_) core.set_watchpoint(w.address, w.size, w.kind, false);
+  for (const Watchpoint& w : watchpoints_) target_.set_watchpoint(w.address, w.size, w.kind, false);
   software_.clear();
   hardware_.clear();
   watchpoints_.clear();
@@ -445,7 +443,6 @@ void GdbSession::remove_breakpoints() {
 // ── Running ───────────────────────────────────────────────────────────
 
 std::string GdbSession::resume(std::string_view actions) {
-  System& system = target_.system();
   if (stopped_ == Why::Failed) {
     const bool backwards = actions == "bs" || actions == "bc";
     if (!backwards) {
@@ -459,7 +456,7 @@ std::string GdbSession::resume(std::string_view actions) {
   } else if (actions == "bc") {
     const bool found = target_.run_back() == System::Stop::Breakpoint;
     stopped_ = found ? Why::Breakpoint : Why::PastBegins;
-  } else if (system.stopped()) {
+  } else if (target_.system().stopped()) {
     stopped_ = after(System::Stop::Stopped);
   } else {
     std::string_view action = take(actions, ';');  // for the only thread
@@ -508,7 +505,7 @@ GdbSession::Why GdbSession::run_on() {
       if (!receive(true)) return Why::Interrupted;
       continue;
     }
-    const Time from = std::max(next, target_.system().now());
+    const Time from = std::max(next, target_.now());
     const System::Stop stop = target_.run(time_add(from, kSlice));
     if (stop == System::Stop::Breakpoint || stop == System::Stop::Stopped) return after(stop);
   }
@@ -516,9 +513,7 @@ GdbSession::Why GdbSession::run_on() {
 
 // One instruction, waiting for what wakes the core if it sleeps.
 GdbSession::Why GdbSession::step() {
-  System& system = target_.system();
-  const Core& core = system.core();
-  while (core.idle_cycles() != 0) {
+  while (target_.system().core().idle_cycles() != 0) {
     if (interrupted()) return Why::Interrupted;
     const Time next = target_.next_event();
     if (next == kNever) {
@@ -527,21 +522,23 @@ GdbSession::Why GdbSession::step() {
     }
     if (target_.run(next) == System::Stop::Stopped) return after(System::Stop::Stopped);
   }
-  const uint64_t before = core.cycles();
-  const Time end = system.now() + 1;  // an instruction takes a nanosecond or more
+  System* const system = &target_.system();
+  const uint64_t before = system->core().cycles();
   for (;;) {
-    const System::Stop stop = target_.run(end);
-    const bool executed = core.cycles() != before;  // else it only met its own breakpoint
+    const System::Stop stop = target_.run(target_.now() + 1);  // an instruction takes a nanosecond or more
+    const bool was_reset = &target_.system() != system;
+    const bool executed = was_reset || system->core().cycles() != before;  // else it only met its own breakpoint
     if (stop == System::Stop::Stopped || (stop == System::Stop::Breakpoint && executed)) return after(stop);
     if (executed) return Why::Stepped;
+    if (interrupted()) return Why::Interrupted;  // its power is off, it seems
   }
 }
 
 GdbSession::Why GdbSession::step_range(uint32_t begin, uint32_t end) {
   constexpr unsigned kLookEvery = 1000;
-  const Core& core = target_.system().core();
   for (unsigned steps = 1;; ++steps) {
     const Why why = step();
+    const Core& core = target_.system().core();
     const bool inside = core.pc() >= begin && core.pc() < end;
     const bool at_breakpoint = software_.contains(core.pc()) || hardware_.contains(core.pc());
     if (why != Why::Stepped || !inside || at_breakpoint) return why;
@@ -579,32 +576,31 @@ std::string GdbSession::stop_reply() {
 // ── Monitor commands ──────────────────────────────────────────────────
 
 std::string GdbSession::monitor(const std::string& command) {
-  System& system = target_.system();
   std::string_view arguments = command;
   const std::string_view name = take(arguments, ' ');
-  if (name == "time") return show_time(system, system.core());
+  if (name == "time") return show_time(target_);
   if (name == "next") {
     const Time next = target_.next_event();
     return next == kNever ? "nothing will happen by itself\n" : std::format("{} ns\n", next);
   }
   if (name == "reset") {
-    system.reset();
+    target_.system().reset();
     target_.changed();
-    return show_time(system, system.core());
+    return show_time(target_);
   }
   if (name != "run-for" && name != "run-until") return std::string(kHelp);
 
   const std::optional<Time> time = parse_time(arguments);
   if (!time) return "a time, please: 500, 10us, 2.5ms, 1s\n";
-  const Time end = name == "run-until" ? *time : time_add(system.now(), *time);
-  while (system.now() < end) {
-    if (interrupted()) return "interrupted at " + show_time(system, system.core());
-    const Time slice = time_add(std::max(system.now(), std::min(target_.next_event(), end)), milliseconds(1));
+  const Time end = name == "run-until" ? *time : time_add(target_.now(), *time);
+  while (target_.now() < end) {
+    if (interrupted()) return "interrupted at " + show_time(target_);
+    const Time slice = time_add(std::max(target_.now(), std::min(target_.next_event(), end)), milliseconds(1));
     const System::Stop stop = target_.run(std::min(end, slice));
-    if (stop == System::Stop::Breakpoint) return "breakpoint at " + show_time(system, system.core());
-    if (stop == System::Stop::Stopped) return "the firmware ended at " + show_time(system, system.core());
+    if (stop == System::Stop::Breakpoint) return "breakpoint at " + show_time(target_);
+    if (stop == System::Stop::Stopped) return "the firmware ended at " + show_time(target_);
   }
-  return show_time(system, system.core());
+  return show_time(target_);
 }
 
 // ── TCP ───────────────────────────────────────────────────────────────

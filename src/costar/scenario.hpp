@@ -165,7 +165,10 @@ struct BoardSource {
 // Board files (target/board_file.hpp), built of every type costar has.
 const BoardSource& board_files();
 
-// Parse a scenario, with `overrides` set in it first, in order.  Relative
+// Parse a scenario, with `overrides` set in it first, in order.  One that
+// `extends` another is that one with its own keys added: arrays (inputs, wires,
+// ...) go on where the other's end, or are emptied by an empty one; tables are
+// merged; anything else replaces the other's.  Relative
 // paths are resolved against the directory of `source`; images and boards are
 // also looked for in `image_dirs`.  Every sweep value is checked too.  Throws
 // std::runtime_error with the source name on errors.
@@ -173,7 +176,7 @@ Scenario parse_scenario(std::string_view text, const std::filesystem::path& sour
                         const std::vector<std::filesystem::path>& image_dirs = {},
                         const std::vector<Override>& overrides = {}, const BoardSource& boards = board_files());
 Scenario load_scenario(const std::filesystem::path& file, const std::vector<std::filesystem::path>& image_dirs = {},
-                       const std::vector<Override>& overrides = {});
+                       const std::vector<Override>& overrides = {}, const BoardSource& boards = board_files());
 
 // Every combination of the scenario's sweep values, the last sweep varying
 // fastest: the overrides for each run.  None if it has no sweeps.

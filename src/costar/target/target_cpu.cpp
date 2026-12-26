@@ -36,7 +36,7 @@ void TargetCpu::power_on(Time now) {
   stop_reported_ = false;
   at_breakpoint_ = false;
   if (persistent_.empty()) {
-    system_.emplace(spec_.board, firmware_, static_cast<Outside&>(*this), now, *spec_.types);
+    system_ = std::make_unique<System>(spec_.board, firmware_, static_cast<Outside&>(*this), now, *spec_.types);
   } else {
     // What the memories held when the power went comes after the firmware's
     // own segments, and so replaces them.
@@ -46,18 +46,33 @@ void TargetCpu::power_on(Time now) {
       firmware.segments.push_back({memory.base, std::move(persistent_[memory.name]), false});
     }
     persistent_.clear();
-    system_.emplace(spec_.board, firmware, static_cast<Outside&>(*this), now, *spec_.types);
+    system_ = std::make_unique<System>(spec_.board, firmware, static_cast<Outside&>(*this), now, *spec_.types);
   }
-  for (const uint32_t address : breakpoints_) system_->core().set_breakpoint(address, true);
+  start_system();
   for (const auto& [target, value] : inputs_) system_->input(target.first, target.second, value);
 }
 
 void TargetCpu::power_off() {
   if (!system_) return;
   for (const MemorySpec& memory : spec_.board.memories) {
-    if (memory.persistent) persistent_[memory.name] = std::move(system_->bus().memory(memory.name)->bytes);
+    if (memory.persistent) persistent_[memory.name] = system_->bus().memory(memory.name)->bytes;
   }
+  end_system();
+}
+
+void TargetCpu::start_system() {
+  for (const uint32_t address : breakpoints_) system_->core().set_breakpoint(address, true);
+  if (watcher_ != nullptr) watcher_->started(*system_);
+}
+
+void TargetCpu::end_system() {
+  if (system_ != nullptr && watcher_ != nullptr) watcher_->ended(std::move(system_));
   system_.reset();
+}
+
+void TargetCpu::watch(SystemWatcher* watcher) {
+  watcher_ = watcher;
+  if (system_ != nullptr && watcher_ != nullptr) watcher_->started(*system_);
 }
 
 // ── Running ───────────────────────────────────────────────────────────
@@ -201,7 +216,7 @@ bool TargetCpu::can_write(uint64_t address, size_t size) const {
 
 std::vector<uint8_t> TargetCpu::save() {
   StateIo io;
-  bool on = system_.has_value();
+  bool on = system_ != nullptr;
   std::vector<uint8_t> system = on ? system_->save() : std::vector<uint8_t>{};
   io(on, system, executed_to_, stop_reported_, at_breakpoint_);
   for (const MemorySpec& memory : spec_.board.memories) {
@@ -222,14 +237,14 @@ void TargetCpu::restore(std::span<const uint8_t> snapshot) {
   bool on = false;
   std::vector<uint8_t> system;
   io(on, system, executed_to_, stop_reported_, at_breakpoint_);
-  system_.reset();
+  end_system();
   persistent_.clear();
   if (on) {
     restoring_ = true;  // what a reset does outside is not part of the run
-    system_.emplace(spec_.board, firmware_, static_cast<Outside&>(*this), 0, *spec_.types);
+    system_ = std::make_unique<System>(spec_.board, firmware_, static_cast<Outside&>(*this), 0, *spec_.types);
     system_->restore(system);
     restoring_ = false;
-    for (const uint32_t address : breakpoints_) system_->core().set_breakpoint(address, true);
+    start_system();
   }
   for (const MemorySpec& memory : spec_.board.memories) {
     if (!on && memory.persistent) io(persistent_[memory.name]);

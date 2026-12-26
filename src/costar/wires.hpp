@@ -54,6 +54,8 @@ struct Wire {
   // A shared medium (a bus such as CAN) carries one frame at a time; otherwise
   // only each sender's own frames are serialised.
   bool shared_medium = false;
+  // What it carries, for captures (pcap.hpp): "ethernet", "can", ...  Changes nothing else.
+  std::string protocol = {};
   std::vector<WireFault> faults = {};
 
   // Transmission state: when the medium, or each sender, is next free.

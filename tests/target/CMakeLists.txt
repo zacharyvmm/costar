@@ -8,6 +8,7 @@ add_executable(costar_target_tests ../main.cpp
   board_file_test.cpp
   bus_test.cpp
   coverage_test.cpp
+  debug_types_test.cpp
   elf_test.cpp
   gdb_test.cpp
   lookahead_test.cpp
@@ -24,6 +25,7 @@ add_executable(costar_target_tests ../main.cpp
   stm32_timer_test.cpp
   stm32_world_test.cpp
   system_test.cpp
+  world_debug_test.cpp
   world_test.cpp)
 target_link_libraries(costar_target_tests PRIVATE costar doctest::doctest)
 target_include_directories(costar_target_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -57,6 +59,11 @@ target_link_libraries(costar_run_elf PRIVATE costar)
 target_include_directories(costar_run_elf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(costar_run_elf PRIVATE ARM_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/arm/data")
 costar_instrument(costar_run_elf)
+
+# The costar command, with RISC-V boards built in.
+add_executable(costar_boards costar_boards.cpp)
+target_link_libraries(costar_boards PRIVATE costar)
+costar_instrument(costar_boards)
 
 # With tools this machine may not have.  Without them a test isn't registered,
 # or says that it is skipped.
@@ -134,6 +141,16 @@ endif()
 
 if(Python3_FOUND)
   set(out ${CMAKE_CURRENT_BINARY_DIR})
+  foreach(tool gdb gdb_errors coverage execution_trace pcap record)
+    set(with_gdb "")
+    if(COSTAR_RISCV_GDB)
+      set(with_gdb --gdb ${COSTAR_RISCV_GDB})
+    endif()
+    add_test(NAME cli_tools_${tool}
+             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/cli_tools.py --costar $<TARGET_FILE:costar_boards>
+                     --data ${CMAKE_CURRENT_SOURCE_DIR}/tooling --out ${out}/cli_tools ${with_gdb} ${tool})
+    set_tests_properties(cli_tools_${tool} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 LABELS riscv)
+  endforeach()
   if(COSTAR_QEMU_RISCV32)
     costar_add_target_script(riscv_random riscv_random.py --qemu ${COSTAR_QEMU_RISCV32} --out ${out}/random --rounds 4)
     costar_add_target_script(riscv_time riscv_random.py --qemu ${COSTAR_QEMU_RISCV32} --out ${out}/time --time --rounds 4)

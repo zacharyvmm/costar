@@ -11,7 +11,8 @@
 #include <string_view>
 #include <vector>
 
-#include "costar/cli_run.hpp"
+#include "costar/fiber_cpu.hpp"
+#include "costar/pcap.hpp"
 #include "costar/scenario.hpp"
 #include "costar/trace.hpp"
 
@@ -19,6 +20,31 @@
 // and what it writes (the trace as it goes, CI artifacts, a JUnit report).
 // Internal to cli.cpp.
 namespace costar::cli {
+
+struct Run;  // cli_run.hpp
+
+// Every frame from the host's bridges and console (`costar run --record`), as a
+// scenario that repeats the run without them: it extends the one that ran, has
+// the frames as inputs, and expects the trace that the run had, which is written
+// next to it.
+class HostRecording {
+ public:
+  HostRecording(std::filesystem::path file, const Scenario& scenario, const std::vector<Override>& overrides);
+
+  void add(Time at, const Endpoint& endpoint, const Frame& frame);
+  // The run ended.  Writes both files.
+  void write(const Run& run);
+
+ private:
+  std::filesystem::path file_;
+  const Scenario& scenario_;
+  std::vector<Override> overrides_;
+  struct Arrival {
+    Time at;
+    std::string text;  // its [[input]]
+  };
+  std::vector<Arrival> arrivals_;
+};
 
 // ── Why a run failed ──────────────────────────────────────────────────
 
@@ -100,14 +126,16 @@ class Output {
 enum class TraceFormat { Text, JsonLines, Console };
 
 // Where `run` writes the trace as it goes, filtered: text, JSON lines or
-// console text on standard output or in a `trace_file`, and a Perfetto file.
+// console text on standard output or in a `trace_file`, and a Perfetto file.  A
+// packet capture has every frame, whatever the filter.
 // Without `trace`, only the Perfetto file (a console has standard output).
 // Console text is each `log` record's text, after "<machine>: " if the filter
 // keeps several machines, written out line by line.
 class TraceOutputs {
  public:
   TraceOutputs(const Scenario& scenario, TraceFilter filter, TraceFormat format, bool trace,
-               std::optional<std::filesystem::path> trace_file, std::optional<std::filesystem::path> perfetto_file);
+               std::optional<std::filesystem::path> trace_file, std::optional<std::filesystem::path> perfetto_file,
+               std::optional<std::filesystem::path> pcap_file);
 
   void record(const TraceRecord& r);
   // Everything is written, and files are renamed into place.
@@ -126,6 +154,8 @@ class TraceOutputs {
   PerfettoTrace perfetto_;
   std::optional<Output> trace_;
   std::optional<Output> perfetto_file_;
+  std::optional<PacketCapture> capture_;  // of every wire, whatever the filter
+  std::optional<Output> pcap_file_;
 };
 
 // Where a scenario's artifacts go: <root>/<scenario>-<hash>.

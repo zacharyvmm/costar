@@ -43,6 +43,11 @@ class Coverage final : public InstructionObserver {
 
   uint64_t count(uint32_t pc) const;
   void clear() { pages_.clear(), page_ = nullptr; }
+  // Add another run's counts, of the same binary.
+  void add(const Coverage& other);
+  // The counts as bytes, and adding them.
+  std::vector<uint8_t> save() const;
+  void add(std::span<const uint8_t> saved);
   void write_lcov(std::ostream& out, const ElfImage& firmware, const LineTable& lines) const;
 
  private:
@@ -50,6 +55,9 @@ class Coverage final : public InstructionObserver {
   // The length of an instruction is left for the report to find out.
   struct Counts {
     uint64_t executed = 0, next_after_2 = 0, next_after_4 = 0;
+    void operator+=(const Counts& other) {
+      executed += other.executed, next_after_2 += other.next_after_2, next_after_4 += other.next_after_4;
+    }
   };
   using Page = std::array<Counts, kSlots>;
 
