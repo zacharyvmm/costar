@@ -47,6 +47,24 @@ function(costar_instrument target)
   endif()
 endfunction()
 
+# Optimize a target of costar's (-O2, or another level given after it) when
+# the project hasn't said how to
+# build: no CMAKE_BUILD_TYPE, and no -O option of its own.  Without one a
+# compiler doesn't optimize at all, and simulations take several times as
+# long.  Sanitizer and coverage builds stay as they are, for exact reports.
+function(costar_optimize_by_default target)
+  set(level -O2)
+  if(ARGC GREATER 1)
+    set(level ${ARGV1})
+  endif()
+  get_directory_property(directory_options COMPILE_OPTIONS)
+  if(COSTAR_SANITIZE OR COSTAR_COVERAGE
+     OR " ${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${directory_options}" MATCHES "[ ;]-O")
+    return()
+  endif()
+  target_compile_options(${target} PRIVATE $<$<STREQUAL:$<CONFIG>,>:${level}>)
+endfunction()
+
 # Images are linked with --no-undefined, except where a sanitizer's runtime
 # comes from the program (Clang links it into executables only).
 set(costar_image_no_undefined -Wl,--no-undefined)
@@ -107,6 +125,7 @@ function(costar_add_freertos_image name)
     PREFIX ""
     POSITION_INDEPENDENT_CODE ON
     LINK_DEPENDS ${COSTAR_ROOT}/ports/common/image.map)
+  costar_optimize_by_default(${name})
   costar_instrument(${name})
 endfunction()
 
@@ -273,5 +292,6 @@ function(costar_link_zephyr_image name zephyr_build zephyr_base)
     POSITION_INDEPENDENT_CODE ON
     LINK_DEPENDS "${COSTAR_ROOT}/ports/common/image.map;${link_options};${link_libraries}")
   # Only costar's runner and stub: Zephyr builds the embedded image itself.
+  costar_optimize_by_default(${name})
   costar_instrument(${name})
 endfunction()

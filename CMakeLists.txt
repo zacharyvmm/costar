@@ -39,6 +39,7 @@ FetchContent_MakeAvailable(tomlplusplus)
 add_library(costar
   src/costar/abi.cpp
   src/costar/cli.cpp
+  src/costar/cli_process.cpp
   src/costar/cli_report.cpp
   src/costar/cli_run.cpp
   src/costar/cpu.cpp
@@ -70,6 +71,7 @@ target_compile_options(costar PRIVATE -Wall -Wextra)
 # cpu.cpp the thread struct it defines.  It changes no code.
 set_source_files_properties(src/costar/debug.cpp src/costar/cpu.cpp
                             PROPERTIES COMPILE_OPTIONS -g)
+costar_optimize_by_default(costar -O3)  # as in a Release build
 costar_instrument(costar)
 
 # ── The costar command ────────────────────────────────────────────────
@@ -77,6 +79,7 @@ costar_instrument(costar)
 add_executable(costar-cli apps/costar/main.cpp apps/costar/thermal_plant.cpp)
 target_link_libraries(costar-cli PRIVATE costar)
 set_target_properties(costar-cli PROPERTIES OUTPUT_NAME costar)
+costar_optimize_by_default(costar-cli)
 costar_instrument(costar-cli)
 
 # ── The gRPC server (optional) ────────────────────────────────────────
@@ -107,7 +110,9 @@ if(COSTAR_BUILD_GRPC)
 
   add_executable(costar-grpc apps/costar-grpc/main.cpp apps/costar/thermal_plant.cpp)
   target_link_libraries(costar-grpc PRIVATE costar_grpc)
+  costar_optimize_by_default(costar_grpc)
   costar_instrument(costar_grpc)
+  costar_optimize_by_default(costar-grpc)
   costar_instrument(costar-grpc)
 endif()
 
@@ -150,6 +155,7 @@ if(COSTAR_INSTALL)
   endif()
 
   install(DIRECTORY cmake include ports tools/gdb DESTINATION ${data_dir})
+  install(FILES LICENSE THIRD_PARTY_LICENSES.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
   set(kernel ${COSTAR_FREERTOS_KERNEL_DIR})
   install(DIRECTORY ${kernel}/include DESTINATION ${data_dir}/third_party/FreeRTOS-Kernel)
   install(DIRECTORY ${kernel}/portable/MemMang DESTINATION ${data_dir}/third_party/FreeRTOS-Kernel/portable)

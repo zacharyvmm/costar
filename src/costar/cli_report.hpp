@@ -30,19 +30,20 @@ std::string timeout_message(std::chrono::seconds budget);
 // "machine m, thread t: 1840 bytes of stack used, 12288 allowed (2048 declared)"
 std::string stack_report(const Scenario& scenario, uint32_t machine, const ThreadStack& thread);
 
-// A scenario's trace against its golden file, or the golden rewritten from it.
+// A scenario's trace against its golden file.
 struct GoldenCheck {
   std::optional<std::string> actual = {};  // what the golden would be; none: the scenario has no golden
-  bool updated = false;                    // the golden was rewritten (--update)
   std::string problem = {};                // "" if it matches; else the first hunks of a unified diff
   std::string headline = {};               // the problem, up to the end of its first hunk
   std::string full_diff = {};              // every hunk, when asked for
 };
 
-// With `update`, rewrite the golden; otherwise compare with it.
-GoldenCheck check_golden(const Scenario& scenario, const Trace& trace, bool update, bool full_diff);
+GoldenCheck check_golden(const Scenario& scenario, const Trace& trace, bool full_diff);
 
 // ── Writing ───────────────────────────────────────────────────────────
+
+// Replace `file`'s content, all at once: a failure leaves it as it was.
+void write_file(const std::filesystem::path& file, const std::string& content);
 
 // Write all of `text` to `fd`, from any thread, without the C++ streams.
 void say(int fd, std::string_view text) noexcept;
@@ -59,7 +60,16 @@ class Output {
   Output(const Output&) = delete;
   Output& operator=(const Output&) = delete;
 
-  void append(std::string_view text);
+  void append(std::string_view text) {
+    append_with([text](std::string& out) { out += text; });
+  }
+  // What `write` adds to the string it is given.
+  template <class Write>
+  void append_with(Write write) {
+    const std::lock_guard lock(mutex_);
+    write(buffer_);
+    if (buffer_.size() >= kBlock) flush();
+  }
   // Write out what has been appended so far.
   void sync();
   // Write out the rest; a file is renamed into place.
@@ -109,23 +119,27 @@ class TraceOutputs {
   std::vector<std::string> names_;
   TraceFormat format_;
   bool several_;  // machines whose console text is shown
+  TraceLines lines_ = {};
   PerfettoTrace perfetto_;
   std::optional<Output> trace_;
   std::optional<Output> perfetto_file_;
 };
 
-// What a scenario leaves behind for CI (--artifacts), in <dir>/<scenario>-<hash>/:
+// Where a scenario's artifacts go: <root>/<scenario>-<hash>.
+std::filesystem::path artifact_dir(const std::filesystem::path& root, const Scenario& scenario);
+
+// What a scenario leaves behind for CI (--artifacts), in its artifact_dir():
 //   trace.txt               the whole trace (text), and trace.json (Perfetto)
 //   <machine>.console.txt   each machine's console text (its log records)
 //   actual.trace            what the golden trace would be (with its filter)
 //   diff.txt                the whole golden diff
 //   summary.txt             the result, and why it failed
-// Traces are written as the run goes, so a run that times out (on the
-// watchdog's thread: abandon()) leaves what it had.  A passing scenario
-// leaves nothing unless every one should.
+// Traces are written as the run goes, so a run that times out or crashes
+// leaves what it had (abandon()).  A passing scenario leaves nothing unless
+// every one should.
 class Artifacts {
  public:
-  Artifacts(const std::filesystem::path& root, const Scenario& scenario, bool keep_passing);
+  Artifacts(std::filesystem::path dir, const Scenario& scenario, bool keep_passing);
   ~Artifacts();
   Artifacts(const Artifacts&) = delete;
   Artifacts& operator=(const Artifacts&) = delete;
@@ -134,18 +148,20 @@ class Artifacts {
 
   void record(const TraceRecord& r);
   // The run is over: keep everything if it failed (or all are kept).
-  void finish(bool failed, const std::string& summary, const std::optional<std::string>& actual,
-              const std::string& diff);
-  // The run timed out: keep what there is, from the watchdog's thread.
-  void abandon(const std::string& summary) noexcept;
+  void finish(const std::vector<std::string>& problems, const Run& run, const GoldenCheck& golden);
+  // The run timed out or crashed: keep what there is, from another thread.
+  // `result` and `problems` are for summary.txt.
+  void abandon(std::string_view result, const std::vector<std::string>& problems) noexcept;
 
  private:
-  void commit(const std::string& summary);
+  void commit(std::string_view result, const std::vector<std::string>& problems, const std::string& more);
 
   std::filesystem::path dir_;
+  std::string scenario_, file_;
   bool keep_passing_;
   std::vector<std::string> names_;
   PerfettoTrace perfetto_format_;
+  TraceLines lines_ = {};
   std::mutex mutex_;
   std::optional<Output> trace_;
   std::optional<Output> perfetto_;
@@ -154,11 +170,7 @@ class Artifacts {
   bool committed_ = false;
 };
 
-// summary.txt: the scenario, its file, its result, and each problem.
-std::string summary_text(const Scenario& scenario, const std::filesystem::path& file, std::string_view result,
-                         const std::vector<std::string>& problems);
-
-// A scenario's outcome, for the JUnit report.
+// A scenario's outcome, for its line of output and the JUnit report.
 struct Result {
   enum class Status { Pass, Fail, Skip };
   std::string name;
@@ -169,51 +181,8 @@ struct Result {
   double seconds = 0;
 };
 
-// What `test` has found so far, for the JUnit report, shared with the
-// watchdog's thread: a timeout writes the report too.
-class Report {
- public:
-  explicit Report(std::optional<std::filesystem::path> junit) : junit_(std::move(junit)) {}
-
-  void add(Result result);
-  size_t count(Result::Status status);
-
-  // While it lasts, the scenario that is running, and its artifacts if any.
-  class Running {
-   public:
-    Running(Report& report, const Scenario& scenario, const std::filesystem::path& file, Artifacts* artifacts);
-    ~Running();
-    Running(const Running&) = delete;
-    Running& operator=(const Running&) = delete;
-
-    double seconds() const { return seconds_since(report_.started_); }
-
-   private:
-    Report& report_;
-  };
-
-  void write();
-
-  // The running scenario timed out: record it, leave its artifacts, and
-  // write the report.  On the watchdog's thread.
-  void time_out(const std::string& message) noexcept;
-
- private:
-  using Clock = std::chrono::steady_clock;
-  static double seconds_since(Clock::time_point start) {
-    return std::chrono::duration<double>(Clock::now() - start).count();
-  }
-
-  std::optional<std::filesystem::path> junit_;
-  std::mutex mutex_;
-  std::vector<Result> results_;
-  struct {
-    const Scenario* scenario = nullptr;
-    std::filesystem::path file;
-    Artifacts* artifacts = nullptr;
-  } running_;
-  Clock::time_point begun_ = Clock::now();
-  Clock::time_point started_ = begun_;
-};
+// The JUnit report of a run that took `seconds`: one <testsuite>, with a
+// <testcase> per result.
+std::string junit_xml(const std::vector<Result>& results, double seconds);
 
 }  // namespace costar::cli

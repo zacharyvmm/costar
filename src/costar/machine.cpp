@@ -172,7 +172,7 @@ void Machine::set_register(std::string_view device, uint32_t reg, uint32_t value
   uint32_t& current = devices_.get<Registers>(device).values[reg];
   if (current == value) return;
   current = value;
-  trace_.record({now_, id_, "set", value, std::format("{}[{}]={}", device, reg, value)});
+  trace_.record_write(now_, id_, "set", device, reg, value);
   raise_irq_of(devices_.find(device));
 }
 
@@ -266,10 +266,11 @@ uint32_t Machine::reg_read(int dev, uint32_t reg) {
 void Machine::reg_write(int dev, uint32_t reg, uint32_t value) {
   Registers* registers = devices_.get<Registers>(dev);
   if (registers == nullptr) return;
+  const Device& device = *devices_.at(dev);
   cpu_.on_host_stack([&] {
     registers->values[reg] = value;
-    trace_.record({now_, id_, "reg", value, std::format("{}[{}]={}", devices_.at(dev)->name, reg, value)});
-    if (devices_.at(dev)->watchdog) watchdog_write(dev, reg, value);
+    trace_.record_write(now_, id_, "reg", device.name, reg, value);
+    if (device.watchdog) watchdog_write(dev, reg, value);
   });
 }
 

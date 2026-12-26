@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include <iterator>
 #include <random>
 #include <string>
 #include <vector>
@@ -170,4 +171,76 @@ TEST_CASE("golden diffs are the smallest, and add up to both texts") {
   // Past the edit limit the diff is still right, only not the smallest.
   const costar::Diff big = costar::diff_lines(lines({1, 2, 3, 4}), lines({5, 1, 6, 3, 7}), {.max_edit_distance = 1});
   CHECK(big.text() == "@@ -1,4 +1,5 @@\n-1\n-2\n-3\n-4\n+5\n+1\n+6\n+3\n+7\n");
+}
+
+TEST_CASE("a register write's text is made from its parts, and is a text like any other") {
+  costar::Trace trace;
+  std::vector<std::string> seen;
+  trace.set_sink([&seen](const TraceRecord& r) { seen.push_back(costar::format(r)); });
+  trace.record_write(5, 1, "reg", "gpio", 3, 4294967295);
+  trace.record({5, 1, "set", 7, "a rather long device name[0]=7"});
+  trace.record_write(18446744073709551615u, 0, "set", "a rather long device name", 0, 7);
+  trace.record({6, 0, "ready", 9});
+  trace.record({6, 0, "log", 0, ""});
+  CHECK(trace.format() ==
+        "5 m1 reg gpio[3]=4294967295\n"
+        "5 m1 set a rather long device name[0]=7\n"
+        "18446744073709551615 m0 set a rather long device name[0]=7\n"
+        "6 m0 ready 9\n"
+        "6 m0 log\n");
+  std::string lines;
+  for (const std::string& line : seen) lines += line + '\n';
+  CHECK(lines == trace.format());
+
+  const auto& records = trace.records();
+  CHECK(records[0].text == "gpio[3]=4294967295");
+  CHECK(records[0].text != "gpio[3]=1");
+  CHECK(records[0].text != "gpio");
+  CHECK(records[1].text == records[2].text);  // the same text, kept in two ways
+  CHECK(records[0].text != records[1].text);
+  CHECK(records[1] == TraceRecord{5, 1, "set", 7, *records[2].text});
+  CHECK_FALSE(records[3].text.has_value());
+  CHECK(records[3].text != "");
+  CHECK(records[4].text == "");
+  CHECK(costar::format_json(records[2], "m") ==
+        R"({"time_ns":18446744073709551615,"machine":"m","label":"set","value":7,)"
+        R"("device":"a rather long device name","register":0})");
+}
+
+TEST_CASE("long texts are formatted whole") {
+  const std::string text(1000, 'x');
+  CHECK(costar::format({1, 2, "log", 0, text}) == "1 m2 log " + text);
+  const std::string label(300, 'l');
+  CHECK(costar::format({1, 2, label, 3}) == "1 m2 " + label + " 3");
+}
+
+TEST_CASE("a trace's records read as a vector's do") {
+  costar::Trace trace;
+  std::vector<TraceRecord> expected;
+  for (uint32_t i = 0; i < 2000; ++i) {
+    expected.push_back({i, i % 3, "tick", i});
+    trace.record(expected.back());
+  }
+  const costar::TraceRecords& records = trace.records();
+  static_assert(std::random_access_iterator<costar::TraceRecords::const_iterator>);
+  CHECK(records.size() == 2000);
+  CHECK(records == expected);
+  CHECK(records.front() == expected.front());
+  CHECK(records.back() == expected.back());
+  CHECK(records.at(1024).value == 1024);
+  CHECK_THROWS(records.at(2000));
+  CHECK(records.end() - records.begin() == 2000);
+  CHECK((records.end() - 1)->value == 1999);
+  CHECK(records.begin()[700].value == 700);
+  const std::vector<TraceRecord> copied = records;
+  CHECK(copied == expected);
+  CHECK(trace.for_machine(1).size() == 667);
+
+  // A copy goes on by itself, from the middle of a block too.
+  costar::Trace copy = trace;
+  copy.record({2000, 0, "tick", 2000});
+  CHECK(copy.records().size() == 2001);
+  CHECK(copy.records().back().value == 2000);
+  CHECK(trace.records() == expected);
+  CHECK_FALSE(copy.records() == trace.records());
 }

@@ -5,11 +5,12 @@ FetchContent_Declare(doctest
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(doctest)
 
-add_executable(costar_tests main.cpp freertos_test.cpp devices_test.cpp host_test.cpp models_test.cpp scenario_test.cpp
+add_executable(costar_tests main.cpp cpu_test.cpp freertos_test.cpp devices_test.cpp host_test.cpp models_test.cpp scenario_test.cpp
   session_test.cpp trace_test.cpp wires_test.cpp)
 target_link_libraries(costar_tests PRIVATE costar doctest::doctest)
 costar_instrument(costar_tests)
 target_compile_definitions(costar_tests PRIVATE
+  BARE_PROBE="$<TARGET_FILE:bare_probe>"
   PING_PONG_1="$<TARGET_FILE:freertos_ping_pong_1>"
   PING_PONG_3="$<TARGET_FILE:freertos_ping_pong_3>"
   ERRNO_IMAGE="$<TARGET_FILE:freertos_errno>"
@@ -21,7 +22,7 @@ target_compile_definitions(costar_tests PRIVATE
   DEADLINE_IMAGE="$<TARGET_FILE:freertos_deadline>"
   DEADLINE_APP_IMAGE="$<TARGET_FILE:freertos_deadline_app>"
   WATCHDOG_IMAGE="$<TARGET_FILE:freertos_watchdog>")
-add_dependencies(costar_tests
+add_dependencies(costar_tests bare_probe
   freertos_ping_pong_1 freertos_ping_pong_3 freertos_errno freertos_link_node freertos_thermostat
   freertos_kernel_probe freertos_stall freertos_busy_loop_plain freertos_memory_bug freertos_stack_overflow
   freertos_deadline freertos_deadline_app freertos_watchdog)
@@ -58,7 +59,7 @@ costar_add_scenario_tests(scenarios SCENARIOS scenarios IMAGES ${image_dir} ARTI
 costar_add_scenario_tests(examples SCENARIOS ${PROJECT_SOURCE_DIR}/examples IMAGES ${image_dir})
 # And all of them through one costar test.
 add_test(NAME scenario_directory
-  COMMAND costar-cli test ${CMAKE_CURRENT_SOURCE_DIR}/scenarios --images ${image_dir} --timeout-s 60)
+  COMMAND costar-cli test ${CMAKE_CURRENT_SOURCE_DIR}/scenarios --images ${image_dir} -j 4 --timeout-s 60)
 # A firmware bug can hang a run (a busy loop that is never preempted).
 set_tests_properties(costar_tests scenario_directory PROPERTIES TIMEOUT 300)
 # The costar command fails when it should.
@@ -215,6 +216,22 @@ add_test(NAME cli_artifacts_need_dir
   COMMAND costar-cli test ${CMAKE_CURRENT_SOURCE_DIR}/scenarios/ping_pong.toml --all-artifacts)
 add_test(NAME cli_run_junit COMMAND costar-cli run ${CMAKE_CURRENT_SOURCE_DIR}/scenarios/ping_pong.toml --junit x.xml)
 set_tests_properties(cli_artifacts_need_dir cli_run_junit PROPERTIES WILL_FAIL TRUE)
+# Crashes, hangs and hidden state stay in their scenario, whatever -j is.
+find_program(COSTAR_GDB gdb)
+if(COSTAR_SANITIZE MATCHES "address")
+  set(isolation_asan -DASAN=ON)
+endif()
+if(COSTAR_GDB)
+  set(isolation_gdb -DGDB=${COSTAR_GDB})
+endif()
+add_test(NAME cli_isolation
+  COMMAND ${CMAKE_COMMAND} -DCOSTAR=$<TARGET_FILE:costar-cli> -DIMAGES=${image_dir}
+          -DDIR=${CMAKE_CURRENT_BINARY_DIR}/cli_isolation ${isolation_asan} ${isolation_gdb}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/isolation.cmake)
+add_test(NAME cli_bad_jobs COMMAND costar-cli test ${CMAKE_CURRENT_SOURCE_DIR}/scenarios/ping_pong.toml -j 0)
+add_test(NAME cli_run_jobs COMMAND costar-cli run ${CMAKE_CURRENT_SOURCE_DIR}/scenarios/ping_pong.toml -j 2)
+set_tests_properties(cli_isolation PROPERTIES TIMEOUT 120)
+set_tests_properties(cli_bad_jobs cli_run_jobs PROPERTIES WILL_FAIL TRUE)
 # Sweeps: every combination runs, and a failing one says how to reproduce it.
 add_test(NAME cli_sweep
   COMMAND ${CMAKE_COMMAND} -DCOSTAR=$<TARGET_FILE:costar-cli> -DSCENARIO=${CMAKE_CURRENT_SOURCE_DIR}/scenarios/link_sweep.toml
@@ -280,7 +297,6 @@ set_tests_properties(cli_break_on_bad_spec PROPERTIES WILL_FAIL TRUE)
 # stacks.  It reads x86_64 contexts only, so not in a 32-bit build.  In an
 # optimized build (releases), costar_trace and nct_swap_threads can be inlined
 # into their callers, so either frame is accepted.
-find_program(COSTAR_GDB gdb)
 if(COSTAR_GDB AND CMAKE_SIZEOF_VOID_P EQUAL 8)
   set(gdb_run ${CMAKE_COMMAND} -DGDB=${COSTAR_GDB} -DEXTENSION=${PROJECT_SOURCE_DIR}/tools/gdb/costar.py)
   set(ping_pong "$<TARGET_FILE:costar-cli>;run;${CMAKE_CURRENT_SOURCE_DIR}/cli/ping_pong_firmware.toml;--images;${image_dir}")
@@ -322,6 +338,18 @@ if(TARGET zephyr_data_model)
 endif()
 
 # costar installed, and used by a project of its own (examples/consumer).
+# The Python package's licence file is a copy.
+add_test(NAME python_license
+  COMMAND ${CMAKE_COMMAND} -E compare_files ${PROJECT_SOURCE_DIR}/LICENSE ${PROJECT_SOURCE_DIR}/python/LICENSE)
+# Images are optimized by default, and a parent project's choice wins.
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_TOOLCHAIN_FILE)
+  add_test(NAME image_build_type
+    COMMAND ${CMAKE_COMMAND} -DSOURCE=${PROJECT_SOURCE_DIR} -DKERNEL=${COSTAR_FREERTOS_KERNEL_DIR}
+            -DDIR=${CMAKE_CURRENT_BINARY_DIR}/image_build_type "-DGENERATOR=${CMAKE_GENERATOR}"
+            -DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM} -DCOMPILER=${CMAKE_C_COMPILER}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/build_type.cmake)
+endif()
+
 if(COSTAR_INSTALL)
   string(REPLACE ";" "|" prefix_path "${CMAKE_PREFIX_PATH}")  # where Boost was found, say
   add_test(NAME install_consumer

@@ -1,0 +1,157 @@
+/*
+ * Bare probe — costar.h without an RTOS: an image is a reset vector and an
+ * ISR.  Register 0 of the "probe" device selects what it does:
+ *
+ *   1  interrupts: software pends one, masked and unmasked; an ISR pends
+ *      another; the highest lines; a cancelled timer
+ *   2  busy time: IRQs from a timer and a device come at their time, unless
+ *      masked or during an ISR, and the busy time still adds up
+ *   3  libc functions with hidden state, then a sleep of 1 ms, and again
+ *   4  crashes (SIGSEGV) at 1 ms, after some console text
+ *   5  aborts (SIGABRT)
+ *   6  hangs: a loop that makes no costar calls
+ *   7  pends an IRQ line there isn't
+ *   8  uses libc functions that costar refuses
+ *   9  writes to standard output and standard error, and finishes
+ *
+ * Used by tests/cpu_test.cpp and tests/cli.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "costar.h"
+
+#define US(us)        ((costar_time)(us) * 1000)
+
+#define SOFTWARE_IRQ  3
+#define SECOND_IRQ    4
+#define TIMER_IRQ     5
+#define SLOW_IRQ      6
+#define WAKE_IRQ      7
+#define DEVICE_IRQ    9
+#define LAST_IRQ      (COSTAR_IRQ_LINES - 1)
+
+static uint32_t now_us(void) { return (uint32_t)(costar_now() / 1000); }
+
+static int isr(unsigned irq)
+{
+    switch (irq) {
+    case SOFTWARE_IRQ:
+        costar_irq_pend(SECOND_IRQ); /* runs after this one: ISRs don't nest */
+        costar_trace("isr_software", now_us());
+        break;
+    case SECOND_IRQ: costar_trace("isr_second", now_us()); break;
+    case TIMER_IRQ: costar_trace("isr_timer", now_us()); break;
+    case SLOW_IRQ:
+        costar_timer_set(TIMER_IRQ, costar_now() + US(10));
+        costar_cpu_poll(US(50));
+        costar_trace("isr_slow_done", now_us());
+        break;
+    case DEVICE_IRQ: costar_trace("isr_device", now_us()); break;
+    case LAST_IRQ: costar_trace("isr_last", now_us()); break;
+    default: break;
+    }
+    return 0;
+}
+
+static void switch_context(void) {}
+
+static void sleep_until(costar_time at)
+{
+    costar_timer_set(WAKE_IRQ, at);
+    while (costar_now() < at) {
+        costar_cpu_halt();
+    }
+}
+
+static void interrupts(void)
+{
+    const unsigned key = costar_irq_lock();
+    costar_irq_pend(SOFTWARE_IRQ);
+    costar_trace("pended_masked", now_us());
+    costar_irq_unlock(key);
+    costar_trace("unmasked", now_us());
+
+    costar_irq_pend(SECOND_IRQ);
+    costar_trace("pended_unmasked", now_us());
+
+    costar_timer_set(LAST_IRQ, US(300));
+    costar_timer_set(TIMER_IRQ, US(200));
+    costar_timer_set(TIMER_IRQ, US(400)); /* moved: no longer the earliest */
+    costar_timer_set(SECOND_IRQ, US(100));
+    costar_timer_set(SECOND_IRQ, COSTAR_NEVER);
+    sleep_until(US(500));
+    costar_trace("slept", now_us());
+}
+
+static void busy_time(void)
+{
+    costar_timer_set(TIMER_IRQ, US(1500));
+    costar_cpu_poll(US(5000)); /* a device IRQ at 3000 us too */
+    costar_trace("poll_done", now_us());
+
+    unsigned key = costar_irq_lock();
+    costar_timer_set(TIMER_IRQ, US(6000));
+    costar_cpu_poll(US(2000));
+    costar_trace("masked_poll_done", now_us());
+    costar_irq_unlock(key);
+
+    /* The ISR takes 50 us of its own, on top of this code's 1000. */
+    costar_timer_set(SLOW_IRQ, US(7100));
+    costar_cpu_poll(US(1000));
+    costar_trace("interrupted_poll_done", now_us());
+}
+
+static void libc_state(void)
+{
+    char words[] = "7,8,9";
+    static char *words_left;
+    const time_t seconds = 86400 * 365; /* 1971 */
+
+    for (int round = 0; round < 2; round++) {
+        costar_trace("rand", (uint32_t)rand());
+        costar_trace("random", (uint32_t)random());
+        costar_trace("lrand48", (uint32_t)lrand48());
+        words_left = strtok(round == 0 ? words : NULL, ",");
+        costar_trace("strtok", (uint32_t)atoi(words_left));
+        costar_trace("year", 1900 + (uint32_t)localtime(round == 0 ? &(time_t){ 0 } : &seconds)->tm_year);
+        costar_trace("time_ms", (uint32_t)(clock() / (CLOCKS_PER_SEC / 1000)));
+        sleep_until(costar_now() + US(1000));
+    }
+    srand((unsigned)time(NULL));
+    costar_trace("seeded_by_time", (uint32_t)rand());
+}
+
+void costar_image_reset(void)
+{
+    costar_cpu_init(isr, switch_context);
+    switch (costar_reg_read(costar_dev("probe"), 0)) {
+    case 1: interrupts(); break;
+    case 2: busy_time(); break;
+    case 3: libc_state(); break;
+    case 4:
+        costar_log("about to crash", strlen("about to crash"));
+        sleep_until(US(1000));
+        costar_trace("crashing", 1);
+        *(volatile int *)16 = 1;
+        break;
+    case 5: abort();
+    case 6:
+        for (volatile int i = 0;; i = !i) {
+        }
+    case 7: costar_irq_pend(COSTAR_IRQ_LINES); break;
+    case 8: {
+        static char state[128];
+        initstate(1, state, sizeof(state));
+        break;
+    }
+    case 9:
+        printf("printed by firmware\n");
+        fprintf(stderr, "warned by firmware\n");
+        break;
+    default: costar_cpu_stop(1);
+    }
+    costar_cpu_stop(0);
+}

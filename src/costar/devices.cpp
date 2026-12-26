@@ -27,11 +27,6 @@ int Devices::find(std::string_view name) const {
   return -1;
 }
 
-Device* Devices::at(int handle) {
-  if (handle < 0 || static_cast<size_t>(handle) >= devices_.size()) return nullptr;
-  return &devices_[handle];
-}
-
 void Devices::throw_missing(std::string_view name) {
   throw std::invalid_argument("no device of that kind named " + std::string(name));
 }

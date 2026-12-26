@@ -10,10 +10,12 @@
  *   - The RTOS decides which thread runs; the port switches with
  *     costar_thread_switch().
  *   - Interrupts are delivered at interrupt points: when costar_cpu_halt()
- *     or costar_cpu_poll() returns, and when costar_irq_unlock() re-enables
- *     interrupts.  Each pending IRQ runs the port's ISR entry on the current
- *     thread; afterwards, if any ISR asked for it, costar calls the port's
- *     context-switch function (like PendSV on Cortex-M).
+ *     returns, at any time during costar_cpu_poll(), when costar_irq_unlock()
+ *     re-enables interrupts, and in costar_irq_pend().  Each pending IRQ,
+ *     lowest line first, runs the port's ISR entry on the current thread;
+ *     afterwards, if any ISR asked for it, costar calls the port's
+ *     context-switch function (like PendSV on Cortex-M).  ISRs run with
+ *     interrupts masked and don't nest.
  */
 #ifndef COSTAR_H
 #define COSTAR_H
@@ -30,7 +32,7 @@ typedef uint64_t costar_time;
 #define COSTAR_NEVER UINT64_MAX
 
 /* Number of interrupt lines per CPU. */
-#define COSTAR_IRQ_LINES 64
+#define COSTAR_IRQ_LINES 256
 
 /* An RTOS thread, backed by a host fiber. */
 typedef struct costar_thread_s *costar_thread;
@@ -46,11 +48,15 @@ costar_time costar_now(void);
 void costar_cpu_init(costar_isr_fn isr, void (*switch_context)(void));
 
 /* Wait for interrupt.  Returns immediately if an IRQ is already pending
- * (even if masked), otherwise lets virtual time advance until one is. */
+ * (even if masked), otherwise lets virtual time advance until one is.  An
+ * idle loop that sleeps only if there is nothing to do must check that with
+ * interrupts locked, halt, then unlock: an IRQ can't slip in between. */
 void costar_cpu_halt(void);
 
 /* Charge `cost` of busy time and let the world run (a preemption point for
- * instrumented busy loops). */
+ * instrumented busy loops).  An IRQ that becomes due meanwhile is delivered
+ * at its time, unless interrupts are locked or this is an ISR; what is left
+ * of `cost` is charged once this thread runs again. */
 void costar_cpu_poll(costar_time cost);
 /* Charge `blocks` basic blocks of work at this machine's speed (its time per
  * block, set by the host), then as costar_cpu_poll(). */
@@ -62,6 +68,11 @@ unsigned costar_irq_lock(void);
 void costar_irq_unlock(unsigned key);
 /* Pass to costar_irq_unlock() to enable interrupts unconditionally. */
 #define COSTAR_IRQS_ENABLED 1u
+
+/* Software raises `irq`, as writing the interrupt controller's set-pending
+ * register does: it is delivered before this returns, or, if interrupts are
+ * locked or an ISR is running, as soon as they are enabled again. */
+void costar_irq_pend(unsigned irq);
 
 /* Power the CPU off for good (firmware exit or fatal error).  Never returns. */
 void costar_cpu_stop(int status);

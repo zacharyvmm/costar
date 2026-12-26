@@ -11,8 +11,10 @@
  *
  * This file is that runner, implemented on costar's virtual CPU.  It is linked
  * into the image next to the unmodified embedded part; Zephyr itself is not
- * patched.  The interrupt-controller model follows the upstream one in
- * scripts/native_simulator/native/src/irq_ctrl.c.
+ * patched.  The interrupt-controller model (hw_irq_ctrl_*) is adapted from
+ * the upstream one, scripts/native_simulator/native/src/irq_ctrl.c, which is
+ * Copyright (c) 2017 Oticon A/S and (c) 2023 Nordic Semiconductor ASA, under
+ * Apache-2.0 (see THIRD_PARTY_LICENSES.md); changed to run on costar.
  *
  * costar IRQ lines 0..31 are Zephyr's IRQs (the tick timer is IRQ 0).  The
  * busy-wait "wake me at" timer uses its own line and raises no Zephyr IRQ.

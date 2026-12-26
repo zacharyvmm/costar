@@ -2,8 +2,13 @@
  * image_stub.c — linked into every firmware image.
  *
  * Implements costar.h by forwarding each call to the machine that loaded this
- * copy of the image (see costar_host.h).
+ * copy of the image (see costar_host.h), and gives the image its own state for
+ * the libc functions that keep some (image_libc.c).
  */
+#ifndef _GNU_SOURCE
+    #define _GNU_SOURCE /* the POSIX functions, whatever -std the image is built with */
+#endif
+
 #include "costar_host.h"
 
 static const struct costar_host *host;
@@ -28,6 +33,7 @@ void costar_cpu_work(uint32_t blocks) { if (host != NULL) host->cpu_work(machine
 void costar_cpu_stop(int status) { host->cpu_stop(machine, status); }
 unsigned costar_irq_lock(void) { return host->irq_lock(machine); }
 void costar_irq_unlock(unsigned key) { host->irq_unlock(machine, key); }
+void costar_irq_pend(unsigned irq) { host->irq_pend(machine, irq); }
 void costar_timer_set(unsigned irq, costar_time at) { host->timer_set(machine, irq, at); }
 
 costar_thread costar_thread_new(void (*entry)(void *), void *arg, size_t stack_hint)
@@ -55,3 +61,5 @@ int costar_mem_erase(int dev, uint32_t offset, size_t length) { return host->mem
 
 void costar_trace(const char *label, uint32_t value) { host->trace(machine, label, value); }
 void costar_log(const char *text, size_t length) { host->log(machine, text, length); }
+
+#include "image_libc.c"

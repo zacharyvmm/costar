@@ -948,7 +948,7 @@ std::vector<std::string> check_expectations(const Scenario& scenario, const Trac
   for (const Expectation& e : scenario.expectations) {
     const auto found = std::ranges::find_if(trace.records(), [&e](const TraceRecord& r) {
       return r.label == e.label && r.at >= e.after && r.at <= e.before && (!e.machine || r.machine == *e.machine) &&
-             (!e.value || r.value == *e.value) && (!e.text || r.text == e.text);
+             (!e.value || r.value == *e.value) && (!e.text || r.text == *e.text);
     });
     if (e.present && found == trace.records().end()) {
       failures.push_back(e.name + ": expected " + describe(e, scenario) + ", but it never happened");

@@ -55,7 +55,7 @@ bool run_events_until(World& world, Time until, const std::optional<TraceMatch>&
     return false;
   }
   const auto matched = [&] {
-    const std::vector<TraceRecord>& records = world.trace().records();
+    const auto& records = world.trace().records();
     while (checked < records.size()) {
       if (stop_on->matches(records[checked++])) return true;
     }
@@ -233,7 +233,8 @@ void Session::replay(State& s, std::vector<RecordedInput> inputs, Time time, std
   s.error.clear();
   {
     std::lock_guard lock(mutex_);
-    published_.clear();
+    const auto& records = s.world->trace().records();
+    published_.assign(records.begin(), records.end());  // the caller may read it as soon as this returns
     ++rewinds_;
   }
 }
@@ -380,7 +381,7 @@ std::chrono::nanoseconds Session::run_slice(State& state) {
 }
 
 void Session::publish(const State& state) {
-  const std::vector<TraceRecord>& records = state.world->trace().records();
+  const auto& records = state.world->trace().records();
   {
     std::lock_guard lock(mutex_);
     if (records.size() == published_.size()) return;

@@ -14,6 +14,9 @@
  *   4  deleting a blocked task, then creating one in its place
  *   5  a failed configASSERT
  *   6  a task that returns from its function (a failed configASSERT too)
+ *   7  an IRQ during a task's busy time runs on arrival, and the task it wakes
+ *      preempts; one that software pends inside a critical section runs at
+ *      unmask
  */
 #include "FreeRTOS.h"
 #include "semphr.h"
@@ -197,6 +200,34 @@ static void prvReturner( void * pvParameters )
     costar_trace( "returning", 1 );
 }
 
+/*-------------------------------------------------- 7: busy time */
+
+static void prvBusyHigh( void * pvParameters )
+{
+    ( void ) pvParameters;
+
+    for( ;; )
+    {
+        ulTaskNotifyTake( pdTRUE, portMAX_DELAY );
+        costar_trace( "high_woken_us", prvMicros() );
+        costar_cpu_poll( 1000000 ); /* 1 ms of its own work */
+    }
+}
+
+static void prvBusy( void * pvParameters )
+{
+    ( void ) pvParameters;
+
+    costar_cpu_poll( 5000000 ); /* 5 ms of work, preempted for 1 ms */
+    costar_trace( "busy_done_us", prvMicros() );
+    taskENTER_CRITICAL();
+    costar_irq_pend( ( unsigned ) costar_dev_irq( costar_dev( "irq" ) ) );
+    costar_trace( "pended_us", prvMicros() );
+    taskEXIT_CRITICAL();
+    costar_trace( "busy_after_us", prvMicros() );
+    vTaskDelete( NULL );
+}
+
 /*-----------------------------------------------------------*/
 
 int main( void )
@@ -237,6 +268,12 @@ int main( void )
 
         case 6:
             xTaskCreate( prvReturner, "returner", configMINIMAL_STACK_SIZE, NULL, 2, NULL );
+            break;
+
+        case 7:
+            vPortSetInterruptHandler( ( unsigned ) costar_dev_irq( xIrqDevice ), prvWakeHigh );
+            xTaskCreate( prvBusyHigh, "high", configMINIMAL_STACK_SIZE, NULL, 3, &xHigh );
+            xTaskCreate( prvBusy, "busy", configMINIMAL_STACK_SIZE, NULL, 1, NULL );
             break;
 
         default:

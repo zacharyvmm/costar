@@ -5,6 +5,7 @@
 #include <charconv>
 #include <chrono>
 #include <format>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -14,8 +15,10 @@
 
 #include <unistd.h>
 
+#include "costar/cli_process.hpp"
 #include "costar/cli_report.hpp"
 #include "costar/cli_run.hpp"
+#include "costar/debug.hpp"
 
 namespace costar::cli {
 
@@ -30,8 +33,8 @@ constexpr const char* kUsage =
     "              [--console MACHINE.DEVICE] [--format text|jsonl|console] [--perfetto FILE]\n"
     "              [--machine NAME]... [--label LABEL]... [--exclude-label LABEL]...\n"
     "              [--break-at-ms N] [--break-on [MACHINE:]LABEL[=VALUE]]...\n"
-    "  costar test <scenario.toml | DIR>... [--images DIR]... [--set KEY=VALUE]... [--update] [--timeout-s N]\n"
-    "              [--artifacts DIR [--all-artifacts]] [--junit FILE]\n";
+    "  costar test <scenario.toml | DIR>... [--images DIR]... [--set KEY=VALUE]... [-j N] [--update]\n"
+    "              [--timeout-s N] [--artifacts DIR [--all-artifacts]] [--junit FILE]\n";
 
 // A problem with the command line itself.
 struct UsageError : std::runtime_error {
@@ -46,6 +49,7 @@ struct Options {
   std::vector<Override> overrides = {};  // --set, in order
   std::optional<Time> until = {};
   std::optional<fs::path> trace_file = {};
+  size_t jobs = 1;  // test: scenarios run at once
   bool update = false;
   bool realtime = false;
   bool stacks = false;  // report every thread's stack use at the end
@@ -77,6 +81,7 @@ uint64_t parse_whole(const std::string& text, const std::string& option, uint64_
 Options parse_args(int argc, char** argv) {
   if (argc < 2) throw UsageError("missing command");
   Options options{.program = argv[0], .command = argv[1]};
+  bool jobs_given = false;
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     auto value = [&]() -> std::string {
@@ -128,6 +133,9 @@ Options parse_args(int argc, char** argv) {
       options.all_artifacts = true;
     } else if (arg == "--junit") {
       options.junit_file = value();
+    } else if (arg.starts_with("-j")) {  // -j N, -jN
+      options.jobs = parse_whole(arg.size() > 2 ? arg.substr(2) : value(), "-j", 1, 1024, "processes (1 to 1024)");
+      jobs_given = true;
     } else if (arg == "--timeout-s") {
       options.timeout = std::chrono::seconds(parse_whole(value(), arg, 1, 1'000'000'000, "seconds (at least 1)"));
     } else if (arg == "--break-at-ms") {
@@ -156,7 +164,8 @@ Options parse_args(int argc, char** argv) {
   if (options.command != "test") {
     for (const auto& [given, option] : {std::pair{options.artifacts_dir.has_value(), "--artifacts"},
                                         {options.all_artifacts, "--all-artifacts"},
-                                        {options.junit_file.has_value(), "--junit"}}) {
+                                        {options.junit_file.has_value(), "--junit"},
+                                        {jobs_given, "-j"}}) {
       if (given) throw UsageError(std::string(option) + " goes with test");
     }
   }
@@ -308,104 +317,285 @@ std::string combination_name(const std::string& name, const std::vector<Override
   return out + "]";
 }
 
-// What every scenario of one `costar test` shares.
-struct Test {
-  const Options& options;
-  const PlantFactories& plants;
-  Report& report;
-  Watchdog& watchdog;
+// One run of `costar test`: a scenario, or one combination of its sweeps.
+struct TestCase {
+  std::string name;
+  fs::path file;
+  std::optional<Scenario> scenario = {};      // what to run; none: `result` says why not
+  bool golden = false;                        // check the golden trace too (or rewrite it, with --update)
+  std::optional<std::string> reproduce = {};  // the command that reruns a failure
+  std::optional<fs::path> artifacts = {};     // its directory
+  std::optional<Result> result = {};          // once known
 };
 
-// PASS or FAIL, and why.  A scenario whose golden was rewritten said
+Result failed_result(const TestCase& test, std::string problem) {
+  return {.name = test.name, .file = test.file, .status = Result::Status::Fail, .problems = {problem},
+          .headline = problem};
+}
+
+// Every run the command line asks for, in order.  A golden trace covers what
+// the scenario's golden filter keeps, and is the base configuration's: a
+// scenario with sweeps then runs once per combination of their values, and
+// each checks the expectations.  What can't be loaded fails on its own.
+std::vector<TestCase> test_cases(const Options& options) {
+  std::vector<TestCase> cases;
+  const auto add = [&](TestCase test) {
+    if (test.scenario && options.artifacts_dir) test.artifacts = artifact_dir(*options.artifacts_dir, *test.scenario);
+    cases.push_back(std::move(test));
+  };
+  for (const fs::path& file : scenario_files(options.paths)) {
+    TestCase base{.name = file.string(), .file = file, .golden = true};
+    try {
+      base.scenario = load_scenario(file, options.image_dirs, options.overrides);
+    } catch (const std::exception& error) {
+      base.result = failed_result(base, error.what());
+      add(std::move(base));
+      continue;
+    }
+    const Scenario scenario = *base.scenario;
+    base.name = scenario.name;
+    if (const std::optional<std::string> why = skip_reason(scenario)) {
+      base.scenario.reset();
+      base.result = {.name = base.name, .file = file, .status = Result::Status::Skip, .problems = {*why}};
+      add(std::move(base));
+      continue;
+    }
+    add(std::move(base));
+    for (const std::vector<Override>& combination : sweep_combinations(scenario)) {
+      std::vector<Override> overrides = options.overrides;
+      overrides.insert(overrides.end(), combination.begin(), combination.end());
+      TestCase variant{.name = combination_name(scenario.name, combination), .file = file,
+                       .reproduce = reproduce_command(options, file, overrides)};
+      try {
+        variant.scenario = load_scenario(file, options.image_dirs, overrides);
+        variant.scenario->name = variant.name;
+      } catch (const std::exception& error) {
+        variant.result = failed_result(variant, error.what());
+      }
+      add(std::move(variant));
+    }
+  }
+  return cases;
+}
+
+// What running a case makes known, sent from the process it ran in.
+struct CaseReport {
+  std::vector<std::string> problems = {};
+  std::string headline = {};                // the first problem, shortly
+  std::optional<std::string> golden = {};   // --update: the new golden trace
+  double seconds = 0;
+  bool timed_out = false;                   // the process ends right after this, with status 1
+
+  // As text: each field after its length, after their number.
+  std::string pack() const {
+    std::vector<std::string> fields{headline, golden ? "golden" : "", golden.value_or(""), std::format("{}", seconds),
+                                    timed_out ? "timed out" : ""};
+    fields.insert(fields.end(), problems.begin(), problems.end());
+    std::string out = std::format("{}:", fields.size());
+    for (const std::string& field : fields) out += std::format("{}:", field.size()) + field;
+    return out;
+  }
+  // None if the text isn't a whole report: its process ended too soon.
+  static std::optional<CaseReport> unpack(std::string_view text) {
+    const auto number = [&text]() -> std::optional<size_t> {
+      size_t n = 0;
+      const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), n);
+      if (error != std::errc() || end == text.data() + text.size() || *end != ':') return std::nullopt;
+      text.remove_prefix(static_cast<size_t>(end - text.data()) + 1);
+      return n;
+    };
+    constexpr size_t kFixed = 5;
+    const std::optional<size_t> count = number();
+    if (!count || *count < kFixed) return std::nullopt;
+    std::vector<std::string> fields;
+    for (size_t i = 0; i < *count; ++i) {
+      const std::optional<size_t> length = number();
+      if (!length || *length > text.size()) return std::nullopt;
+      fields.emplace_back(text.substr(0, *length));
+      text.remove_prefix(*length);
+    }
+    CaseReport report{.problems = {fields.begin() + kFixed, fields.end()}, .headline = fields[0],
+                      .timed_out = !fields[4].empty()};
+    if (!fields[1].empty()) report.golden = fields[2];
+    std::from_chars(fields[3].data(), fields[3].data() + fields[3].size(), report.seconds);
+    return report;
+  }
+};
+
+// Run a case and check it.  In a process of its own (`isolated`), a timeout
+// ends the process, once `send` has the report and the artifacts are saved;
+// a crash saves the artifacts.
+CaseReport run_case(const TestCase& test, const Options& options, const PlantFactories& plants, bool isolated,
+                    const std::function<void(std::string_view)>& send) {
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point started = Clock::now();
+  const auto seconds = [started] { return std::chrono::duration<double>(Clock::now() - started).count(); };
+  const auto with_reproduce = [&test](std::vector<std::string> problems) {
+    if (!problems.empty() && test.reproduce) problems.push_back("reproduce: " + *test.reproduce);
+    return problems;
+  };
+  const Scenario& scenario = *test.scenario;
+  CaseReport report;
+  std::optional<Artifacts> artifacts;
+  try {
+    if (test.artifacts) artifacts.emplace(*test.artifacts, scenario, options.all_artifacts);
+    std::optional<CrashGuard> crash_guard;
+    if (isolated) {
+      crash_guard.emplace([&](const std::string& how) {
+        if (artifacts) artifacts->abandon("CRASH", with_reproduce({how}));
+      });
+    }
+    // A debugger's user takes as long as they like.
+    Watchdog watchdog(isolated ? options.timeout : std::nullopt, [&](const std::string&) {
+      const std::string message = timeout_message(*options.timeout);
+      const std::vector<std::string> problems = with_reproduce({message});
+      send(CaseReport{.problems = problems, .headline = message, .seconds = seconds(), .timed_out = true}.pack());
+      if (artifacts) artifacts->abandon("TIMEOUT", problems);
+    });
+    watchdog.start(scenario.name);
+
+    RunSettings settings;
+    if (artifacts) settings.sink = [&artifacts](const TraceRecord& r) { artifacts->record(r); };
+    const Run run = run_scenario(scenario, plants, settings);
+
+    std::vector<std::string> problems = run_failures(scenario, run);
+    if (!problems.empty()) report.headline = problems.front();
+    GoldenCheck golden;
+    if (test.golden && scenario.expected_trace && options.update) {
+      golden.actual = report.golden = run.trace.format(scenario.golden_filter);
+    } else if (test.golden) {
+      golden = check_golden(scenario, run.trace, artifacts.has_value());
+    }
+    if (!golden.problem.empty()) {
+      problems.insert(problems.begin(), golden.problem);
+      report.headline = golden.headline;
+    }
+    report.problems = with_reproduce(std::move(problems));
+    if (artifacts) artifacts->finish(report.problems, run, golden);
+  } catch (const std::exception& error) {
+    report = {.problems = with_reproduce({error.what()}), .headline = error.what()};
+    if (artifacts) artifacts->abandon("FAIL", report.problems);
+  }
+  report.seconds = seconds();
+  return report;
+}
+
+// The outcome of a case that ran, from its report and how its process ended.
+Result result_of(const TestCase& test, const Options& options, const WorkResult& work) {
+  const std::optional<CaseReport> report = CaseReport::unpack(work.report);
+  Result result{.name = test.name, .file = test.file, .status = Result::Status::Pass, .seconds = work.seconds};
+  if (report) {
+    result.problems = report->problems;
+    result.headline = report->headline;
+    result.seconds = report->seconds;
+  }
+  // A process that ends badly fails its scenario even after its report: a
+  // leak that LeakSanitizer found, a crash in an image's destructor.
+  const bool ended_well = !work.ended || (report && report->timed_out);
+  if (!report || !ended_well) {
+    const std::string how = work.ended.value_or("its process ended before the scenario did");
+    if (result.problems.empty()) result.headline = how;
+    result.problems.push_back(how);
+    if (test.reproduce && result.problems.size() == 1) result.problems.push_back("reproduce: " + *test.reproduce);
+  }
+  if (!result.problems.empty()) result.status = Result::Status::Fail;
+  const bool kept = result.status == Result::Status::Fail || options.all_artifacts;
+  if (kept && test.artifacts && fs::exists(*test.artifacts)) {
+    result.problems.push_back("artifacts: " + test.artifacts->string());
+  }
+  return result;
+}
+
+// SKIP, PASS or FAIL, and why.  A scenario whose golden was rewritten said
 // UPDATED already, and passing, says nothing more.
 void print_result(const Result& result, bool updated) {
-  if (result.status == Result::Status::Pass) {
-    if (!updated) std::cout << "PASS " << result.name << '\n';
-  } else {
-    std::cout << "FAIL " << result.name << '\n';
-    for (const std::string& problem : result.problems) std::cout << "  " << problem << '\n';
+  switch (result.status) {
+    case Result::Status::Skip: std::cout << "SKIP " << result.name << " (" << result.problems.front() << ")\n"; break;
+    case Result::Status::Pass:
+      if (!updated) std::cout << "PASS " << result.name << '\n';
+      break;
+    case Result::Status::Fail:
+      std::cout << "FAIL " << result.name << '\n';
+      for (const std::string& problem : result.problems) std::cout << "  " << problem << '\n';
   }
   std::cout << std::flush;
 }
 
-// Run `scenario` once, check it, and report and print the result.  With
-// `golden_too`, the run is checked against its golden trace (or rewrites it,
-// with --update).  `reproduce` is the command that reruns a failure.
-void test_scenario(const Test& test, const Scenario& scenario, const fs::path& file, bool golden_too,
-                   const std::optional<std::string>& reproduce) {
-  const Options& options = test.options;
-  std::optional<Artifacts> artifacts;
-  if (options.artifacts_dir) artifacts.emplace(*options.artifacts_dir, scenario, options.all_artifacts);
-  const Report::Running running(test.report, scenario, file, artifacts ? &*artifacts : nullptr);
-  test.watchdog.start(scenario.name);
-
-  RunSettings settings;
-  if (artifacts) settings.sink = [&artifacts](const TraceRecord& r) { artifacts->record(r); };
-  const Run run = run_scenario(scenario, test.plants, settings);
-
-  std::vector<std::string> problems = run_failures(scenario, run);
-  GoldenCheck golden;
-  if (golden_too) golden = check_golden(scenario, run.trace, options.update, artifacts.has_value());
-  if (golden.updated) std::cout << "UPDATED " << scenario.name << '\n' << std::flush;  // even if artifacts then fail
-  if (!golden.problem.empty()) problems.insert(problems.begin(), golden.problem);
-  const bool failed = !problems.empty();
-  Result result{.name = scenario.name,
-                .file = file,
-                .status = failed ? Result::Status::Fail : Result::Status::Pass,
-                .headline = !failed ? "" : golden.problem.empty() ? problems.front() : golden.headline};
-  if (failed && reproduce) problems.push_back("reproduce: " + *reproduce);
-
-  if (artifacts) {
-    std::string summary = summary_text(scenario, file, failed ? "FAIL" : "PASS", problems);
-    summary += std::format("virtual time: {} ns\nrecords: {} (trace.txt)\n", run.end, run.trace.records().size());
-    artifacts->finish(failed, summary, golden.actual, golden.full_diff);
-    if (failed || options.all_artifacts) problems.push_back("artifacts: " + artifacts->dir().string());
+// Rewrite the golden (--update).  False, failing the case, if it can't be.
+bool update_golden(const TestCase& test, const std::string& golden, Result& result) {
+  try {
+    write_file(*test.scenario->expected_trace, golden);
+  } catch (const std::exception& error) {
+    if (result.problems.empty()) result.headline = error.what();
+    result.problems.insert(result.problems.begin(), error.what());
+    result.status = Result::Status::Fail;
+    return false;
   }
-  result.problems = std::move(problems);
-  result.seconds = running.seconds();
-  test.report.add(result);
-  print_result(result, golden.updated);
+  std::cout << "UPDATED " << test.name << '\n';
+  return true;
 }
 
-// Run every scenario that has a golden trace or expectations, and check it.
-// Results are flushed scenario by scenario, so a timeout loses none.  The
-// golden trace covers what the scenario's golden filter keeps.  A scenario
-// with sweeps then runs once per combination of their values; each checks
-// the expectations (the golden is the base configuration's), and a failing
-// one says how to reproduce it.
+// Run every scenario that has a golden trace or expectations, and check it,
+// each run in a process of its own and up to `-j` at once.  This process
+// alone writes the output, the goldens and the report, in the order of the
+// cases, so they don't depend on `-j` or on which run ends first.
 int test_command(const Options& options, const PlantFactories& plants) {
-  Report report(options.junit_file);
-  Watchdog watchdog(options.timeout, [&](const std::string& name) {
-    const std::string message = timeout_message(*options.timeout);
-    say(STDOUT_FILENO, "FAIL " + name + "\n  " + message + "\n");
-    report.time_out(message);
-  });
-  const Test test{options, plants, report, watchdog};
+  const auto begun = std::chrono::steady_clock::now();
+  std::vector<TestCase> cases = test_cases(options);
+  std::vector<WorkResult> works(cases.size());  // of finished cases, until reported
+  std::vector<Result> results;
 
-  for (const fs::path& file : scenario_files(options.paths)) {
-    const Scenario scenario = load_scenario(file, options.image_dirs, options.overrides);
-    if (const std::optional<std::string> why = skip_reason(scenario)) {
-      std::cout << "SKIP " << scenario.name << " (" << *why << ")\n" << std::flush;
-      report.add({.name = scenario.name, .file = file, .status = Result::Status::Skip, .problems = {*why}});
-      continue;
-    }
-    test_scenario(test, scenario, file, /*golden_too=*/true, std::nullopt);
-    for (const std::vector<Override>& combination : sweep_combinations(scenario)) {
-      std::vector<Override> overrides = options.overrides;
-      overrides.insert(overrides.end(), combination.begin(), combination.end());
-      Scenario variant = load_scenario(file, options.image_dirs, overrides);
-      variant.name = combination_name(scenario.name, combination);
-      test_scenario(test, variant, file, /*golden_too=*/false, reproduce_command(options, file, overrides));
+  const bool isolated = !debugger_attached();
+  const size_t jobs = isolated ? options.jobs : 1;
+  // Its watchdog ends a run that takes too long.  This is for one whose
+  // watchdog can't: it has this much longer.
+  constexpr std::chrono::seconds kLastResort{10};
+  const auto limit = options.timeout ? std::optional(*options.timeout + kLastResort) : std::nullopt;
+  std::vector<fs::path> busy;  // artifact directories of running cases
+  ProcessPool pool(isolated);
+  for (size_t next = 0; results.size() < cases.size();) {
+    const auto can_start = [&](const TestCase& test) {
+      return pool.size() < jobs && (!test.artifacts || std::ranges::find(busy, *test.artifacts) == busy.end());
+    };
+    TestCase& first = cases[results.size()];
+    if (first.result) {  // done, and so is every case before it
+      const WorkResult& work = works[results.size()];
+      say(STDOUT_FILENO, work.out);
+      say(STDERR_FILENO, work.err);
+      const std::optional<CaseReport> report = CaseReport::unpack(work.report);
+      const bool updated = report && report->golden && update_golden(first, *report->golden, *first.result);
+      print_result(*first.result, updated);
+      results.push_back(std::move(*first.result));
+      works[results.size() - 1] = {};
+      first = {};
+    } else if (next < cases.size() && (cases[next].result || can_start(cases[next]))) {
+      const TestCase& test = cases[next];
+      if (!test.result) {
+        if (test.artifacts) busy.push_back(*test.artifacts);
+        pool.start(next, limit, [&](const std::function<void(std::string_view)>& send) {
+          send(run_case(test, options, plants, isolated, send).pack());
+        });
+      }
+      ++next;
+    } else {
+      WorkResult work = pool.wait();
+      TestCase& test = cases[work.id];
+      test.result = result_of(test, options, work);
+      if (test.artifacts) std::erase(busy, *test.artifacts);
+      works[work.id] = std::move(work);
     }
   }
-  report.write();
+  if (options.junit_file) {
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count();
+    write_file(*options.junit_file, junit_xml(results, seconds));
+  }
 
-  const size_t failures = report.count(Result::Status::Fail);
-  if (failures + report.count(Result::Status::Pass) == 0) {
+  const auto count = [&](Result::Status status) { return std::ranges::count(results, status, &Result::status); };
+  if (count(Result::Status::Fail) + count(Result::Status::Pass) == 0) {
     std::cout << "no scenario had anything to check\n";
     return 1;
   }
-  return failures == 0 ? 0 : 1;
+  return count(Result::Status::Fail) == 0 ? 0 : 1;
 }
 
 }  // namespace

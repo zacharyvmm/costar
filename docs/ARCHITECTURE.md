@@ -65,14 +65,20 @@ This is the same model Zephyr's `native_sim` uses.
    period, and later wire deliveries and plant ticks. Due timers raise IRQ
    lines, and a raised IRQ wakes a halted CPU.
 5. Interrupts are delivered at **interrupt points**:
-   - when `costar_cpu_halt()` or `costar_cpu_poll()` returns;
-   - when `costar_irq_unlock()` re-enables interrupts.
+   - when `costar_cpu_halt()` returns;
+   - during `costar_cpu_poll()`, at the time each one is raised;
+   - when `costar_irq_unlock()` re-enables interrupts;
+   - in `costar_irq_pend()`, which raises a line from software, if interrupts
+     are enabled.
 
    Each pending IRQ runs the port's ISR entry on the current thread, as
    hardware does. If any ISR asks for a switch, costar then calls the port's
    context-switch function, the equivalent of PendSV on Cortex-M.
-6. `costar_cpu_poll(cost)` is a preemption point for instrumented busy loops.
-   It charges `cost` of virtual time and lets interrupts in.
+6. `costar_cpu_poll(cost)` keeps the CPU busy for `cost` of virtual time. An
+   interrupt that becomes due meanwhile runs at its time, and may switch
+   threads. The rest of the busy time follows when the thread runs again, so
+   time spent in ISRs and other threads comes on top. With interrupts masked
+   they wait for `costar_irq_unlock()`. Instrumented busy loops use it.
    `costar_cpu_work(blocks)` does the same for a number of basic blocks, at
    the machine's speed.
 
@@ -93,7 +99,8 @@ them. It's a model, not a cycle count:
   expectations (`deadline.toml` is), not golden traces.
 - Time is charged every 1000 blocks (`COSTAR_POLL_BLOCKS`, a compile
   definition of the image), so it moves in steps of 10 µs at the default
-  speed, and interrupts arrive at those steps.
+  speed. An interrupt runs at its own time within a step, but the code it
+  interrupts sees time only move from step to step.
 - Code that isn't instrumented (the port, costar's runner and drivers, libc)
   takes no time.
 
@@ -110,9 +117,9 @@ would stop the world. There are two ways to do that, and costar catches both:
   limit (`World::set_stall_limit`).
 - **A hang:** a loop that makes no calls at all (`while (!flag) {}`) never
   gives control back, so only another thread can notice it. `--timeout-s N`
-  gives each scenario a wall-clock budget. When it runs out, the command
-  writes what it has so far (the trace, or the scenario's `FAIL` line) and
-  exits with status 1.
+  gives each scenario a wall-clock budget. When it runs out, `costar run`
+  writes the trace so far and exits with status 1. `costar test` fails that
+  scenario and goes on with the others (§7).
 
 Both are bugs on costar's CPU, though not always on hardware. The fix is the
 same either way: wait on an interrupt, delay, or build the code with
@@ -169,8 +176,8 @@ What a thread uses on costar isn't what it uses on the target, so the check
 has an allowance, and it catches gross overruns (a big buffer on a small
 stack, runaway recursion), not a task a few hundred bytes over:
 - x86-64 frames are bigger than Cortex-M ones (8-byte pointers, return
-  addresses and saved registers, 16-byte alignment), and costar's builds are
-  unoptimized unless `CMAKE_BUILD_TYPE` says otherwise.
+  addresses and saved registers, 16-byte alignment), and debug, sanitizer and
+  coverage builds are unoptimized.
 - ISRs run on the stack of the thread they interrupt. On a Cortex-M they'd
   run on the main stack. Zephyr's ISRs run there on stock native_sim too.
 - AddressSanitizer adds redzones. FreeRTOS's idle task uses about 1.4 KiB
@@ -194,12 +201,17 @@ Firmware sees [`include/costar.h`](../include/costar.h):
 | Area | Functions |
 |---|---|
 | CPU | `costar_now`, `costar_cpu_init(isr, switch_context)`, `costar_cpu_halt`, `costar_cpu_poll`, `costar_cpu_work(blocks)`, `costar_cpu_stop(status)` |
-| Interrupts | `costar_irq_lock`, `costar_irq_unlock` |
+| Interrupts | `costar_irq_lock`, `costar_irq_unlock`, `costar_irq_pend(irq)`; lines 0 to 255 (`COSTAR_IRQ_LINES`) |
 | Timers | `costar_timer_set(irq, at)`, one-shot |
 | Threads | `costar_thread_new`, `costar_thread_switch`, `costar_thread_free`, `costar_thread_stack`, `costar_thread_describe` (name, stack size) |
 | Observability | `costar_trace(label, value)`, `costar_log(text, length)` for console text |
 
 Virtual time is `uint64_t` nanoseconds.
+
+A port that uses a line outside the range stops costar with a message: it is
+a bug in the port, not something firmware can recover from. `IrqSet` and
+`IrqTimers` (`src/costar/irq.hpp`) keep the pending lines and the earliest
+timer, so a step looks at what is pending or armed, not at every line.
 
 Devices come in three shapes. The board (set up by the host) names each one
 and gives it an IRQ line. Firmware finds a device with `costar_dev(name)` and
@@ -250,6 +262,9 @@ Right after loading an image, costar calls `costar_image_attach(&table, machine)
 Every loaded copy has its own globals, so every copy forwards to its own
 machine.
 
+The table starts with its version (`COSTAR_HOST_VERSION`). An image built for
+another version doesn't load, with a message that says so: rebuild it.
+
 Each image also exports a reset vector, `costar_image_reset()`, provided by
 its RTOS port. costar runs it on the CPU's first thread:
 - The FreeRTOS port's reset vector calls the application's `main()`.
@@ -284,6 +299,28 @@ with no snapshotting of kernel statics.
 
 `tests/freertos_test.cpp` checks this. A mutation that loads the original
 file directly makes the two-copies test abort.
+
+**libc's hidden state.** The host's libc is one library for the whole
+process, so a function that keeps state would share it between machines, and
+between a run and the next one: `rand()` would draw other numbers after a
+reset, a seek or a clone. `ports/common/image_libc.c`, which `image_stub.c`
+includes, gives each image its own version of those that firmware uses. They
+start afresh whenever the machine boots, since each boot loads a new copy of
+the image.
+
+| Functions | In an image |
+|---|---|
+| `rand`, `srand`, `rand_r`, `random`, `srandom`, `drand48` and its family | per image, with the numbers glibc gives |
+| `strtok`, and the buffers of `gmtime`, `localtime`, `asctime`, `ctime` | per image |
+| `time`, `clock`, `gettimeofday`, `clock_gettime` | the virtual clock: 1970-01-01 at time 0 |
+| `localtime` | UTC, whatever the host's time zone |
+| `setlocale` | only `"C"` and `"POSIX"` |
+| `initstate`, `setstate` | not supported: the machine stops with a message |
+
+The definitions are weak, so an application's own `rand()` wins. State that
+isn't covered, such as `getopt()`'s and the environment, is still the
+host's. In `costar test` it at least doesn't pass from one scenario to the
+next, because each has its own process (§7).
 
 ## 5. RTOS adapters
 
@@ -336,7 +373,8 @@ application's work takes time. `INSTRUMENT_KERNEL` also instruments the
 kernel and the heap, so the kernel's work costs time too, in tasks and in
 the tick ISR. Device ISRs are application code. The port is never
 instrumented: it stands for the hardware. GCC and Clang both support the
-flag. Uninstrumented code can call `costar_cpu_poll()` itself.
+flag. Uninstrumented code can call `costar_cpu_poll()` itself, and be
+interrupted during it.
 
 Requirements on the app's config:
 - `configNUMBER_OF_CORES` 1;
@@ -834,14 +872,33 @@ costar run  <scenario.toml> [--images DIR]... [--set KEY=VALUE]... [--until-ms N
             [--console MACHINE.DEVICE] [--format text|jsonl|console] [--perfetto FILE]
             [--machine NAME]... [--label LABEL]... [--exclude-label LABEL]...
             [--break-at-ms N] [--break-on [MACHINE:]LABEL[=VALUE]]...
-costar test <scenario.toml | DIR>... [--images DIR]... [--set KEY=VALUE]... [--update] [--timeout-s N]
-            [--artifacts DIR [--all-artifacts]] [--junit FILE]
+costar test <scenario.toml | DIR>... [--images DIR]... [--set KEY=VALUE]... [-j N] [--update]
+            [--timeout-s N] [--artifacts DIR [--all-artifacts]] [--junit FILE]
 ```
 
 `run` writes the trace as the run goes. With `--trace FILE`, it goes into a
 file of costar's own, which is renamed into place when the run ends: even a
-run that fails or times out leaves its trace so far. `test` prints each
-scenario's result as soon as it has it.
+run that fails or times out leaves its trace so far.
+
+**`test` runs each scenario in a process of its own**, and each combination
+of a sweep too, up to `-j N` at once (default 1):
+- Firmware that crashes fails its scenario only (`crashed with SIGSEGV
+  (Segmentation fault)`), and so does a timeout, an `exit()`, a leak that
+  LeakSanitizer reports, or a file that doesn't load. The others still run.
+- The parent process alone prints results, writes goldens (`--update`) and
+  writes the JUnit report, in the order of the scenarios. What firmware
+  prints to standard output or error comes just before its scenario's
+  result. So all of it is the same whatever `-j` is, except for the times in
+  the JUnit report.
+- A result is printed once it and every one before it are known.
+- Under a debugger, scenarios run one by one in the debugged process, with
+  no time budget.
+
+`cli_process.*` is the only code that starts processes and looks at how they
+end: `ProcessPool` runs work in forked children and collects what they send
+and print, and `CrashGuard` saves a crashing child's artifacts. A host
+without `fork()` can run the work in the `costar` process itself, as under a
+debugger, at the price of the isolation.
 
 `--stacks` reports each live thread's stack use at the end of the run, on
 standard error (§2).
@@ -939,7 +996,9 @@ in real time:
 Plants are compiled code, so the CLI is a library function,
 `costar::cli::main(argc, argv, plants)`. `apps/costar/main.cpp` registers the
 example `thermal` plant. A project with its own plants (microcar) writes the
-same three lines with its own factories.
+same three lines with its own factories. Under `test`, a plant runs in its
+scenario's process, so what it leaves in the program's memory is gone
+afterwards.
 
 **CI output.** `test` can leave what CI needs to explain a failure:
 - **`--artifacts DIR`**: each failing scenario writes `DIR/<scenario>-<hash>/`
@@ -960,8 +1019,8 @@ same three lines with its own factories.
   | `summary.txt` | the result and every problem: diff, expectations, stalls, stack overruns, or a timeout |
 
   The traces and console text are written as the run goes. When
-  `--timeout-s` runs out, the watchdog's thread commits them, with a
-  `TIMEOUT` summary that counts the records so far.
+  `--timeout-s` runs out, or the firmware crashes, another thread commits
+  them, with a `TIMEOUT` or `CRASH` summary that counts the records so far.
 - **`--junit FILE`**: a JUnit report.
   - One `<testsuite>` per run, and a `<testcase>` per scenario, whose
     classname is the scenario file's directory.
@@ -969,7 +1028,7 @@ same three lines with its own factories.
   - A failure's `message` is its first problem, up to the end of a golden
     diff's first hunk. The body lists every problem and the artifacts'
     directory.
-  - A timeout is written as a failure before the process exits.
+  - Timeouts, crashes and files that don't load are failures too.
 
 **In CI**, `costar_add_scenario_tests()`
 ([`cmake/CostarScenarios.cmake`](../cmake/CostarScenarios.cmake)) registers
@@ -1026,7 +1085,24 @@ Cpu::State Cpu::run() {
   }
   return state_;
 }
+
+// On the firmware's thread.  A busy CPU also wakes for an interrupt.
+void Cpu::poll(Time cost) {
+  Time left = cost;
+  do {
+    const Time from = now_;
+    yield({Request::Poll, nullptr, left});
+    left -= now_ - from;
+    deliver_interrupts();
+  } while (left > 0);
+}
 ```
+
+`Trace` keeps each record as it was made. A register write is the most
+frequent one, and its text (`gpio[1]=1`) is made from the device, register
+and value only when something reads it (`TraceText`): an output or a
+golden. Records are kept in blocks (`TraceRecords`), so a trace of
+millions isn't moved as it grows.
 
 Threads use Boost.Context's `fcontext` primitives on
 `protected_fixedsize_stack`s. Each stack is at least 64 KiB, with room past
@@ -1053,7 +1129,7 @@ another round at the same instant.
 ```
 include/costar.h, costar_host.h     the C ABI and the image↔engine table
 include/costar_i2c.h, costar_spi.h  I2C and SPI transfers as channel frames
-ports/common/                       image_stub.c, image.map (linked into every image);
+ports/common/                       image_stub.c, image_libc.c, image.map (in every image);
                                     busy_poll.c (INSTRUMENT images: CPU time)
 ports/freertos/                     port.c, portmacro.h
 ports/zephyr/                       runner.c (native_sim runner on costar)
@@ -1064,6 +1140,7 @@ src/costar/                         the engine (namespace costar)
   world.*     clock, machines, wires, plants, event loop
   machine.*   Cpu + Image + Devices; the firmware and host views of devices
   cpu.*       threads, IRQ lines, timers, interrupt delivery
+  irq.hpp     sets of IRQ lines, and their timers
   devices.*   Channel, Registers, Memory
   wires.*     links and buses: latency, speed, shared medium, faults
   models.*    device models: parts on a bus that answer (I2C registers and
@@ -1075,8 +1152,9 @@ src/costar/                         the engine (namespace costar)
   session.*   an interactive simulation on its own thread (actor)
   cli.*       the costar command, as a library function: arguments, then
               `run` and `test`; cli_run.* runs a scenario in this process
-              (real time, consoles, signals, breaks, timeouts), cli_report.*
-              writes what it leaves (trace outputs, goldens, artifacts, JUnit)
+              (real time, consoles, signals, breaks, timeouts), cli_process.*
+              runs `test`'s scenarios in processes of their own, cli_report.*
+              writes what they leave (trace outputs, goldens, artifacts, JUnit)
   debug.*     costar_debug_worlds and breaks, for debuggers
 src/costar_grpc/                    the gRPC service over sessions (optional)
 proto/costar/v1/costar.proto        the remote API
@@ -1256,6 +1334,13 @@ In costar_legacy:
 ## 13. Build and dependencies
 
 - C++20, C11, CMake ≥ 3.28. Ninja and ccache are recommended.
+- **Optimization.** Unless the project says otherwise, the engine gets `-O3`,
+  and costar's other targets and every image that `costar_add_*_image()`
+  builds get `-O2` (`costar_optimize_by_default()`). `CMAKE_BUILD_TYPE`, or
+  a `-O` option in the compiler flags or in `add_compile_options()`, wins,
+  whether costar is the project or part of one. `assert()` stays on without
+  a build type. Sanitizer and coverage builds aren't optimized by default.
+  Zephyr optimizes the code it builds as its Kconfig says.
 - **Boost.Context**:
   - Found via `find_package(Boost CONFIG COMPONENTS context)`.
   - Otherwise fetched: Boost 1.90 CMake tarball, about 100 MB once, building
@@ -1299,6 +1384,8 @@ In costar_legacy:
     (`/tmp/costar-<image>-XXXXXX.so`) stays on disk until the image is
     unloaded, so reports have symbols. A run that dies (an ASan report, a
     timeout) leaves its copies behind.
+  - **`costar test`.** A finding ends its scenario's process, so it fails
+    that scenario, with the sanitizer's report on standard error.
   - **Fatal findings.** UBSan findings are fatal (`-fno-sanitize-recover`).
   - **Coverage.** Every copy of an image writes to the same `.gcda` files,
     which gcov merges.
