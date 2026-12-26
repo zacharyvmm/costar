@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "costar/target/board_file.hpp"
+#include "costar/target/nrf/model.hpp"
 #include "costar/target/stm32/model.hpp"
 #include "costar/target/system.hpp"
 
@@ -49,11 +50,12 @@ int main(int argc, char** argv) {
   types.cores[board.core.type] = [](Chip&, Bus&, const CoreSpec&) { return std::make_unique<NoCore>(); };
   Nowhere nowhere;
   System system(board, ElfImage{}, nowhere, 0, types);
+  const auto print = [](const std::string& part, uint32_t base, const auto& registers) {
+    for (const auto& r : registers) std::printf("%s 0x%08x 0x%x %s 0x%08x\n", part.c_str(), base, r.offset, r.name.c_str(), r.reset);
+  };
   for (const PeripheralSpec& part : board.peripherals) {
-    const auto* model = dynamic_cast<const stm32::Model*>(system.find(part.name));
-    if (model == nullptr) continue;
-    for (const stm32::Register& r : model->registers()) {
-      std::printf("%s 0x%08x 0x%x %s 0x%08x\n", part.name.c_str(), part.base, r.offset, r.name.c_str(), r.reset);
-    }
+    Peripheral* model = system.find(part.name);
+    if (const auto* st = dynamic_cast<const stm32::Model*>(model)) print(part.name, part.base, st->registers());
+    if (const auto* nordic = dynamic_cast<const nrf::Model*>(model)) print(part.name, nordic->base(), nordic->registers());
   }
 }

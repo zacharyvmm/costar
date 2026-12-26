@@ -1,0 +1,92 @@
+# nRF52840 (Nordic's product specification v1.7): the nRF52832 with more memory,
+# a second port, and more of some peripherals.
+include = "nrf52832.toml"
+name = "nrf52840"
+
+[core]
+irq_lines = 48
+
+[memory.flash]
+size = 0x100000
+
+[memory.sram]
+size = 0x40000
+
+[alias.sram_code]
+size = 0x40000
+
+[peripheral.flash_array]
+size = 0x100000
+
+[peripheral.nvmc]
+flash_kb = 1024
+partial = true
+
+[peripheral.ficr]
+part = 0x52840
+variant = 0x41414330
+package = 0x2004
+ram_kb = 256
+flash_kb = 1024
+chip = 0x8
+revision = 0x3
+
+[peripheral.rom_table]
+chip = 0x8
+revision = 0x3
+
+[peripheral.usbd-not-modelled]
+type = "nrf-not-modelled"
+base = 0x40027000
+size = 0x1000
+what = "USB"
+
+[peripheral.uart1]
+type = "nrf-uart"
+base = 0x40028000
+size = 0x1000
+irqs = [40]
+
+[peripheral.qspi]
+type = "nrf-qspi"
+base = 0x40029000
+size = 0x1000
+irqs = [41]
+
+[peripheral.qspi_xip]
+type = "nrf-qspi-xip"
+base = 0x12000000
+size = 0x800000
+
+[peripheral.pwm3]
+type = "nrf-pwm"
+base = 0x4002D000
+size = 0x1000
+irqs = [45]
+
+[peripheral.serial3]
+type = "nrf-serial"
+base = 0x4002F000
+size = 0x1000
+irqs = [47]
+spi = "spi3"
+
+# Its registers begin 0x300 after port 0's; the first that it has is OUT, at 0x504.
+[peripheral.gpio1]
+type = "nrf-gpio"
+base = 0x50000800
+size = 0x400
+first = 0x500
+pins = 16
+
+[peripheral.cryptocell-not-modelled]
+type = "nrf-not-modelled"
+base = 0x5002A000
+size = 0x1000
+what = "the CryptoCell"
+
+[peripheral.cryptocell-registers-not-modelled]
+type = "nrf-not-modelled"
+base = 0x5002B000
+size = 0x1000
+what = "the CryptoCell"

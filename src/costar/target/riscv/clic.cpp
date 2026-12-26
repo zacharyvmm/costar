@@ -4,7 +4,7 @@
 #include <format>
 #include <stdexcept>
 
-#include "costar/target/riscv/params.hpp"
+#include "costar/target/params.hpp"
 
 namespace costar::target::riscv {
 

@@ -89,6 +89,7 @@ class System final : private Chip {
   bool dma_write(uint32_t address, std::span<const uint8_t> from) override;
   bool program(uint32_t address, std::span<const uint8_t> bytes) override { return bus_.load(address, bytes); }
   void map_alias(uint32_t base, uint32_t target, uint32_t size) override { bus_.map_alias(base, target, size); }
+  uint64_t serial() const override { return serial_; }
   void set_core_clock(uint64_t hz) override;
   void request_reset() override;
   void send(std::string_view device, Frame frame) override;
@@ -107,6 +108,7 @@ class System final : private Chip {
   void state(StateIo& io);
 
   Outside& outside_;
+  const uint64_t serial_;
   ElfImage firmware_;
   Bus bus_;
   std::vector<Part> parts_;  // in board order

@@ -22,7 +22,7 @@ const auto& factory(const Types& types, const std::string& type, std::string_vie
 
 System::System(const BoardSpec& board, const ElfImage& firmware, Outside& outside, Time now,
                const Catalog& types)
-    : outside_(outside), firmware_(firmware), hz_(board.core.hz), base_time_(now) {
+    : outside_(outside), serial_(board.serial), firmware_(firmware), hz_(board.core.hz), base_time_(now) {
   if (hz_ == 0 || hz_ > 10 * kNsPerSecond) throw std::invalid_argument("board: the core's clock must be 1 Hz to 10 GHz");
   for (const MemorySpec& m : board.memories) bus_.add_memory(m.name, m.base, m.size, m.writable, m.writable ? 0 : 0xFF);
   for (const AliasSpec& a : board.aliases) bus_.map_alias(a.base, a.target, a.size);

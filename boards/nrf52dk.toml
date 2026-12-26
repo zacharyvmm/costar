@@ -1,0 +1,10 @@
+# Nordic's nRF52 DK (PCA10040), with an nRF52832.
+#
+# LEDs: P0.17 to P0.20, lit when low.  Buttons: P0.13 to P0.16, low when pressed;
+# firmware enables the pins' pull-ups.  Console: uart0 (P0.06, P0.08).  The Arduino
+# header's SPI is spi2 with its chip select on P0.22 (D10), its I2C is i2c0 (P0.26,
+# P0.27).
+include = "chips/nrf52832.toml"
+
+[peripheral.serial2]
+cs = "gpio0.22"

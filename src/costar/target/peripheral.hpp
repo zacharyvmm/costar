@@ -45,6 +45,9 @@ class Chip {
   // The peripheral of this name on the board, or nullptr: for wiring that the
   // chip has inside (DMA requests, clocks, EXTI lines).
   virtual Peripheral* find(std::string_view name) = 0;
+  // Which of the world's boards this is, for parts that are given an identity in
+  // the factory (BoardSpec::serial).
+  virtual uint64_t serial() const { return 0; }
   // The core runs at `hz` from now on (one instruction per cycle).
   virtual void set_core_clock(uint64_t hz) = 0;
   // Reset the whole chip once the current instruction is done.

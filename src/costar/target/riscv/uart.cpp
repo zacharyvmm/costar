@@ -7,7 +7,7 @@
 #include <deque>
 #include <format>
 
-#include "costar/target/riscv/params.hpp"
+#include "costar/target/params.hpp"
 #include "costar/target/riscv/peripherals.hpp"
 
 namespace costar::target::riscv {

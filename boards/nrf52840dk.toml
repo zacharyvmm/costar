@@ -1,0 +1,10 @@
+# Nordic's nRF52840 DK (PCA10056).
+#
+# LEDs: P0.13 to P0.16, lit when low.  Buttons: P0.11, P0.12, P0.24 and P0.25, low
+# when pressed; firmware enables the pins' pull-ups.  Console: uart0 (P0.06,
+# P0.08).  The Arduino header's SPI is spi3 with its chip select on P1.12 (D10), its
+# I2C is i2c0 (P0.26, P0.27).  The flash chip on QSPI is part of qspi.
+include = "chips/nrf52840.toml"
+
+[peripheral.serial3]
+cs = "gpio1.12"
