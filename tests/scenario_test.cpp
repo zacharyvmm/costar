@@ -249,6 +249,82 @@ devices = [{ name = "uart", kind = "channel" }]
   }
 }
 
+TEST_CASE("a [[radio]] is the air between radios") {
+  const std::string machines = R"(
+[[machine]]
+name = "a"
+devices = [{ name = "radio", kind = "channel" }, { name = "gpio", kind = "registers" }]
+[[machine]]
+name = "b"
+devices = [{ name = "radio", kind = "channel" }]
+[[machine]]
+name = "c"
+devices = [{ name = "radio", kind = "channel" }]
+)";
+  const std::string air = "[[radio]]\nendpoints = [\"a.radio\", \"b.radio\", \"c.radio\"]\n";
+
+  SUBCASE("by default everyone hears everyone") {
+    const Scenario s = parse(machines + air);
+    REQUIRE(s.wires.size() == 1);
+    const costar::Wire& wire = s.wires.front();
+    CHECK(wire.latency == costar::microseconds(16));
+    REQUIRE(wire.radio);
+    CHECK(wire.radio->pairs.empty());
+    CHECK(wire.radio->link(0, 2).path_loss_db == 50);
+    CHECK(wire.radio->link(0, 2).loss == 0);
+  }
+
+  SUBCASE("a link has the medium's values unless it says otherwise, in both directions or one") {
+    const Scenario s = parse(machines + air + R"(
+latency_us = 10
+seed = 7
+path_loss_db = 60
+loss = 0.25
+links = [
+  { from = "a.radio", to = "b.radio", loss = 0.5 },
+  { from = "c.radio", to = "a.radio", path_loss_db = 90, corrupt = 1, one_way = true },
+]
+faults = [{ kind = "drop", from_ms = 1, until_ms = 2 }]
+)");
+    const costar::Wire& wire = s.wires.at(0);
+    CHECK(wire.latency == costar::microseconds(10));
+    CHECK(wire.faults.size() == 1);
+    const costar::RadioMedium& medium = wire.radio.value();
+    CHECK(medium.seed == 7);
+    CHECK(medium.link(0, 1).loss == 0.5);
+    CHECK(medium.link(1, 0).loss == 0.5);
+    CHECK(medium.link(1, 0).path_loss_db == 60);
+    CHECK(medium.link(2, 0).path_loss_db == 90);
+    CHECK(medium.link(2, 0).corrupt == 1);
+    CHECK(medium.link(0, 2).path_loss_db == 60);
+    CHECK(medium.link(0, 2).corrupt == 0);
+  }
+
+  SUBCASE("--set reaches it") {
+    const Scenario s = costar::parse_scenario(machines + air + "loss = 0.1\n", "test.toml", {},
+                                             {{"radio.1.loss", "0.75"}, {"radio.1.seed", "3"}});
+    CHECK(s.wires.at(0).radio->everywhere.loss == 0.75);
+    CHECK(s.wires.at(0).radio->seed == 3);
+  }
+
+  SUBCASE("what it can't mean is an error") {
+    const auto rejects = [&](const std::string& extra, const std::string& message) {
+      CHECK_THROWS_WITH(parse(machines + air + extra), doctest::Contains(message));
+    };
+    rejects("latency_us = 30", "the latency must be from 1 ns to 24 us");
+    rejects("latency_us = 0", "the latency must be from 1 ns to 24 us");
+    rejects("loss = 1.5", "loss must be a probability");
+    rejects("path_loss_db = -1", "path_loss_db must be between");
+    rejects("channel = 3", "unknown key 'channel'");
+    rejects("faults = [{ kind = \"delay\", delay_us = 1 }]", "nothing delays a radio wave");
+    rejects("links = [{ from = \"a.radio\", to = \"a.radio\" }]", "from and to must be two radios");
+    rejects("links = [{ from = \"a.radio\", to = \"a.gpio\" }]", "a.gpio is not a channel device");
+    CHECK_THROWS_WITH(parse(machines + "[[radio]]\nendpoints = [\"a.radio\", \"b.radio\"]\nlinks = [{ from = \"a.radio\", to = \"c.radio\" }]"),
+                      doctest::Contains("c.radio is not one of the endpoints"));
+    CHECK_THROWS_WITH(parse(machines + "[[radio]]\nendpoints = [\"a.radio\"]"), doctest::Contains("at least two"));
+  }
+}
+
 TEST_CASE("bridges: TCP framing and pseudo-terminals") {
   const std::string board = "[[machine]]\nname = \"a\"\ndevices = [{ name = \"uart\", kind = \"channel\" }]\n";
   const Scenario s = parse(board + R"(

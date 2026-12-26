@@ -43,6 +43,7 @@ void add_types(PeripheralTypes& types) {
   types["nrf-pwm"] = checked(make_pwm);
   types["nrf-qspi"] = checked(make_qspi);
   types["nrf-qspi-xip"] = make_qspi_window;
+  types["nrf-radio"] = checked(make_radio);
   types["nrf-rng"] = checked(make_rng);
   types["nrf-rom-table"] = make_rom_table;
   types["nrf-rtc"] = checked(make_rtc);

@@ -99,11 +99,13 @@ class Timer final : public Model {
   }
 
   // When each channel's compare event comes next: when the counter becomes
-  // equal to CC, not while it is.
+  // equal to CC, not while it is.  One that is already due stays due: PPI can get
+  // here in the same cycle, before on_time() does.
   void plan() {
     const uint64_t cycle = uint64_t{mask()} + 1;
     const uint64_t passed = clock_.ticks(chip_.now());
     for (unsigned n = 0; n < channels_; ++n) {
+      if (due_[n] <= chip_.now()) continue;
       due_[n] = kNever;
       if (!running_ || counts_tasks()) continue;
       const uint64_t distance = (uint64_t{reg_(CC + 4 * n)} - counter()) & mask();
@@ -115,6 +117,7 @@ class Timer final : public Model {
   void on_time() override {
     const std::array<Time, kMaxChannels> due = due_;
     const Time now = chip_.now();
+    due_.fill(kNever);
     for (unsigned n = 0; n < channels_; ++n) {
       if (due[n] <= now) event(COMPARE + 4 * n);
     }

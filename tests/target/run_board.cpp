@@ -2,7 +2,8 @@
 // prints what its console sends:
 //
 //   costar_run_board BOARD.toml FIRMWARE.elf [options]
-//     --console DEVICE   channel device to print (usart2)
+//     --console DEVICE   channel device to print (usart2, or uart0 if the
+//                        board has none)
 //     --until TEXT       stop when the console has said this (exit 0), or with
 //     --fail TEXT        this (exit 1)
 //     --steady MS        stop only when --until's text has been the last change
@@ -10,8 +11,10 @@
 //     --expect S=LOW:HIGH  at the end the word at symbol S is in this range
 //     --ms N             stop after N ms of virtual time (10000; exit 3 with --until)
 //     --set PART.KEY=V   set a parameter of a part: a number, true, false or
-//                        text, as in "gpioc.jumpers=1:gpiob.2"
-//     --pwm A=B          a timer's output to a timer's input: "tim3.0=tim2.1"
+//                        text, as in "gpioc.jumpers=1:gpiob.2"; or "core.hz"
+//     --pwm A=B          a timer's output to a timer's input: "tim3.0=tim2.1".
+//                        "pwm0.0/gpio1.4=gpio1.5" also says which pin it is
+//                        on: B has that pin's own level while the timer is off
 //     --signal A=P:H     a square wave at a timer's input ("tim3.1"), high for H
 //                        of every P nanoseconds
 //     --analog A=B       a register to a register: "dac.0=adc1.4"
@@ -65,6 +68,8 @@ struct Wire {
 // A PWM output's edges at a timer's input.
 struct Pwm {
   Wire wire;
+  std::optional<Register> pin = {};  // where it leaves the chip
+  bool pin_level = false;
   Time period = 0, pulse = 0;
   bool inverted = false;
   Time edge = kNever;  // the next one
@@ -77,23 +82,21 @@ struct Expected {
 };
 
 struct Options {
-  std::string console = "usart2";
+  std::string console;
   std::string until, fail, peer;
   uint64_t ms = 10'000;
   bool trace = false;
-  std::vector<Wire> analog, pwm;
+  std::vector<Wire> analog;
   std::vector<std::pair<std::string, std::string>> links, typed;
   std::vector<Register> watched;
   std::vector<Input> inputs;
-  std::vector<Pwm> signals;
+  std::vector<Pwm> pwms;  // and --signal's
   std::vector<Expected> expected;
   uint64_t steady_ms = 0;
 };
 
 struct Terminal : Outside {
-  explicit Terminal(const Options& options) : options(options), pwms(options.signals) {
-    for (const Wire& wire : options.pwm) pwms.push_back({wire});
-  }
+  explicit Terminal(const Options& options) : options(options), pwms(options.pwms) {}
   const Options& options;
   std::vector<Pwm> pwms;
   std::map<std::string, uint32_t> ports;                   // GPIO register 1
@@ -121,7 +124,7 @@ struct Terminal : Outside {
     uint32_t& before = ports[std::string(device)];
     const uint32_t changed = before ^ value;
     before = value;
-    for (unsigned pin = 0; pin < 16; ++pin) {
+    for (unsigned pin = 0; pin < 32; ++pin) {
       if ((changed >> pin & 1) != 0) output_changed(at, device, 16 + pin, value >> pin & 1);
     }
   }
@@ -138,6 +141,10 @@ struct Terminal : Outside {
       if (device == from.device && reg == from.number) levels.push_back({to, value});
     }
     for (Pwm& pwm : pwms) {
+      if (pwm.pin && device == pwm.pin->device && reg == 16 + pwm.pin->number) {
+        pwm.pin_level = value != 0;
+        if (pwm.period == 0) levels.push_back({input_of(pwm), pwm.pin_level});
+      }
       const unsigned first = 3 * pwm.wire.from.number;
       if (device != pwm.wire.from.device || reg < first || reg > first + 2) continue;
       if (reg == first) pwm.period = value;
@@ -145,8 +152,11 @@ struct Terminal : Outside {
       if (reg == first + 2) pwm.inverted = value != 0;
       pwm.active = false;
       pwm.edge = pwm.period != 0 ? at : kNever;
+      if (pwm.pin && reg == first && pwm.period == 0) levels.push_back({input_of(pwm), pwm.pin_level});
     }
   }
+
+  static Register input_of(const Pwm& pwm) { return {pwm.wire.to.device, 16 + pwm.wire.to.number}; }
 
   // The PWM edges due at `now`.
   void edges(Time now) {
@@ -154,7 +164,7 @@ struct Terminal : Outside {
       while (pwm.edge <= now) {
         const bool constant = pwm.pulse == 0 || pwm.pulse >= pwm.period;
         pwm.active = constant ? pwm.pulse != 0 : !pwm.active;
-        levels.push_back({{pwm.wire.to.device, 16 + pwm.wire.to.number}, pwm.active != pwm.inverted});
+        levels.push_back({input_of(pwm), pwm.active != pwm.inverted});
         pwm.edge = constant ? kNever : pwm.edge + (pwm.active ? pwm.pulse : pwm.period - pwm.pulse);
       }
     }
@@ -220,6 +230,13 @@ Wire parse_wire(const std::string& text) {
   return {parse_register(from), parse_register(to)};
 }
 
+Pwm parse_pwm(const std::string& text) {
+  const size_t slash = text.find('/');
+  if (slash == std::string::npos) return {.wire = parse_wire(text)};
+  const Wire from_pin = parse_wire(text.substr(slash + 1));
+  return {.wire = {parse_register(text.substr(0, slash)), from_pin.to}, .pin = from_pin.from};
+}
+
 // A misspelt device would make a wire that is never there.
 void check_devices(const Options& options, const std::vector<DeviceSpec>& devices) {
   const auto check = [&](std::string_view name) {
@@ -230,13 +247,14 @@ void check_devices(const Options& options, const std::vector<DeviceSpec>& device
     throw std::invalid_argument("the board has no device " + std::string(name));
   };
   check(options.console);
-  for (const auto* wires : {&options.analog, &options.pwm}) {
-    for (const auto& [from, to] : *wires) check(from.device), check(to.device);
-  }
+  for (const auto& [from, to] : options.analog) check(from.device), check(to.device);
   for (const auto& [a, b] : options.links) check(a), check(b);
   for (const Register& watched : options.watched) check(watched.device);
   for (const Input& input : options.inputs) check(input.to.device);
-  for (const Pwm& signal : options.signals) check(signal.wire.to.device);
+  for (const Pwm& pwm : options.pwms) {
+    check(pwm.wire.from.device), check(pwm.wire.to.device);
+    if (pwm.pin) check(pwm.pin->device);
+  }
 }
 
 int run(int argc, char** argv) {
@@ -257,7 +275,7 @@ int run(int argc, char** argv) {
     else if (option == "--fail") options.fail = value;
     else if (option == "--ms") options.ms = std::stoull(value);
     else if (option == "--analog") options.analog.push_back(parse_wire(value));
-    else if (option == "--pwm") options.pwm.push_back(parse_wire(value));
+    else if (option == "--pwm") options.pwms.push_back(parse_pwm(value));
     else if (option == "--link") options.links.push_back(split(value, '='));
     else if (option == "--type") options.typed.push_back(split(value, '='));
     else if (option == "--watch") options.watched.push_back(parse_register(value));
@@ -271,13 +289,17 @@ int run(int argc, char** argv) {
       const auto [period, high] = split(shape, ':');
       Pwm signal{.wire = {{"", 0}, parse_register(to)}, .period = std::stoull(period), .pulse = std::stoull(high)};
       signal.edge = 0;
-      options.signals.push_back(signal);
+      options.pwms.push_back(signal);
     } else if (option == "--at") {
       const auto [ms, change] = split(value, ':');
       const auto [to, level] = split(change, '=');
       options.inputs.push_back({std::stoull(ms) * 1'000'000, parse_register(to), static_cast<uint32_t>(std::stoul(level))});
     } else if (option == "--set") {
       const auto [key, param] = split(value, '=');
+      if (key == "core.hz") {
+        board.core.hz = std::stoull(param);
+        continue;
+      }
       const auto [part, name] = split(key, '.');
       const auto spec = std::ranges::find(board.peripherals, part, &PeripheralSpec::name);
       if (spec == board.peripherals.end()) throw std::invalid_argument("the board has no part " + part);
@@ -285,6 +307,11 @@ int run(int argc, char** argv) {
     } else {
       throw std::invalid_argument("no option " + option);
     }
+  }
+
+  if (options.console.empty()) {
+    const bool is_stm32 = std::ranges::find(board.peripherals, "usart2", &PeripheralSpec::name) != board.peripherals.end();
+    options.console = is_stm32 ? "usart2" : "uart0";
   }
 
   Terminal terminal(options);

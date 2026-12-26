@@ -4,6 +4,8 @@
 #include <ranges>
 #include <utility>
 
+#include "costar_radio.h"
+
 namespace costar {
 
 namespace {
@@ -51,6 +53,7 @@ bool WireFault::applies(const Frame& frame, Time sent) const {
 }
 
 std::optional<std::vector<Delivery>> Wire::transmit(const Endpoint& from, Frame frame, Time now) {
+  if (radio) return transmit_by_radio(from, frame, now);
   Time delay = 0;
   if (!faults.empty()) {
     const Frame sent = frame;  // faults match the frame as it was sent
@@ -83,6 +86,30 @@ std::optional<std::vector<Delivery>> Wire::transmit(const Endpoint& from, Frame 
       if (to != from) deliveries.push_back({time_add(time_add(busy, latency), delay), to, piece});
     }
   }
+  return deliveries;
+}
+
+std::optional<std::vector<Delivery>> Wire::transmit_by_radio(const Endpoint& from, const Frame& frame, Time now) {
+  const auto sender = static_cast<size_t>(std::ranges::find(endpoints, from) - endpoints.begin());
+  const bool is_packet = frame.size() >= COSTAR_RADIO_HEADER && frame[0] == COSTAR_RADIO_PACKET;
+  bool spoiled = false;
+  if (is_packet) {
+    radio->sent.resize(endpoints.size());
+    ++radio->sent[sender];
+    const Frame packet(frame.begin() + COSTAR_RADIO_HEADER, frame.end());
+    for (const WireFault& fault : faults) {
+      if (!fault.applies(packet, now)) continue;
+      if (fault.kind == WireFault::Kind::Drop) return std::nullopt;
+      if (fault.kind == WireFault::Kind::Corrupt) spoiled = true;
+    }
+  }
+  std::vector<Delivery> deliveries;
+  for (size_t to = 0; to < endpoints.size(); ++to) {
+    if (to == sender) continue;
+    std::optional<Frame> heard = radio->pass(frame, sender, to, spoiled);
+    if (heard) deliveries.push_back({time_add(now, latency), endpoints[to], std::move(*heard)});
+  }
+  if (deliveries.empty()) return std::nullopt;
   return deliveries;
 }
 

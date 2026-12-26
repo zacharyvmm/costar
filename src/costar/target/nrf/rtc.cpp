@@ -114,7 +114,10 @@ class Rtc final : public Model, private LfclkUser {
     return slot == kTickSlot ? TICK : slot == kOverflowSlot ? OVRFLW : COMPARE + 4 * slot;
   }
 
+  // What is already due stays due: PPI can get here in the same cycle, before
+  // on_time() does.
   void plan() {
+    const auto before = due_;
     due_.fill(kNever);
     if (counting()) {
       const uint64_t now = passed();
@@ -129,12 +132,16 @@ class Rtc final : public Model, private LfclkUser {
       if (is_generated(TICK)) due_[kTickSlot] = time_of(now + 1);
       if (is_generated(OVRFLW)) due_[kOverflowSlot] = when(0);
     }
+    for (unsigned slot = 0; slot < due_.size(); ++slot) {
+      if (before[slot] <= chip_.now()) due_[slot] = before[slot];
+    }
     chip_.schedule(*this, *std::ranges::min_element(due_));
   }
 
   void on_time() override {
     const auto due = due_;
     const Time now = chip_.now();
+    due_.fill(kNever);
     for (unsigned slot = 0; slot < due.size(); ++slot) {
       if (due[slot] <= now) event(event_of(slot));
     }

@@ -4,6 +4,8 @@
 #include <cctype>
 #include <optional>
 
+#include "costar/radio.hpp"
+
 namespace costar {
 
 namespace {
@@ -111,6 +113,11 @@ PacketCapture::PacketCapture(const Scenario& scenario) {
   for (const Wire& wire : scenario.wires) {
     std::string name;
     for (const Endpoint& endpoint : wire.endpoints) name += (name.empty() ? "" : " ") + name_of(endpoint);
+    if (wire.radio) {
+      interfaces_.push_back({name + " Bluetooth", Link::Bluetooth, wire.endpoints, /*bridge=*/false});
+      interfaces_.push_back({name + " 802.15.4", Link::Ieee802154, wire.endpoints, /*bridge=*/false});
+      continue;
+    }
     interfaces_.push_back({name, link_of(wire.protocol, wire.endpoints), wire.endpoints, /*bridge=*/false});
   }
   for (const BridgeSpec& bridge : scenario.bridges) {
@@ -159,10 +166,19 @@ std::string PacketCapture::packet(const TraceRecord& record) const {
     if (!sent && !interface.bridge) continue;
     if (std::ranges::find(interface.endpoints, endpoint) == interface.endpoints.end()) continue;
     const std::string frame = from_hex(std::string_view(text).substr(space + 1));
-    if (interface.link != Link::Can) {
-      out += enhanced_packet(i, record.at, frame);
-    } else if (const std::optional<std::string> can = socketcan(frame)) {
-      out += enhanced_packet(i, record.at, *can);
+    switch (interface.link) {
+      case Link::Bluetooth:
+      case Link::Ieee802154: {
+        const std::optional<Transmission> transmission = Transmission::decode(Frame(frame.begin(), frame.end()));
+        const std::optional<CapturedPacket> packet = transmission ? capture(*transmission) : std::nullopt;
+        if (!packet || packet->link_type != static_cast<uint16_t>(interface.link)) break;
+        out += enhanced_packet(i, transmission->start, std::string(packet->bytes.begin(), packet->bytes.end()));
+        break;
+      }
+      case Link::Can:
+        if (const std::optional<std::string> can = socketcan(frame)) out += enhanced_packet(i, record.at, *can);
+        break;
+      default: out += enhanced_packet(i, record.at, frame);
     }
   }
   return out;

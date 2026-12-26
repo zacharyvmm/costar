@@ -77,6 +77,38 @@ TEST_CASE("nrf uarte: buffers go by DMA, and ENDRX starts the next") {
   CHECK(board.load(kRam + 0x200, 2) == text("de"));
 }
 
+TEST_CASE("nrf uarte: STOPRX ends a buffer, and ENDRX's shortcut goes on with the next") {
+  NrfBoard board;
+  board.write("uart0.ENABLE", 8);
+  board.write("uart0.SHORTS", 1u << 5);  // ENDRX_STARTRX
+  board.write("uart0.RXD.PTR", kRam);
+  board.write("uart0.RXD.MAXCNT", 8);
+  board.task("uart0.TASKS_STARTRX");
+  board.write("uart0.RXD.PTR", kRam + 0x10);
+  board.receive("uart0", from_hex("0102"));
+  board.run_us(200);
+  board.task("uart0.TASKS_STOPRX");
+  board.run_us(500);
+  CHECK(board.happened("uart0.EVENTS_ENDRX"));
+  CHECK_FALSE(board.happened("uart0.EVENTS_RXTO"));
+  CHECK(board.read("uart0.RXD.AMOUNT") == 2);
+  board.receive("uart0", from_hex("03"));
+  board.run_us(200);
+  CHECK(board.load(kRam, 2) == from_hex("0102"));
+  CHECK(board.load(kRam + 0x10, 1) == from_hex("03"));
+
+  board.write("uart0.SHORTS", 0);
+  board.task("uart0.TASKS_STOPRX");
+  board.wait("uart0.EVENTS_RXTO", 1, 1);
+  CHECK(board.read("uart0.RXD.AMOUNT") == 1);
+  // Nothing is left to flush: the amount stays, and only ENDRX comes.
+  board.write("uart0.EVENTS_ENDRX", 0);
+  board.write("uart0.EVENTS_RXSTARTED", 0);
+  board.task("uart0.TASKS_FLUSHRX");
+  CHECK(board.happened("uart0.EVENTS_ENDRX"));
+  CHECK_FALSE(board.happened("uart0.EVENTS_RXSTARTED"));
+}
+
 TEST_CASE("nrf uarte: what comes after the buffer waits for FLUSHRX, and too much of it overruns") {
   NrfBoard board;
   set_up_uart(board, 8);

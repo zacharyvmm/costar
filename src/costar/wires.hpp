@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "costar/devices.hpp"
+#include "costar/radio.hpp"
 #include "costar/time.hpp"
 
 namespace costar {
@@ -57,6 +58,12 @@ struct Wire {
   // What it carries, for captures (pcap.hpp): "ethernet", "can", ...  Changes nothing else.
   std::string protocol = {};
   std::vector<WireFault> faults = {};
+  // It is the air between radios, whose frames are transmissions (see
+  // costar_radio.h).  They take their time by themselves, overlap, and tell the
+  // receivers when they started, so of the rest above only the latency counts:
+  // how long after its start a receiver learns of a transmission.  A fault's
+  // match is compared with the packet, and Corrupt spoils its CRC.
+  std::optional<RadioMedium> radio = {};
 
   // Transmission state: when the medium, or each sender, is next free.
   Time medium_busy_until = 0;
@@ -73,6 +80,7 @@ struct Wire {
   Time shortest_transit() const { return time_add(latency, transmission_time(1)); }
 
  private:
+  std::optional<std::vector<Delivery>> transmit_by_radio(const Endpoint& from, const Frame& frame, Time now);
   Time& busy_until(const Endpoint& sender);
 };
 
