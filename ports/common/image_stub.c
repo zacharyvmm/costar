@@ -11,6 +11,8 @@
 
 #ifdef _WIN32
     #define _CRTIMP /* image_libc.c defines what the headers would import from the C library's DLL */
+    #define _SECIMP
+    #define _CRT_RAND_S /* rand_s() */
     #define _POSIX_THREAD_SAFE_FUNCTIONS    200112L /* gmtime_r(), asctime_r() */
 #endif
 

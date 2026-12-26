@@ -7,6 +7,7 @@
 #include <ctime>
 #include <filesystem>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -188,6 +189,55 @@ TEST_CASE("an image's calendar time is virtual, and UTC wherever costar runs") {
         std::vector<LabelledValue>{{"mktime", 86400}, {"log", 0}, {"timespec_get", TIME_UTC}, {"ms", 1500}, {"stop", 0}});
 }
 #endif
+
+TEST_CASE("an image's time zone isn't the host's") {
+#ifdef _WIN32
+  _putenv_s("TZ", "EST5");
+  _tzset();
+#else
+  const char* outer = std::getenv("TZ");
+  const std::string saved = outer == nullptr ? "" : outer;
+  setenv("TZ", "EST5", 1);
+  tzset();
+#endif
+  World world;
+  add_probe(world, 12);
+  world.run();
+  std::vector<std::string> texts;
+  for (const TraceRecord& record : world.trace().records()) {
+    if (record.label == "log") texts.push_back(record.text.value());
+  }
+#ifdef _WIN32
+  _putenv_s("TZ", "");
+  _tzset();
+  CHECK(texts == std::vector<std::string>{"1971 31536000 000031536000 %s", "GMT +0000"});
+#else
+  outer == nullptr ? unsetenv("TZ") : setenv("TZ", saved.c_str(), 1);
+  tzset();
+  CHECK(texts == std::vector<std::string>{"1971 31536000 000031536000 %s", "GMT +0000", "GMT"});
+  CHECK(traced(world.trace().records()).at(2) == LabelledValue{"timezone", 0});
+#endif
+}
+
+TEST_CASE("an image's entropy differs between machines and boots, and not between runs") {
+  const auto drawn = [] {
+    World world;
+    costar::Machine& a = add_probe(world, 11);
+    add_probe(world, 11);
+    world.at(milliseconds(1), [&a] { a.power_off(), a.power_on(); });
+    world.run();
+    std::vector<uint32_t> values;
+    for (const TraceRecord& record : world.trace().records()) {
+      if (record.label == "entropy") values.push_back(record.value);
+    }
+    return values;
+  };
+  const std::vector<uint32_t> values = drawn();
+  REQUIRE(values.size() == 6);
+  CHECK(std::set(values.begin(), values.end()).size() == values.size());
+  CHECK(drawn() == values);
+  CHECK(values[0] == 3295976986);  // the same on every host
+}
 
 TEST_CASE("libc functions costar can't give each image its own of stop the machine, saying so") {
   World world;

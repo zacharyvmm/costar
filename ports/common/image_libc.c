@@ -6,14 +6,17 @@
  * and earlier boots called.  The definitions here keep that state in the
  * image, so each loaded copy (each machine, each boot) starts afresh, and a
  * replayed run repeats exactly.  Wall-clock time would break that too, so
- * time comes from the virtual clock, which starts at 0 like a board's.
+ * time comes from the virtual clock, which starts at 0 like a board's.  So
+ * would random numbers from the host, and its time zone.
  *
  * They are weak: firmware that has its own rand() uses it.  rand(), random()
  * and the drand48() family give the numbers that glibc's give, on every host.
  *
  * image_stub.c includes this file, so that no image can be linked without it.
  */
+#include <errno.h>
 #include <locale.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
@@ -30,6 +33,7 @@
     #define TIMEGM           timegm
 #endif
 #ifdef __APPLE__
+    #include <xlocale.h> /* strftime_l() */
     #define SETSTATE_ARGUMENT    const char *
 #else
     #define SETSTATE_ARGUMENT    char *
@@ -179,6 +183,85 @@ IMAGE_LIBC void lcong48(unsigned short p[7])
     rand48_c = p[6];
 }
 
+/* ── Entropy ──────────────────────────────────────────────────────────
+ *
+ * What a chip would take from its noise source: other numbers in each machine
+ * and after each reset, but the same ones in every run (SplitMix64). */
+
+static uint64_t entropy_state;
+static int entropy_seeded;
+
+static uint64_t next_entropy(void)
+{
+    if (!entropy_seeded) {
+        if (host != NULL) { /* constructors run before the image is attached */
+            entropy_state = (host->serial(machine) + 1) * 0xd1342543de82ef95ull ^ costar_now();
+        }
+        entropy_seeded = host != NULL;
+    }
+    uint64_t mixed = entropy_state += 0x9e3779b97f4a7c15ull;
+    mixed = (mixed ^ mixed >> 30) * 0xbf58476d1ce4e5b9ull;
+    mixed = (mixed ^ mixed >> 27) * 0x94d049bb133111ebull;
+    return mixed ^ mixed >> 31;
+}
+
+static void fill_with_entropy(void *buffer, size_t size)
+{
+    for (size_t at = 0; at < size; at += sizeof(uint64_t)) {
+        const uint64_t bytes = next_entropy();
+        const size_t left = size - at;
+        memcpy((char *)buffer + at, &bytes, left < sizeof(bytes) ? left : sizeof(bytes));
+    }
+}
+
+#ifdef _WIN32
+IMAGE_LIBC errno_t rand_s(unsigned int *value)
+{
+    fill_with_entropy(value, sizeof(*value));
+    return 0;
+}
+#else
+/* Not every host's headers declare them all. */
+IMAGE_LIBC ssize_t getrandom(void *buffer, size_t size, unsigned int flags);
+IMAGE_LIBC int getentropy(void *buffer, size_t size);
+IMAGE_LIBC uint32_t arc4random(void);
+IMAGE_LIBC void arc4random_buf(void *buffer, size_t size);
+IMAGE_LIBC uint32_t arc4random_uniform(uint32_t bound);
+
+ssize_t getrandom(void *buffer, size_t size, unsigned int flags)
+{
+    (void)flags;
+    fill_with_entropy(buffer, size);
+    return (ssize_t)size;
+}
+
+int getentropy(void *buffer, size_t size)
+{
+    if (size > 256) {
+        errno = EIO;
+        return -1;
+    }
+    fill_with_entropy(buffer, size);
+    return 0;
+}
+
+void arc4random_buf(void *buffer, size_t size) { fill_with_entropy(buffer, size); }
+uint32_t arc4random(void) { return (uint32_t)(next_entropy() >> 32); }
+
+uint32_t arc4random_uniform(uint32_t bound)
+{
+    if (bound < 2) {
+        return 0;
+    }
+    const uint32_t uneven = -bound % bound; /* so many values too many: 2^32 modulo bound */
+    uint32_t value;
+    do {
+        value = arc4random();
+    } while (value < uneven);
+    return value % bound;
+}
+#endif
+
 /* ── Strings and locale ───────────────────────────────────────────────── */
 
 IMAGE_LIBC char *strtok(char *restrict string, const char *restrict separators)
@@ -284,6 +367,82 @@ IMAGE_LIBC char *asctime(const struct tm *t)
 }
 
 IMAGE_LIBC char *ctime(const time_t *t) { return asctime(localtime(t)); }
+
+IMAGE_LIBC void tzset(void) {}
+#ifdef _WIN32
+IMAGE_LIBC void _tzset(void) {}
+#else
+IMAGE_LIBC char *tzname[2] = { "GMT", "GMT" };
+IMAGE_LIBC long timezone;
+IMAGE_LIBC int daylight;
+#endif
+
+/* The C library's strftime() knows the host's time zone, for the conversions
+ * %s, and %z and %Z if `t` doesn't say.  They are put into the format as text. */
+static size_t zone_conversion(char *out, size_t size, const char *format, const struct tm *t, size_t *length)
+{
+    const size_t flags = strspn(format + 1, "_-0^#");
+    const size_t digits = strspn(format + 1 + flags, "0123456789");
+    const char conversion = format[1 + flags + digits];
+    char text[128];
+
+    *length = flags + digits + 2;
+    if (conversion == 's') {
+        struct tm copy = *t;
+        const int width = digits > 0 ? atoi(format + 1 + flags) : 0;
+        const char *const pad = memchr(format + 1, '_', flags) != NULL ? "%*lld" : "%0*lld";
+        snprintf(text, sizeof(text), pad, width < 100 ? width : 100, (long long)mktime(&copy));
+    } else if (conversion == 'z' || conversion == 'Z') {
+#ifndef _WIN32
+        if (t->tm_zone != NULL && t->tm_zone[0] != '\0') {
+            return 0; /* `t` says */
+        }
+#endif
+        strcpy(text, conversion == 'z' ? "+0000" : "GMT");
+    } else {
+        return 0;
+    }
+    if (strlen(text) >= size) {
+        return 0;
+    }
+    strcpy(out, text);
+    return strlen(text);
+}
+
+IMAGE_LIBC size_t strftime(char *restrict out, size_t size, const char *restrict format, const struct tm *restrict t)
+{
+    const size_t room = strlen(format) * 40 + 128;
+    char *const plain = malloc(room);
+    size_t used = 0, result = 0;
+
+    if (plain == NULL) {
+        return 0;
+    }
+    while (*format != '\0') {
+        size_t length = 1;
+        const size_t replaced = *format == '%' ? zone_conversion(plain + used, room - used, format, t, &length) : 0;
+        used += replaced;
+        if (replaced == 0) {
+            length = *format == '%' && format[1] != '\0' ? 2 : 1;
+            memcpy(plain + used, format, length);
+            used += length;
+        }
+        format += length;
+    }
+    plain[used] = '\0';
+#ifdef _WIN32
+    result = _strftime_l(out, size, plain, t, NULL);
+#else
+    static locale_t c_locale;
+    if (c_locale == (locale_t)0) {
+        c_locale = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+    }
+    result = strftime_l(out, size, plain, t, c_locale);
+#endif
+    free(plain);
+    return result;
+}
+
 #ifndef _WIN32
 IMAGE_LIBC char *ctime_r(const time_t *t, char *text)
 {

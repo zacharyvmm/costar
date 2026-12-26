@@ -21,6 +21,7 @@ IMAGE_LIBC errno_t localtime_s(struct tm *out, const time_t *t) { return gmtime_
 
 CALLED_AS_IMPORTED(rand, rand);
 CALLED_AS_IMPORTED(srand, srand);
+CALLED_AS_IMPORTED(rand_s, rand_s);
 CALLED_AS_IMPORTED(strtok, strtok);
 CALLED_AS_IMPORTED(setlocale, setlocale);
 CALLED_AS_IMPORTED(clock, clock);
@@ -32,3 +33,6 @@ CALLED_AS_IMPORTED(_localtime64_s, localtime_s);
 CALLED_AS_IMPORTED(_ctime64, ctime);
 CALLED_AS_IMPORTED(_mktime64, mktime);
 CALLED_AS_IMPORTED(_timespec64_get, timespec_get);
+CALLED_AS_IMPORTED(strftime, strftime);
+CALLED_AS_IMPORTED(_tzset, _tzset);
+CALLED_AS_IMPORTED(tzset, tzset);
