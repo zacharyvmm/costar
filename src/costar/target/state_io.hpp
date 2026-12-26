@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -51,6 +52,14 @@ class StateIo {
   void field(T& value) {
     static_assert(std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>, "name the fields of this type one by one");
     raw(&value, sizeof value);
+  }
+  // An empty one's value is indeterminate: equal states must save equal bytes.
+  template <class T>
+  void field(std::optional<T>& item) {
+    bool present = item.has_value();
+    field(present);
+    if (restoring_) item = present ? std::optional<T>(T{}) : std::nullopt;
+    if (item) field(*item);
   }
   void field(std::string& text) { sequence(text); }
   template <class T>

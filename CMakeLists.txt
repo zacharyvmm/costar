@@ -56,6 +56,20 @@ add_library(costar
   src/costar/target/bus.cpp
   src/costar/target/catalog.cpp
   src/costar/target/elf.cpp
+  src/costar/target/riscv/boards.cpp
+  src/costar/target/riscv/clic.cpp
+  src/costar/target/riscv/code_cache.cpp
+  src/costar/target/riscv/csrs.cpp
+  src/costar/target/riscv/decode.cpp
+  src/costar/target/riscv/hart.cpp
+  src/costar/target/riscv/hazard3_irqs.cpp
+  src/costar/target/riscv/interrupts.cpp
+  src/costar/target/riscv/isa.cpp
+  src/costar/target/riscv/peripherals.cpp
+  src/costar/target/riscv/pmp.cpp
+  src/costar/target/riscv/semihosting.cpp
+  src/costar/target/riscv/sifive.cpp
+  src/costar/target/riscv/uart.cpp
   src/costar/target/system.cpp
   src/costar/trace.cpp
   src/costar/wires.cpp
@@ -76,6 +90,9 @@ target_compile_options(costar PRIVATE -Wall -Wextra)
 set_source_files_properties(src/costar/debug.cpp src/costar/cpu.cpp
                             PROPERTIES COMPILE_OPTIONS -g)
 costar_optimize_by_default(costar -O3)  # as in a Release build
+# Target arithmetic is defined operation by operation: the host's compiler must
+# not fuse a multiplication with the addition behind it.
+set_source_files_properties(src/costar/target/riscv/hart.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 costar_instrument(costar)
 
 # ── The costar command ────────────────────────────────────────────────

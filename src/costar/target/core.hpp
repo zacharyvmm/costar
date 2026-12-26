@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,17 @@
 #include "costar/target/state_io.hpp"
 
 namespace costar::target {
+
+// Told about every instruction a core executes: for traces and coverage.
+class InstructionObserver {
+ public:
+  // The instruction at `pc` was executed, and `next` comes after it: the one
+  // behind it, a branch's target, or the handler of the exception it raised.
+  virtual void executed(uint32_t pc, uint32_t next) = 0;
+
+ protected:
+  ~InstructionObserver() = default;
+};
 
 // A processor core that runs target instructions, with the parts that belong
 // to it: interrupt controller, system timer, memory protection.
@@ -57,6 +69,20 @@ class Core {
   // true.  The next run() executes that instruction and goes on.
   virtual void set_breakpoint(uint32_t address, bool on) = 0;
   virtual bool at_breakpoint() const = 0;
+
+  // Stop after an instruction that reads or writes a byte of [address,
+  // address + size), with at_breakpoint() true and watch_hit() saying where.
+  // False: this core has no watchpoints.
+  enum class Watch : uint8_t { Read = 1, Write = 2, Access = 3 };
+  virtual bool set_watchpoint(uint32_t address, uint32_t size, Watch kind, bool on) {
+    (void)address, (void)size, (void)kind, (void)on;
+    return false;
+  }
+  virtual std::optional<uint32_t> watch_hit() const { return std::nullopt; }
+
+  // Report every instruction to `observer`, or to nobody (nullptr).  False:
+  // this core can't.  Execution is the same, only slower.
+  virtual bool observe(InstructionObserver* observer) { return observer == nullptr; }
 
   virtual void state(StateIo& io) = 0;
 };
