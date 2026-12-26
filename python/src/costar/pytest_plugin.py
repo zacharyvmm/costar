@@ -7,6 +7,7 @@ Options:
   --costar-grpc PATH         the server to start (default: $COSTAR_GRPC, or costar-grpc on PATH)
   --costar-address HOST:PORT use a running server instead
   --costar-images DIR        where firmware images are (repeatable; also $COSTAR_IMAGES)
+  --costar-artifacts DIR     what a failing test's sessions leave: trace and pcapng files
 
 Fixtures:
   costar_server   a Client of the server, one per test run
@@ -14,10 +15,13 @@ Fixtures:
   costar_session  a factory: costar_session(scenario_file) or
                   costar_session(text=...); its sessions are destroyed after
                   the test
+
+A failing test's report ends with the last trace records of its sessions.
 """
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -34,6 +38,31 @@ def pytest_addoption(parser):
                     help="use a running costar-grpc server instead of starting one")
     group.addoption("--costar-images", metavar="DIR", action="append", default=[],
                     help="a directory of firmware images (repeatable; also $COSTAR_IMAGES, ':'-separated)")
+    group.addoption("--costar-artifacts", metavar="DIR",
+                    help="write the traces and packets of failing tests' sessions here")
+
+
+_SESSIONS = pytest.StashKey()  # of a test: those that costar_session made
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = (yield).get_result()
+    if call.when != "call" or not report.failed:
+        return
+    for number, session in enumerate(item.stash.get(_SESSIONS, []), 1):
+        try:
+            # An error of the session's own shows this already.
+            if not (call.excinfo.errisinstance(CostarError) and "The trace " in str(call.excinfo.value)):
+                report.sections.append((f"costar: {session.name} until {session.now} ns", session.recent()))
+            directory = item.config.getoption("costar_artifacts")
+            if directory:
+                name = re.sub(r"[^\w.-]+", "_", f"{item.name}-{session.name}-{number}")
+                Path(directory).mkdir(parents=True, exist_ok=True)
+                session.write_trace(Path(directory) / f"{name}.trace")
+                session.write_pcap(Path(directory) / f"{name}.pcapng")
+        except CostarError as error:  # destroyed by the test, or the server is gone
+            report.sections.append((f"costar: {session.name}", f"no trace: {error}"))
 
 
 @pytest.fixture(scope="session")
@@ -62,10 +91,10 @@ def costar_images(pytestconfig):
 
 
 @pytest.fixture
-def costar_session(costar_server, costar_images):
+def costar_session(request, costar_server, costar_images):
     """Make sessions: costar_session(scenario_file, images=()) or
     costar_session(text=..., images=()).  They are destroyed after the test."""
-    sessions = []
+    sessions = request.node.stash.setdefault(_SESSIONS, [])
 
     def create(scenario=None, *, text=None, images=()):
         session = costar_server.create_session(scenario, text=text, images=[*images, *costar_images])

@@ -875,6 +875,7 @@ endpoints = ["initiator.link", "responder.link"]
 latency_ms = 2
 bits_per_second = 115200              # optional, with bits_per_byte,
 byte_stream = true                    # byte_stream and shared_medium
+protocol = "uart"                     # optional, for captures: ethernet, can, uart, i2c, spi, other
 faults = [{ kind = "drop", from_ms = 5, until_ms = 15 },
           { kind = "delay", delay_ms = 5, match_hex = "52 03" }]  # drop | corrupt | delay
 
@@ -884,8 +885,12 @@ target = "responder.node"             #   register + value
 register = 0                          #   power = "off" | "on" | "reset" (target: a machine)
 value = 1                             #   symbol + write (target: a machine): a variable; offset too
 
+[[input]]                             # or recorded data ("Recorded data", below)
+csv = "drive.csv"
+columns = { accel = "board.imu[0]" }
+
 [[model]]                             # a part on a bus that answers the firmware
-type = "i2c-registers"                # i2c-registers | i2c-eeprom | spi-nor
+type = "i2c-registers"                # i2c-registers | i2c-eeprom | spi-nor | part
 bus = "board.i2c"                     # a channel of a passive machine
 address = 0x48                        # 7-bit I2C address
 registers = "board.tmp112"            # i2c-registers: its registers device;
@@ -896,6 +901,7 @@ register_bytes = 2                    #   address_bytes (1), register_bytes (1),
                                       # spi-nor: chip_select (not address), memory,
                                       #   jedec_id, page_size (256), program_time_*,
                                       #   erase_time_* (0); no faults
+                                      # part: described by a file ("Parts described by data")
 faults = [{ kind = "nack", from_ms = 5, until_ms = 6 }]
 
 [[plant]]
@@ -943,6 +949,139 @@ Notes on the format:
   costar ships.
 - Models on one bus must be of one kind (I2C or SPI) and answer different
   addresses or chip selects.
+
+**A scenario can extend another**, so that variants and recordings don't repeat
+the machines:
+
+```toml
+extends = "link_nodes.toml"           # relative to this file
+set = ["wire.1.latency_ms=5"]         # optional: changes to it, as --set takes them
+duration_ms = 100                     # a key of this file wins
+bridge = []                           # an empty list takes the other's away
+[[input]]                             # other arrays of tables are added to its own
+target = "responder"
+power = "reset"
+```
+
+Tables merge key by key. The other's name is not taken over, and its files (the
+golden trace, CSV files) and images stay relative to it.
+
+**Recorded data.** An `[[input]]` with `csv` plays the columns of a CSV file into
+registers: a sensor's, an ADC's, or the quantities of a part.
+
+```toml
+[[input]]
+csv = "drive.csv"                     # relative to the scenario, with a header
+at_ms = 0                             # the file's time 0
+time = "t"                            # the column with the time (default: "time")
+time_unit = "s"                       # s, ms (default), us or ns
+[input.columns]
+accel_x = { target = "board.imu[0]", scale = 1000, offset = 0 }
+mode = "mcu.adc[2]"                   # the same, as it is
+```
+
+Each value becomes an input at its row's time: `value * scale + offset`, rounded
+with halves away from zero. An empty field changes nothing, and neither does a
+value that is the same as in the row before. Times may not go backwards.
+
+**Parts described by data.** A `[[model]]` of type `part` is an I2C or SPI part
+whose registers and behaviour are in a file, with no code to write:
+
+```toml
+[[model]]
+type = "part"
+part = "lis3dh"                       # one that costar ships, or your own file
+bus = "board.spi"                     # a channel of a passive machine
+chip_select = 0                       # on SPI; on I2C: address (default: the part's own)
+device = "board.imu"                  # a registers device of the same machine: what it measures
+initial = { x = 0.5 }                 # optional: quantities, in their units
+pins = { int1 = "mcu.gpioa.4" }       # optional: its outputs. A GPIO device's pin, or
+                                      #   "machine.device[41]", a register that is 1 or 0
+faults = [{ kind = "nack", from_ms = 5, until_ms = 6 }]   # I2C only
+```
+
+The part is looked up as boards are: beside the scenario, in the `--images`
+directories, then among those that costar ships ([`parts/`](../parts)): TMP112
+(temperature), SHT31 (humidity and temperature), LPS22HB (pressure), LIS3DH
+(accelerometer), DS3231 (clock), ADS1115 (ADC) and TCA9534 (I/O expander). They
+are written from their datasheets, and each file's first lines say what it leaves
+out. What a part measures is in registers of its `device`, in the units that its
+file says, so inputs, CSV files, plants, faults and Python change them. The
+device has the part's own registers too, from 0x100 on, where the trace shows
+the firmware's writes.
+
+A part's file, with all of its keys:
+
+```toml
+name = "TMP112"
+on_reset = "start(conversion, 26000)" # statements: at power-on and reset()
+on_stop = []                          # at the end of each transaction
+
+[i2c]                                 # one of these, or both
+address = 0x48                        # unless the scenario says otherwise
+address_bytes = 1                     # of a register's address: 1 or 2
+increment = true                      # after each register, to the next: true, false, an
+                                      #   expression, or the address bit that asks for it (0x80)
+[spi]
+read = 0x80                           # the address bit that is set to read
+increment = 0x40                      # and address_bytes, as above
+
+[quantity.temperature]                # what it measures: a real number
+register = 0                          # of the device, below 0x100
+per_unit = 1000                       # what the register counts for one unit
+initial = 25
+unit = "degrees Celsius"              # for readers
+
+[variable]                            # what the part remembers: 0 an integer, 0.0 a real number
+faults = 0
+
+[value]                               # names for expressions, each of names above it
+high = "signed(t_high >> 4, 12)"
+
+[register.config]
+address = 1                           # or a list of them, for a computed one
+bytes = 2                             # 1 (default) to 8, to 4 if it is kept
+order = "big"                         # the first byte on the bus; or "little"
+reset = 0x60A0                        # what it holds after reset
+writable = 0x9FD0                     # the bits that the bus can write (default: none)
+fields = { rate = "7:6", sd = 8 }     # config.rate, config.sd in expressions
+value = "config | done << 15"         # what it reads as, if not what it holds
+ready = "!running(conversion)"        # a read is NACKed until then (I2C)
+next = 0                              # the register after it, if not the next address
+on_select = []                        # when its address was written
+on_read = []                          # before it is read
+on_write = "if written & 0x8000: start(conversion, 26000)"   # also `previous`
+
+[timer.conversion]
+run = ["if !config.sd: start(conversion, 250000)"]
+
+[fifo.samples]
+depth = 32
+values = 3                            # in an entry (1)
+full = "drop-oldest"                  # or "drop-newest"
+
+[output.voltage]                      # a register of the device that the part sets
+register = 4                          #   (a DAC's output, say); per_unit, unit as above
+value = "code / 4096.0 * 3.3"
+
+[pin.alert]
+level = "tripped == config.pol"       # 0: low
+```
+
+Expressions are C's, over 64-bit integers and real numbers. `/` always gives a
+real number, and `div(a, b)` divides integers, rounded down. Their types are
+checked when the file is read. A register's name is what it holds, and `pointer`
+the register that the transaction is at. The functions are `round`, `floor`,
+`ceil`, `abs`, `min`, `max`, `clamp`, `div`, `bcd`, `unbcd`, `crc8`, `bits`,
+`signed(value, bits)`, `date(year, month, day, hour, minute, second)` in seconds
+since 2000 with `year`, `month`, `day`, `weekday`, `hour`, `minute` and `second` of
+that, `time_us()`, `running(timer)`, and `count(fifo)` and `front(fifo, n)`.
+
+Statements are `name = expression` (a variable, register or field), `if
+expression: statement`, `start(timer, microseconds)`, `stop(timer)`, `push(fifo,
+...)`, `pop(fifo)`, `clear(fifo)` and `reset()`. There are no loops, so a part
+always answers. Its state is plain data in snapshots (§8). A part that needs more
+than this is a C++ model, or one in Python (§10).
 
 **Overrides.** `run` and `test` take `--set KEY=VALUE`, repeatable. Each one
 sets a value in the file before it's parsed (`Override`, in
@@ -1005,8 +1144,10 @@ costar run  <scenario.toml> [--images DIR]... [--set KEY=VALUE]... [--until-ms N
             [--console MACHINE.DEVICE] [--format text|jsonl|console] [--perfetto FILE]
             [--machine NAME]... [--label LABEL]... [--exclude-label LABEL]...
             [--break-at-ms N] [--break-on [MACHINE:]LABEL[=VALUE]]...
+            [--pcap FILE] [--record FILE]
+            [--gdb PORT [--gdb-machine NAME]] [--coverage FILE] [--execution-trace FILE]
 costar test <scenario.toml | DIR>... [--images DIR]... [--set KEY=VALUE]... [-j N] [--update]
-            [--timeout-s N] [--artifacts DIR [--all-artifacts]] [--junit FILE]
+            [--timeout-s N] [--artifacts DIR [--all-artifacts]] [--junit FILE] [--coverage FILE]
 ```
 
 `run` writes the trace as the run goes. With `--trace FILE`, it goes into a
@@ -1042,6 +1183,37 @@ standard error (§2).
 virtual time, or inside the call that records a matching trace record, so
 the firmware's frames are on the stack; without a debugger they only say so
 ([DEBUGGING.md](DEBUGGING.md)).
+
+**Tools for target binaries** (`cli_firmware.*`; §15). A machine that runs one can
+be debugged and measured in any scenario:
+- **`--gdb PORT`** waits for GDB on `127.0.0.1:PORT`, for the machine that
+  `--gdb-machine` names (needed if there are several). While it is stopped,
+  virtual time stands still for the whole world. The other machines go on exactly
+  as they do without GDB: when they stop, they are where the debugged one is.
+  Reverse execution works if everything in the world can be saved (§8).
+- **`--coverage FILE`** writes an lcov tracefile. Machines that run the same ELF
+  file add up; several ELF files give a file each (`firmware-<elf>.info`). `test
+  --coverage` adds up all of its scenarios, in whatever processes they ran.
+- **`--execution-trace FILE`** writes what the machine executed, starting again
+  with a line at each power-on. Several machines give a file each
+  (`firmware-<machine>.txt`).
+
+An image built for the host doesn't have these: it is debugged in costar's own
+process ([DEBUGGING.md](DEBUGGING.md)), and gcov measures it (`COSTAR_COVERAGE`).
+An option that needs a target binary says so.
+
+**`--pcap FILE`** captures what the wires carry (`pcap.*`), as pcapng with virtual
+times in nanoseconds, for Wireshark. Each wire is an interface, and so is a
+bridged channel that is on no wire. A wire's `protocol` says what it carries;
+without one, device names do (`eth0`, `can1`). Ethernet and CAN (as SocketCAN)
+are decoded by Wireshark, and other frames are `USER0`, as they are. A frame is
+there once per wire, when it was sent, also if a fault dropped it then.
+
+**`--record FILE`** turns a live session into a test. It writes what arrived over
+bridges and `--console` as the inputs of a scenario that `extends` the one that
+ran, without its bridges, and the trace beside it as its golden. `costar test
+FILE` then repeats the session, in virtual time. Frames keep the times they had,
+and those that arrived together keep their order.
 
 `test` runs each scenario that has a golden trace or expectations. It
 compares the trace with the golden file and checks every expectation.
@@ -1175,6 +1347,8 @@ each scenario file as its own ctest, `<prefix>/<name>`, which runs
 - Scenarios that `costar test` skips are reported as skipped.
 - A program with its own plants passes its executable as `COMMAND`.
 - `ARTIFACTS <dir>` passes `--artifacts`.
+- The boards and parts that come with costar are found, also by a `COMMAND` that
+  isn't installed beside them.
 
 costar's own tests use it, with artifacts in `build/scenario-artifacts`. CI
 uploads the JUnit report, and the artifacts when a test fails.
@@ -1342,6 +1516,8 @@ src/costar/                         the engine (namespace costar)
   wires.*     links and buses: latency, speed, shared medium, faults
   models.*    device models: parts on a bus that answer (I2C registers and
               EEPROM, SPI NOR flash)
+  part_*.*    parts described by a file (§7): part_file.* reads one, part_script.* has its
+              expressions, part_model.* behaves as it says; bus_parts.hpp
   events.*    host actions at virtual times
   plant.hpp   the Plant interface
   host.*      host links (UDP, TCP, streams) for bridges and consoles
@@ -1352,11 +1528,14 @@ src/costar/                         the engine (namespace costar)
   qemu/       machines that QEMU emulates (§17): spec.hpp (what a scenario says),
               guest_cpu.* (one as a Cpu), board.* (QEMU held to a time), process.*
               (the child process), protocol.h, and plugin/ (GPL, loaded by QEMU)
-  scenario.*  TOML scenario → Scenario → World
+  scenario.*  TOML scenario → Scenario → World; csv.* recorded data
   session.*   an interactive simulation on its own thread (actor)
+  session_engine.*, forked_engine*   what it drives: a world in this process, or in its own (§10)
+  pcap.*      what wires carried, as a pcapng capture
   cli.*       the costar command, as a library function: arguments, then
               `run` and `test`; cli_run.* runs a scenario in this process
-              (real time, consoles, signals, breaks, timeouts), cli_process_<os>.*
+              (real time, consoles, signals, breaks, timeouts), cli_firmware.* has the
+              tools for target binaries, cli_process_<os>.*
               runs `test`'s scenarios in processes of their own, cli_report.*
               writes what they leave (trace outputs, goldens, artifacts, JUnit)
   debug.*     costar_debug_worlds and breaks, for debuggers
@@ -1370,6 +1549,8 @@ src/costar/                         the engine (namespace costar)
               gate, warnings); rcc.* hands out clocks, resets and shared interrupts
     gdb.*, history.*, debug_target.hpp      GDB server, going back in time
     coverage.*, line_table.*                coverage and traces of a binary
+  world_debug.*   GDB on one machine of a world
+  debug_types.*   the types of a firmware's variables, from its DWARF
 src/costar_grpc/                    the gRPC service over sessions (optional)
 proto/costar/v1/costar.proto        the remote API
 python/                             the Python client (package costar) and pytest plugin; tests/
@@ -1377,6 +1558,7 @@ tools/gdb/costar.py                 GDB commands: costar machines, threads, bt (
 tools/boards/                       board files from a Zephyr devicetree; ST's SVD files to name
                                     registers in traces and to check the models (§16)
 boards/, boards/chips/              the boards costar ships, and their chips (§16)
+parts/                              the parts costar ships, described by data (§7)
 apps/costar/                        the costar executable, with the example thermal plant
 apps/costar-grpc/                   the costar-grpc server
   image.*     load a private copy of a firmware image
@@ -1421,7 +1603,8 @@ depend on gRPC:
   bridges). `pause()` stops it. A world with nothing left to happen stops by
   itself, unless it's real-time.
 - `run(..., stop_on)` also stops at the end of the step (the instant) that
-  records a trace record matching `stop_on` (machine, label, value). It then
+  records a trace record matching one of `stop_on` (machine, label, value, device,
+  register, bytes in a frame). It then
   takes one step at a time, which gives the same sequence of steps, so the
   trace and replay are unchanged. A client stops at a record, not after
   some wall-clock delay, so what it does next lands at a deterministic point.
@@ -1435,12 +1618,18 @@ depend on gRPC:
   (tested).
 - `run_to(machine, symbol, until)` stops where a target machine is about to
   execute a function, label or address (`at_symbol` in the status). Called
-  again, it goes on to the next time.
+  again, it goes on to the next time. With `hits`, it goes on until the n-th time,
+  and `symbol_hits` counts them.
 - `read_variable(machine, name)` reads a variable of the firmware as it is
   now. Changing one is an input, so it is recorded and replayed. Both work for
   images built for the host too, where a static variable is found if its name
   is unique in the image, and only by name: its address differs from run to
-  run.
+  run. `find_variable()` follows an expression (`settings.offsets[1].x`,
+  `current->mode`) with the types in the firmware's DWARF (versions 2 to 5).
+- `read_registers()` has a target machine's CPU registers; changing one is an
+  input too.
+- `save_point()` remembers the exact point of the run, inputs waiting to happen
+  included, and `restore_point()` goes back to it as often as wanted.
 - With target machines, `stop_on` stops at the end of the quantum that has the
   record.
 - `input(...)` takes effect at a given virtual time (or now) and is recorded,
@@ -1459,6 +1648,25 @@ depend on gRPC:
     spacing doubles. Neighbours share the 4 KiB pieces that didn't change. The
     result is the same as a replay from the start.
   - A seek that fails leaves the world and its history untouched.
+- **Images built for the host can't be saved**: their threads' stacks and data are
+  the process' memory, full of addresses. But a process can be split in two.
+  `ForkServer` (`forked_engine.hpp`, Linux) gives such a session a process of its
+  own, and keeps halves of it as keyframes: `fork()` copies nothing but page
+  tables. To go back, the kept half is split again and one of these runs on. A
+  clone is a split too.
+  - `fork()` is only safe in a process with one thread, and a gRPC server has
+    many. So `serve()` starts one process before it has any other thread, and each
+    session's process is split from that one. The session's thread in the server
+    sends it commands over a socket.
+  - It is the same code, run from the same inputs, so no result depends on it
+    (`tests/forked_engine_test.cpp` compares the two). A crash of the firmware ends
+    only its session, with an error in the status.
+  - Keyframes are 10 ms of *computing* apart, and past 16 every other one goes. So
+    what is replayed to go back is bounded, and short sessions split nothing.
+  - Sessions stay in the server's process if every machine can be saved, if QEMU
+    or a host bridge is part of the world, on macOS and Windows, while a debugger
+    is attached, and with `costar-grpc --in-process`. They go back by replaying
+    from the start, as `Session` does in other programs.
 - `close()` stops a session at once, even while others still hold it.
   `DestroySession` closes the session and cancels its `Watch` calls.
 - Trace readers hold a `TraceCursor`. A seek invalidates cursors started
@@ -1473,9 +1681,11 @@ depend on gRPC:
 |---|---|
 | `CreateSession`, `DestroySession`, `ListSessions` | session lifecycle |
 | `CloneSession` | a new, paused session with the same history at the same time: a branch |
-| `Run`, `Pause`, `Status` | running; `Run` can `wait` for the run to stop, `stop_on` a trace record, and `run_to` a symbol |
-| `Input`, `Seek` | changing the world and its history (inputs include power and the firmware's variables) |
-| `ReadVariable` | a variable of a machine's firmware |
+| `Run`, `Pause`, `Status` | running; `Run` can `wait` for the run to stop, `stop_on` trace records, and `run_to` a symbol |
+| `Input`, `Seek` | changing the world and its history (inputs include power, and the firmware's variables and registers) |
+| `SavePoint`, `RestorePoint` | exact points of the run to go back to |
+| `ReadVariable`, `FindVariable`, `ReadRegisters` | a machine's firmware: variables, with their types, and the CPU's registers |
+| `ReadTrace`, `CapturePackets` | the trace so far, in parts; the wires' frames as a pcapng file |
 | `Inspect` | machines, CPU states, devices, registers, memory, threads and their stack use |
 | `Watch` | the trace from an index, then live; ends with `ABORTED` after a seek |
 
@@ -1509,8 +1719,35 @@ API for scripts and tests:
   and runs on if it doesn't match. The timeout is virtual time. A search
   starts after the record the previous one returned (after a seek: at the
   seek's time), so records that already happened count.
-- `Session.run_to(machine, symbol)`, `read_variable()`, `read_int()` and
-  `write_variable()` work on the firmware itself, by symbol or address.
+- **The firmware itself:** `read("mcu", "settings.offsets[1].x")` and `set()` use the
+  variable's type: numbers, enumerators' names, text, lists and dicts. A dict
+  writes only the members it has. `run_to(machine, symbol, hits=)`,
+  `count_calls()`, `run_until_return()` and `registers()` are for target binaries.
+- **Consoles:** `console("mcu.uart0", prompt="> ")` has `wait_line(regex)`,
+  `wait_text()`, `wait_prompt()`, `write_line()`, `command(line)`, which returns what
+  the shell printed, and `expect_nothing(duration)`. Characters are typed one by one,
+  at 115200 baud unless told otherwise: firmware whose UART has a small FIFO loses
+  what comes too fast, as on a board.
+- **Pins:** `pin(device, n)` and `led(device, n, active_low=)` have `wait()`,
+  `wait_edge()`, `expect_pulse()`, `expect_blinking(period=, duty=, tolerance=)`,
+  `expect_steady()`, `measure()` for a `Waveform`, and `drive()`, `release()` and
+  `pulse()` for a button. `pwm(device, channel)` has the period and duty cycle that
+  the firmware set. All of it comes from the trace, so it is exact.
+- **Buses:** `i2c()` and `spi()` watch a controller: `wait()` for a transaction, or
+  `expect()` a sequence of them. `can()` sends and receives frames from a passive
+  machine. `costar.isotp` is ISO 15765-2 (block sizes, separation times, CAN FD,
+  extended addressing) and `costar.uds` a client for ISO 14229 services.
+- **Parts in Python** (`costar.parts`): `attach("board.i2c", I2cBus({0x48:
+  RegisterPart(...)}))`, `SpiBus`, `IsoTpPart` for an ECU, or a `PythonPart` that sees
+  the frames. The session stops when a frame arrives, and the part's answer is an
+  input at that instant, so it is replayed without the part. `at(time, function)`
+  calls a test's own function on the way.
+- `save()` and `restore()` bring everything back that a test has: the world, Python
+  parts, and what consoles and buses have read. `clone()` takes them along.
+- `play(csv, columns)` plays recorded data in, as a scenario's `csv` does.
+  `write_trace()` and `write_pcap()` write files.
+- What fails says what was waited for, what came instead, and the last trace
+  records before it.
 - **Plants in Python, in lockstep.** `Session.lockstep(period, until, step)`
   runs to just before each step's time t (t − 1 ns), calls `step` with a
   snapshot of the devices, and queues its inputs at t. At t, host events
@@ -1522,7 +1759,13 @@ API for scripts and tests:
 - The pytest plugin (a `pytest11` entry point) has the fixtures
   `costar_server` (a `Client`, one server per test run), `costar_images` and
   `costar_session` (a factory; sessions are destroyed after the test), and
-  the options `--costar-grpc`, `--costar-address` and `--costar-images`.
+  the options `--costar-grpc`, `--costar-address`, `--costar-images` and
+  `--costar-artifacts`. A failing test's report ends with its sessions' last trace
+  records, and `--costar-artifacts DIR` keeps their traces and packets.
+- Boards and parts that costar ships are found by a server of your own too: the
+  client looks in `$COSTAR_DATA`, beside a `costar` or `costar-grpc` on the `PATH`,
+  and in the source tree it is in, and adds what it finds to the image
+  directories.
   `python/tests` drives costar's test firmware with it, under ctest.
 
 ## 11. Why costar was restarted
@@ -1931,6 +2174,8 @@ costar_run_elf --board qemu-virt --gdb 3333 firmware.elf
 riscv-none-elf-gdb firmware.elf -ex 'target remote :3333'
 ```
 
+In a scenario, `costar run --gdb PORT` does the same for one machine of a world (§7).
+
 `--board` also takes `lm3s6965evb`, and `cortex-m0` to `cortex-m33` for such a
 core with nothing but memory. On the Cortex-M cores a watchpoint sees what an
 exception does to the stack too. It stops after the handler's first instruction,
@@ -1956,6 +2201,12 @@ time. `coverage.hpp` has two:
 costar_run_elf --coverage firmware.info --trace firmware.trace firmware.elf
 genhtml firmware.info -o coverage
 ```
+
+A function's count is how often its first instruction ran. If the compiler puts
+a loop right there, as it does with a wait for a UART, each round counts.
+
+`costar run --coverage` and `--execution-trace` do this for the machines of a
+scenario, and `costar test --coverage` for all of them together (§7).
 
 `observe()`, `set_watchpoint()` and `watch_hit()` are optional for a core. The
 defaults say that it can't; GDB then falls back to stepping for watchpoints.
@@ -2049,7 +2300,9 @@ remove = true               # a part this board doesn't have
   for beside the scenario, in the `--images` directories, and among costar's own
   boards (`find_board()`): `share/costar/boards` beside the installed program, or
   the source tree of the build. A program of your own that links costar isn't
-  installed beside those, so pass it `--images <prefix>/share/costar/boards`.
+  installed beside those. `costar_add_scenario_tests()` and the Python client tell
+  it where they are; by hand, pass `--images <prefix>/share/costar/boards` (and
+  `parts`).
 
 [`stm32_and_freertos.toml`](../tests/target/scenarios/stm32_and_freertos.toml) has
 the ELF file of a Nucleo F401RE beside a FreeRTOS image built for the host, joined

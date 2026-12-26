@@ -1,0 +1,77 @@
+# SiFive's HiFive1 (FE310-G002), as costar::target::riscv::hifive1() builds it: what
+# tests/target/tooling/tooling.elf runs on.
+[core]
+type = "rv32imac"
+hz = 14_400_000
+irq_lines = 53
+pmp_regions = 8
+time_csr = false
+
+[memory]
+otp = { base = 0x00020000, size = 0x2000, writable = false }
+itim = { base = 0x08000000, size = 0x2000 }
+flash = { base = 0x20000000, size = 0x800000, writable = false }
+dtim = { base = 0x80000000, size = 0x4000 }
+
+[peripheral.clint]
+type = "riscv-clint"
+base = 0x02000000
+size = 0x10000
+timebase_hz = 32_768
+
+[peripheral.plic]
+type = "riscv-plic"
+base = 0x0C000000
+size = 0x4000000
+sources = 52
+
+[peripheral.aon]
+type = "sifive-aon"
+base = 0x10000000
+size = 0x1000
+irqs = [1, 2]
+
+[peripheral.prci]
+type = "sifive-prci"
+base = 0x10008000
+size = 0x1000
+peripherals = "uart0 uart1 pwm0 pwm1 pwm2"
+
+[peripheral.gpio0]
+type = "sifive-gpio"
+base = 0x10012000
+size = 0x1000
+irqs = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
+
+[peripheral.uart0]
+type = "sifive-uart"
+base = 0x10013000
+size = 0x1000
+irqs = [3]
+
+[peripheral.uart1]
+type = "sifive-uart"
+base = 0x10023000
+size = 0x1000
+irqs = [4]
+
+[peripheral.pwm0]
+type = "sifive-pwm"
+base = 0x10015000
+size = 0x1000
+irqs = [40, 41, 42, 43]
+compare_width = 8
+
+[peripheral.pwm1]
+type = "sifive-pwm"
+base = 0x10025000
+size = 0x1000
+irqs = [44, 45, 46, 47]
+compare_width = 16
+
+[peripheral.pwm2]
+type = "sifive-pwm"
+base = 0x10035000
+size = 0x1000
+irqs = [48, 49, 50, 51]
+compare_width = 16

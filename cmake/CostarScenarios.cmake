@@ -2,7 +2,8 @@
 #
 #   costar_add_scenario_tests(<prefix>
 #       SCENARIOS <scenario.toml | directory>...   # a directory: its *.toml files
-#       [IMAGES <directory>...]                    # where images are found (--images)
+#       [IMAGES <directory>...]                    # where images are found (--images), and
+#                                                  # boards and parts, before costar's own
 #       [COMMAND <target or program>]              # default: costar's own costar command
 #       [TIMEOUT <seconds>]                        # wall-clock budget per scenario (default 60)
 #       [ARTIFACTS <directory>]                    # what failing scenarios leave (--artifacts)
@@ -59,6 +60,14 @@ function(costar_add_scenario_tests prefix)
   set(image_args)
   foreach(dir IN LISTS ARG_IMAGES)
     list(APPEND image_args --images ${dir})
+  endforeach()
+  # The boards and parts that come with costar: a COMMAND of the user's own is
+  # somewhere else, and wouldn't find them.
+  foreach(kind boards parts)
+    cmake_path(SET dir NORMALIZE ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../${kind})
+    if(IS_DIRECTORY ${dir})
+      list(APPEND image_args --images ${dir})
+    endif()
   endforeach()
 
   set(artifact_args)

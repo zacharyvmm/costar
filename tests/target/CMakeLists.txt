@@ -139,6 +139,33 @@ if(COSTAR_ARM_GCC AND Python3_FOUND AND EXISTS ${kernel}/portable/GCC/ARM_CM4F/p
   endif()
 endif()
 
+if(COSTAR_ARM_GCC AND Python3_FOUND)
+  # arm/data/stm32_boots.elf again, with debugging information.
+  set(source ${CMAKE_CURRENT_SOURCE_DIR}/arm/programs)
+  set(boots_dir ${CMAKE_CURRENT_BINARY_DIR}/arm_boots)
+  file(MAKE_DIRECTORY ${boots_dir})
+  add_custom_command(OUTPUT ${boots_dir}/stm32_boots.elf
+    COMMAND ${COSTAR_ARM_GCC} -mcpu=cortex-m4 -mthumb -O1 -g -fno-inline -ffreestanding -fno-common -nostdlib -Wall -Wextra
+            -T ${source}/program.ld ${source}/stm32_boots.c
+            -Wl,--defsym,CODE=0x08000000,--defsym,RAM=0x20000000,--build-id=none,-n,--no-warn-rwx-segments
+            -o ${boots_dir}/stm32_boots.elf
+    DEPENDS ${source}/stm32_boots.c ${source}/program.ld
+    COMMENT "Building firmware for the NUCLEO-F401RE" VERBATIM)
+  add_custom_target(arm_boots ALL DEPENDS ${boots_dir}/stm32_boots.elf)
+  foreach(tool arm arm_gdb)
+    set(with_gdb "")
+    if(COSTAR_ARM_GDB)
+      set(with_gdb --gdb ${COSTAR_ARM_GDB})
+    elseif(tool STREQUAL arm_gdb)
+      continue()
+    endif()
+    add_test(NAME cli_tools_${tool}
+             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/cli_tools.py --costar $<TARGET_FILE:costar-cli>
+                     --data ${boots_dir} --out ${CMAKE_CURRENT_BINARY_DIR}/cli_tools ${with_gdb} ${tool})
+    set_tests_properties(cli_tools_${tool} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 LABELS arm)
+  endforeach()
+endif()
+
 if(Python3_FOUND)
   set(out ${CMAKE_CURRENT_BINARY_DIR})
   foreach(tool gdb gdb_errors coverage execution_trace pcap record)

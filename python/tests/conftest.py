@@ -22,3 +22,26 @@ def require_image(costar_images):
                 pytest.skip(f"{name} isn't built")
 
     return require
+
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def tooling(costar_session):
+    """A session with tests/target/firmware/tooling on a HiFive1, "mcu": a target
+    binary with debug information.  ``extra`` is more of the scenario."""
+
+    def create(extra="", machine=""):
+        text = f'''
+name = "tooling"
+[[machine]]
+name = "mcu"
+board = "hifive1"
+image = "tooling.elf"
+{machine}
+{extra}
+'''
+        return costar_session(text=text, images=[REPOSITORY / "tests/target/tooling", Path(__file__).parent / "boards"])
+
+    return create

@@ -7,9 +7,35 @@ import shutil
 import subprocess
 import sys
 import threading
-from typing import Optional, Sequence, Union
+from pathlib import Path
+from typing import List, Optional, Sequence, Union
 
 from costar.client import Client, CostarError
+
+
+def _data_beside(program: Union[str, os.PathLike, None]) -> List[Path]:
+    """The boards and parts of the costar that ``program`` is installed with."""
+    if program is None:
+        return []
+    data = Path(program).resolve().parent.parent / "share" / "costar"
+    return [data / kind for kind in ("boards", "parts") if (data / kind).is_dir()]
+
+
+def shipped_files() -> List[Path]:
+    """Where the boards and parts that come with costar are: in $COSTAR_DATA, with
+    the costar command or costar-grpc on the PATH, or in the source tree that this
+    package is in."""
+    given = os.environ.get("COSTAR_DATA")
+    if given:
+        return [Path(given) / kind for kind in ("boards", "parts") if (Path(given) / kind).is_dir()]
+    for program in ("costar", "costar-grpc"):
+        found = _data_beside(shutil.which(program))
+        if found:
+            return found
+    source = Path(__file__).resolve().parents[3]
+    if not (source / "proto" / "costar").is_dir():
+        return []
+    return [source / kind for kind in ("boards", "parts") if (source / kind).is_dir()]
 
 
 class Server:
@@ -63,6 +89,8 @@ class Server:
 
     def client(self, **kwargs) -> Client:
         """A new connection to this server."""
+        if _data_beside(self.executable):
+            kwargs.setdefault("data", ())  # it finds its own
         return Client(self.address, **kwargs)
 
     @property

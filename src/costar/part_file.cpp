@@ -13,9 +13,7 @@
 
 #include <toml++/toml.hpp>
 
-#if __has_include("costar/os.hpp")
 #include "costar/os.hpp"
-#endif
 
 namespace costar {
 
@@ -438,11 +436,9 @@ namespace {
 // tree this was built from.
 std::vector<fs::path> own_parts() {
   std::vector<fs::path> dirs;
-#if __has_include("costar/os.hpp")
   std::error_code error;
   const fs::path installed = os::program_file().parent_path().parent_path() / "share" / "costar" / "parts";
   if (fs::is_directory(installed, error)) dirs.push_back(installed);
-#endif
   dirs.push_back(COSTAR_PARTS_DIR);
   return dirs;
 }
