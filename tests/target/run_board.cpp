@@ -27,7 +27,8 @@
 //     --at MS:A=V        set a register at a time: "100:gpioa.16=1"
 //     --type WHEN=TEXT   once the console has said WHEN, type TEXT on it; the
 //                        next --type looks from there on.  WHEN can be a
-//                        time instead: "@1000", in ms
+//                        time instead: "@1000", in ms.  Exit 1 if that
+//                        never came
 //     --trace            print warnings and other traces too
 //
 // For the driver suites of docs/ARCHITECTURE.md, which need no scenario.
@@ -391,6 +392,10 @@ int run(int argc, char** argv) {
     if (settled_at <= system.now()) { status = 0; break; }
   }
   if (system.status().value_or(0) != 0 || (peer && peer->status().value_or(0) != 0)) status = 1;
+  if (to_type != options.typed.end()) {
+    std::printf("never typed \"%s\": the console didn't say \"%s\"\n", to_type->second.c_str(), to_type->first.c_str());
+    if (status == 0) status = 1;
+  }
   for (const auto& [name, low, high] : options.expected) {
     const ElfImage::Symbol* symbol = firmware.find(name);
     uint32_t value = 0;

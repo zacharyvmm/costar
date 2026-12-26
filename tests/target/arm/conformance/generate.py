@@ -769,10 +769,13 @@ def compare(core, path, expected, records, limit=int(os.environ.get("SHOW", 12))
     blocks = find_blocks(image, core)
     with open(records, "rb") as file:
         got = file.read()
+    # Record 0 is the harness's own: every block has to have left one after it.
+    if len(expected) != (len(blocks) + 1) * RECORD_BYTES:
+        sys.exit(f"QEMU wrote {len(expected)} bytes, not {len(blocks) + 1} records: did it run?")
     if len(expected) != len(got):
         print(f"QEMU wrote {len(expected)} bytes, {records} has {len(got)}")
     shown = 0
-    different = abs(len(expected) - len(got)) // RECORD_BYTES
+    different = -(-abs(len(expected) - len(got)) // RECORD_BYTES)
     for n in range(1, min(len(expected), len(got)) // RECORD_BYTES):
         want, have = (data[n * RECORD_BYTES:(n + 1) * RECORD_BYTES] for data in (expected, got))
         if want == have:

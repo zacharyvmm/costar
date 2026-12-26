@@ -99,7 +99,8 @@ void Hart::reset(uint32_t entry) {
 void Hart::run(uint64_t budget) {
   limit_ = budget > UINT64_MAX - cycles_ ? UINT64_MAX : cycles_ + budget;
   stop_requested_ = false;
-  if (at_breakpoint_ && !watch_hit_) passed_breakpoint_ = state_.pc;
+  // Only if it is still set: a debugger may have taken it away to step over it.
+  if (at_breakpoint_ && !watch_hit_ && breakpoints_.contains(state_.pc)) passed_breakpoint_ = state_.pc;
   at_breakpoint_ = false;
   watch_hit_.reset();
   while (cycles_ < limit_ && !asleep_ && !stop_requested_ && !at_breakpoint_) {
@@ -647,6 +648,7 @@ void Hart::set_breakpoint(uint32_t address, bool on) {
     breakpoints_.insert(address);
   } else {
     breakpoints_.erase(address);
+    if (passed_breakpoint_ == address) passed_breakpoint_.reset();
   }
   code_.forget(address);
 }

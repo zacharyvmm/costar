@@ -110,6 +110,8 @@ def compare(args, group, source):
     built = subprocess.run(build, capture_output=True, text=True, env=os.environ | {"TMPDIR": str(args.out)})
     if built.returncode != 0:
         return name, "doesn't build: " + built.stderr.strip()[-300:]
+    for signature in (ours, reference):  # one that --keep left would hide a run that ends early
+        signature.unlink(missing_ok=True)
     try:
         model = subprocess.run([args.reference, "--config", str(args.out / "sail.json"), "--test-signature", str(reference),
                                 "--signature-granularity", "4", "--inst-limit", "20000000", str(elf)],

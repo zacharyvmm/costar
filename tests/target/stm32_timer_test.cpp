@@ -268,6 +268,81 @@ TEST_CASE("stm32 tim: a master's update clocks a slave") {
   CHECK(board.read("tim3.CNT") == 100);
 }
 
+TEST_CASE("stm32 tim: with CNT above ARR it counts to its maximum first, however long nobody looks") {
+  const auto count_after = [](bool looks) {
+    TestBoard board;
+    board.clock({"tim3"});
+    board.write("tim3.PSC", 15);
+    board.write("tim3.ARR", 99);
+    board.write("tim3.EGR", 1);
+    board.write("tim3.CNT", 65'000);
+    board.write("tim3.CR1", kOn);
+    for (int i = 0; i < 10; ++i) {
+      board.run_us(1'000);
+      if (looks) board.read("tim3.CNT");
+    }
+    return board.read("tim3.CNT");
+  };
+  // 536 us to the maximum, then periods of 100.
+  CHECK(count_after(true) == (10'000 - 536) % 100);
+  CHECK(count_after(false) == (10'000 - 536) % 100);
+}
+
+TEST_CASE("stm32 tim: a slave may start to listen after its master runs") {
+  TestBoard board;
+  board.clock({"tim2", "tim3"});
+  board.write("tim2.ARR", 1'599);       // 100 us
+  board.write("tim2.CR2", 2u << 4);     // TRGO at updates
+  board.write("tim2.CR1", kOn);
+  board.write("tim3.CR1", kOn);
+  board.write("tim3.SMCR", 1u << 4);    // ITR1: TIM2; no slave mode yet
+  SUBCASE("by interrupt") {
+    board.write("tim3.DIER", 1u << 6);  // TIE
+    board.run_us(150);
+    CHECK(board.irq(29));
+  }
+  SUBCASE("by capture") {
+    board.write("tim3.CCMR1", 3);       // CC1S: TRC
+    board.write("tim3.CCER", 1);
+    board.run_us(150);
+    CHECK((board.read("tim3.SR") & 2) != 0);
+    CHECK(board.read("tim3.CCR1") == 1'600);
+  }
+}
+
+TEST_CASE("stm32 tim: whoever starts to listen to a timer hears only what comes") {
+  TestBoard board;
+  board.clock({"tim2", "tim3", "adc1", "dac1"});
+  board.write("tim2.ARR", 1'599);    // 100 us
+  board.write("tim2.CR2", 2u << 4);  // TRGO at updates
+  board.write("tim2.CR1", kOn);
+  SUBCASE("a slave") {
+    board.write("tim3.CR1", kOn);
+    board.run_us(1'050);
+    board.write("tim3.CNT", 0);
+    board.write("tim3.SMCR", 1u << 4 | 7);  // counts TIM2's updates
+    CHECK(board.read("tim3.CNT") == 0);
+    board.run_us(100);
+    CHECK(board.read("tim3.CNT") == 1);
+  }
+  SUBCASE("the ADC") {
+    board.write("adc1.CR2", kOn);
+    board.run_us(1'050);
+    board.write("adc1.CR2", kOn | 1u << 28 | 6u << 24);
+    CHECK((board.read("adc1.SR") & 1u << 4) == 0);  // STRT
+    board.run_us(100);
+    CHECK((board.read("adc1.SR") & 1u << 4) != 0);
+  }
+  SUBCASE("the DAC") {
+    board.write("dac1.DHR12R1", 0x800);
+    board.run_us(1'050);
+    board.write("dac1.CR", kOn | 1u << 2 | 4u << 3);
+    CHECK(board.read("dac1.DOR1") == 0);
+    board.run_us(100);
+    CHECK(board.read("dac1.DOR1") == 0x800);
+  }
+}
+
 TEST_CASE("stm32 tim: the repetition counter thins out updates") {
   TestBoard board;
   board.clock({"tim1"});
@@ -281,6 +356,44 @@ TEST_CASE("stm32 tim: the repetition counter thins out updates") {
   CHECK(board.irq_edges(25) == 0);
   board.run_ns(200);
   CHECK(board.irq_edges(25) == 1);
+}
+
+TEST_CASE("stm32 tim: centre-aligned with ARR below the counter turns round at the counter's maximum") {
+  TestBoard board;
+  std::string timer;
+  uint32_t top = 0;
+  SUBCASE("16 bits") { timer = "tim3", top = 0xFFFF; }
+  SUBCASE("32 bits") { timer = "tim2", top = 0xFFFF'FFFF; }
+  board.clock({timer});
+  board.write(timer + ".ARR", 100);
+  board.write(timer + ".CNT", top - 15);
+  board.write(timer + ".DIER", 1);
+  board.write(timer + ".CR1", kOn | 3u << 5);
+  board.run_us(2);  // 32 counts
+  CHECK((board.read(timer + ".SR") & 1) == 1);
+  CHECK((board.read(timer + ".CR1") & 1u << 4) != 0);  // down
+  const uint32_t count = board.read(timer + ".CNT");
+  CHECK(count <= top);
+  CHECK(count > top - 32);
+  // At its very top, and then edge-aligned.
+  for (Time ns = 10; ns <= 200; ns += 20) {
+    board.write(timer + ".CR1", 0);
+    board.write(timer + ".CNT", top);
+    board.write(timer + ".CR1", 3u << 5);
+    board.write(timer + ".CR1", kOn | 3u << 5);
+    board.run_ns(ns);
+    board.write(timer + ".CR1", 0);
+    board.write(timer + ".CR1", kOn);
+    board.run_us(2);
+    CHECK(board.read(timer + ".CNT") <= 100);
+  }
+}
+
+TEST_CASE("stm32 tim: a DMA burst whose base is DMAR itself reads 0") {
+  TestBoard board;
+  board.clock({"tim3"});
+  board.write("tim3.DCR", 0x4C / 4);
+  CHECK(board.read("tim3.DMAR") == 0);
 }
 
 // ── Watchdogs (ch. 21, 22) ────────────────────────────────────────────
@@ -513,6 +626,18 @@ TEST_CASE("stm32 adc: resolution, alignment and the internal channels") {
   board.set("adc1.CR2", 1u << 30);
   board.wait("adc1.SR", 2, 2);
   CHECK(board.read("adc1.DR") == 255);
+}
+
+TEST_CASE("stm32 adc: a channel that does not exist reads 0, with a warning") {
+  TestBoard board;
+  board.clock({"adc1"});
+  board.write("adc1.SQR3", 31);
+  board.write("adc1.CR2", 1);
+  board.set("adc1.CR2", 1u << 30);
+  board.run_us(10);
+  CHECK((board.read("adc1.SR") & 2) == 2);
+  CHECK(board.read("adc1.DR") == 0);
+  CHECK(board.warnings("converts channel 31") == 1);
 }
 
 TEST_CASE("stm32 adc: a scan through DMA, continuously") {

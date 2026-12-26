@@ -29,6 +29,22 @@ TEST_CASE("stm32 usart: bytes leave at the rate BRR says") {
   CHECK((board.read("usart2.SR") & 0x40) == 0x40);
 }
 
+TEST_CASE("stm32 usart: a byte that waits stays there while the clock is off") {
+  TestBoard board;
+  board.clock({"usart2"});
+  board.write("usart2.BRR", 139);
+  board.write("usart2.CR1", 1u << 13 | 1u << 3);
+  board.write("usart2.DR", 'a');
+  board.write("usart2.DR", 'b');
+  board.clear("rcc.APB1ENR", 1u << 17);
+  board.run_us(1'000);
+  CHECK_FALSE(board.system().stopped());
+  board.clock({"usart2"});
+  board.run_us(1'000);
+  CHECK(board.bytes("usart2") == Frame{'a', 'b'});
+  CHECK((board.read("usart2.SR") & 0xC0) == 0xC0);
+}
+
 TEST_CASE("stm32 usart: receiving, overrun and idle") {
   TestBoard board;
   board.clock({"usart2"});
@@ -144,6 +160,30 @@ TEST_CASE("stm32 spi: a part whose chip select is tied low gets data without a p
   CHECK(board.read("spi2.DR") == 0xED);
   REQUIRE(board.sent("spi2").size() == 1);
   CHECK(board.sent("spi2")[0].frame[2] == COSTAR_SPI_SELECT);
+}
+
+TEST_CASE("stm32 spi: a receiving master stands still while its clock is off") {
+  TestBoard board;
+  board.clock({"spi1"});
+  board.write("spi1.CR1", 1u << 10 | 1u << 9 | 1u << 8 | 1u << 6 | 1u << 2);  // RXONLY, SSM, SSI, SPE, MSTR
+  board.run_us(10);
+  board.clear("rcc.APB2ENR", 1u << 12);
+  board.run_us(10);
+  board.clock({"spi1"});
+  board.read("spi1.DR");
+  board.read("spi1.SR");
+  board.run_us(10);
+  CHECK((board.read("spi1.SR") & 1) != 0);
+}
+
+TEST_CASE("stm32 spi: a master that becomes a slave during a data frame drops it") {
+  TestBoard board;
+  board.clock({"spi1"});
+  board.write("spi1.CR1", 1u << 9 | 1u << 8 | 7u << 3 | 1u << 6 | 1u << 2);
+  board.write("spi1.DR", 0x5A);
+  board.write("spi1.CR1", 1u << 9 | 7u << 3 | 1u << 6);
+  board.run_us(1'000);
+  CHECK((board.read("spi1.SR") & 0x81) == 0);
 }
 
 TEST_CASE("stm32 spi: with nothing connected, MISO reads 1s") {

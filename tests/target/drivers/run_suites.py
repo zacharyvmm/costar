@@ -168,7 +168,10 @@ class CubeExample:
             times = [100 * (n + 1) for n in range(self.suite.get("presses", 0))] if key == "press" else []
             for at in [*self.suite.get(key, []), *times]:
                 options += ["--at", f"{at}:{prefix}{button}={pressed}", "--at", f"{at + 50}:{prefix}{button}={1 - pressed}"]
-        return options + self.suite.get("run", [])
+        run = self.suite.get("run", [])
+        if not sees and not {"--until", "--expect"} & set(run):
+            raise Failed("TESTS NOTHING: nothing in its `run` says how to tell that it works")
+        return options + run
 
 
 def run_on_costar(test, args):
@@ -236,7 +239,10 @@ def run(test, args):
         return test.name, True, "built", ""
     if not test.elf.exists():
         return test.name, False, "not built", ""
-    passed, result = run_on_costar(test, args)
+    try:
+        passed, result = run_on_costar(test, args)
+    except Failed as problem:
+        return test.name, False, str(problem), ""
     on_renode = args.renode and args.kind == "zephyr" and test.board == "stm32f4_disco"
     return test.name, passed, result, run_on_renode(test, args) if on_renode else ""
 

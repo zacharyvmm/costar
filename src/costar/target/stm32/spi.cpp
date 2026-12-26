@@ -111,7 +111,7 @@ class Spi final : public Model, public PinListener {
   void on_reset() override {
     if (opened_) release(*opened_);
     shifting_ = awaiting_ = false;
-    done_at_ = kNever;
+    done_at_ = left_ = kNever;
     received_ = holding_ = shift_ = 0;
     miso_ = 0xFFFF;
     request_.clear();
@@ -123,7 +123,7 @@ class Spi final : public Model, public PinListener {
   }
 
   void on_state(StateIo& io) override {
-    io(selected_, opened_, tag_, awaiting_, shifting_, sending_crc_, done_at_, received_, holding_, shift_, miso_, request_, reply_,
+    io(selected_, opened_, tag_, awaiting_, shifting_, sending_crc_, done_at_, left_, received_, holding_, shift_, miso_, request_, reply_,
        position_, status_read_);
     transmit_dma_.state(io);
     receive_dma_.state(io);
@@ -189,7 +189,8 @@ class Spi final : public Model, public PinListener {
       reg_(SR) |= kModeFault;  // NSS is low in software: another master
       reg_(CR1) &= ~(kOn | kMaster);
     }
-    if ((before & kOn) != 0 && !on()) {
+    const bool turned_off = (before & kOn) != 0 && !on();
+    if (turned_off || ((before ^ reg_(CR1)) & kMaster) != 0) {  // a frame doesn't survive a change of roles
       shifting_ = awaiting_ = false;
       done_at_ = kNever;
       schedule_next();
@@ -381,7 +382,19 @@ class Spi final : public Model, public PinListener {
     update();
   }
 
-  void on_clock() override { update(); }
+  // A master's data frame stands still while the clock is off.
+  void on_clock() override {
+    if (clock_hz() == 0 && master() && done_at_ != kNever) {
+      left_ = std::max(done_at_, chip_.now()) - chip_.now();
+      done_at_ = kNever;
+      schedule_next();
+    } else if (clock_hz() != 0 && left_ != kNever) {
+      done_at_ = chip_.now() + left_;
+      left_ = kNever;
+      schedule_next();
+    }
+    update();
+  }
 
   void update() {
     const uint32_t status = reg_(SR);
@@ -407,6 +420,7 @@ class Spi final : public Model, public PinListener {
   bool shifting_ = false;
   bool sending_crc_ = false;
   Time done_at_ = kNever;
+  Time left_ = kNever;  // of a data frame, when the clock went off during it
   uint16_t received_ = 0, holding_ = 0, shift_ = 0, miso_ = 0xFFFF;
   Frame request_, reply_;  // a master's, as a slave
   uint64_t position_ = 0;

@@ -27,7 +27,9 @@ class TriggerListener {
 class TriggerSource {
  public:
   void add_listener(TriggerListener& listener) { listeners_.push_back(&listener); }
-  // A listener changed what it listens to.
+  // A listener is about to change what it listens to: what is past is not for it.
+  virtual void listeners_change() {}
+  // It has.
   virtual void listeners_changed() {}
 
  protected:

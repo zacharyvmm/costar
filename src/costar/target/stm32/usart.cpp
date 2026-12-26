@@ -75,7 +75,7 @@ class Usart final : public Model {
   void on_reset() override {
     status_read_ = 0;
     shifting_ = false;
-    sent_at_ = kNever;
+    sent_at_ = left_ = kNever;
     holding_ = 0;
     received_ = 0;
     next_receive_ = 0;
@@ -86,7 +86,7 @@ class Usart final : public Model {
   }
 
   void on_state(StateIo& io) override {
-    io(line_, next_errors_, status_read_, holding_, shift_, received_, shifting_, sent_at_, next_receive_, idle_at_,
+    io(line_, next_errors_, status_read_, holding_, shift_, received_, shifting_, sent_at_, left_, next_receive_, idle_at_,
        held_back_);
     transmit_dma_.state(io);
     receive_dma_.state(io);
@@ -168,7 +168,7 @@ class Usart final : public Model {
   // ── Transmitting ────────────────────────────────────────────────────
 
   bool transmitting() const { return (~reg_(CR1) & (kOn | kTransmitterOn)) == 0; }
-  bool receiving() const { return (~reg_(CR1) & (kOn | kReceiverOn)) == 0; }
+  bool receiving() const { return (~reg_(CR1) & (kOn | kReceiverOn)) == 0 && clock_hz() != 0; }
 
   // With 7 data bits, the 8th is the parity.
   uint8_t data_mask() const { return (reg_(CR1) & (k9Bits | kParity)) == kParity ? 0x7F : 0xFF; }
@@ -277,7 +277,19 @@ class Usart final : public Model {
     update();
   }
 
-  void on_clock() override { update(); }
+  // A byte that is being sent stands still while the clock is off.
+  void on_clock() override {
+    if (clock_hz() == 0 && sent_at_ != kNever) {
+      left_ = std::max(sent_at_, chip_.now()) - chip_.now();
+      sent_at_ = kNever;
+      schedule_next();
+    } else if (clock_hz() != 0 && left_ != kNever) {
+      sent_at_ = chip_.now() + left_;
+      left_ = kNever;
+      schedule_next();
+    }
+    update();
+  }
 
   void update() {
     const uint32_t status = reg_(SR);
@@ -305,6 +317,7 @@ class Usart final : public Model {
   uint32_t received_ = 0;     // DR of the receiver
   bool shifting_ = false;
   Time sent_at_ = kNever;
+  Time left_ = kNever;        // of the byte being sent, when the clock went off
   Time next_receive_ = 0;     // the next byte's end, at the earliest
   Time idle_at_ = kNever;
   bool held_back_ = false;    // by RTS

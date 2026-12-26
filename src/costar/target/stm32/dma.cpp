@@ -25,6 +25,10 @@ constexpr uint32_t kAllFlags = kFifoError | kDirectError | kError | kHalf | kDon
 
 enum Direction : uint32_t { kFromPeripheral, kToPeripheral, kMemoryToMemory };
 
+// Requests served at one instant.  Eight streams that all run to their end need
+// fewer; a circular one that misses its peripheral's data register never ends.
+constexpr uint32_t kMostAtOnce = 8 * 0x1'0000;
+
 constexpr uint32_t at(unsigned stream, uint32_t reg) { return kFirstStream + stream * kStreamSize + reg; }
 constexpr unsigned flag_shift(unsigned stream) {
   constexpr unsigned kShifts[] = {0, 6, 16, 22};
@@ -262,7 +266,7 @@ void Dma::finish(Route route) {
 void Dma::serve() {
   if (serving_ || clock_hz() == 0) return;
   serving_ = true;
-  while (true) {
+  for (uint32_t served = 0;; ++served) {
     int best = -1;
     for (unsigned s = 0; s < 8; ++s) {
       const uint32_t control = this->control(s);
@@ -271,6 +275,12 @@ void Dma::serve() {
       if (best < 0 || bits(control, 16, 2) > bits(this->control(static_cast<unsigned>(best)), 16, 2)) best = static_cast<int>(s);
     }
     if (best < 0) break;
+    if (served == kMostAtOnce) {
+      const auto stream = static_cast<unsigned>(best);
+      unsupported(std::format("stream {} would go on for ever: what it moves at 0x{:08x} (S{}PAR) does not end its request", stream,
+                              streams_[stream].peripheral, stream));
+      break;
+    }
     serve(static_cast<unsigned>(best));
   }
   serving_ = false;

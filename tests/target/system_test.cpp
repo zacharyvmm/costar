@@ -70,6 +70,21 @@ struct Alarm : Peripheral {
   void state(StateIo& io) override { io(fired); }
 };
 
+// Reading its register has it reset the chip 100 ns later.
+struct Watchdog : Peripheral {
+  using Peripheral::Peripheral;
+
+  uint32_t read(uint32_t, unsigned) override {
+    chip_.trace("read", 0);
+    chip_.schedule(*this, chip_.now() + 100);
+    return 0;
+  }
+  void write(uint32_t, uint32_t, unsigned) override {}
+  void reset() override {}
+  void on_time() override { chip_.request_reset(); }
+  void state(StateIo&) override {}
+};
+
 Catalog fakes() {
   Catalog types;
   types.cores["counting"] = [](Chip&, Bus& bus, const CoreSpec& spec) {
@@ -77,6 +92,9 @@ Catalog fakes() {
   };
   types.peripherals["alarm"] = [](Chip& chip, const PeripheralSpec& spec) {
     return std::make_unique<Alarm>(chip, spec.name);
+  };
+  types.peripherals["watchdog"] = [](Chip& chip, const PeripheralSpec& spec) {
+    return std::make_unique<Watchdog>(chip, spec.name);
   };
   return types;
 }
@@ -119,6 +137,19 @@ TEST_CASE("a sleeping system skips to its deadline and then waits for the outsid
   CHECK(system.run(kNever) == System::Stop::Sent);
   CHECK(system.now() == 104);
   CHECK(system.next_event() == 104);  // woken
+}
+
+TEST_CASE("a peripheral that resets the chip does so at once, though the core sleeps") {
+  BoardSpec spec = board(1'000'000'000, 5);
+  spec.peripherals = {{.type = "watchdog", .name = "watchdog", .base = 0x10, .size = 4}};
+  const Catalog types = fakes();
+  for (const Time slice : {Time{300}, Time{7}, Time{1}}) {
+    Recorder out;
+    System system(spec, {}, out, 0, types);
+    for (Time horizon = slice; horizon <= 300; horizon += slice) system.run(horizon);
+    // It reads at its fifth instruction, 4 ns after each reset.
+    CHECK(out.events == std::vector<std::string>{"4 read=0 ", "108 read=0 ", "212 read=0 "});
+  }
 }
 
 TEST_CASE("time does not drift over many seconds") {

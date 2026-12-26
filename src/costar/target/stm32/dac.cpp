@@ -101,6 +101,7 @@ class Dac final : public Model, public TriggerListener {
 
   void on_write(uint32_t reg, uint32_t value) override {
     const uint32_t before = reg_(CR);
+    if (reg == CR) tell_timers(&Timer::listeners_change);
     switch (reg) {
       case CR: reg_(CR) = value; break;
       case SWTRIGR:
@@ -122,9 +123,7 @@ class Dac final : public Model, public TriggerListener {
       default: break;  // read-only
     }
     if (reg == CR && before != value) {
-      for (const char* timer : kTimers) {
-        if (Timer* t = part<Timer>(timer)) t->listeners_changed();
-      }
+      tell_timers(&Timer::listeners_changed);
       for (unsigned c = 0; c < 2; ++c) {
         const bool switched_on = (control(c) & kOn) != 0 && (before >> 16 * c & kOn) == 0;
         if (switched_on && (control(c) & kTriggered) == 0) reg_(DOR1 + 4 * c) = held_[c];
@@ -133,6 +132,12 @@ class Dac final : public Model, public TriggerListener {
     }
     show();
     update();
+  }
+
+  void tell_timers(void (Timer::*what)()) {
+    for (const char* timer : kTimers) {
+      if (Timer* t = part<Timer>(timer)) (t->*what)();
+    }
   }
 
   void hold(unsigned channel, uint32_t value) {
