@@ -24,9 +24,9 @@ uint32_t woken() { return ticking().address("wait") + 4; }
 
 // A ticker whose frames cross a wire to a passive machine, and a counter that
 // never sleeps.  Halfway, the ticker is off for a while.
-void build(World& world) {
-  world.add_machine(ticking().write("debugged_ticker"), toy::spec());
-  world.add_machine(toy::counter().write("debugged_counter"), toy::spec());
+void build(World& world, uint64_t hz = 100'000'000) {
+  world.add_machine(ticking().write("debugged_ticker"), toy::spec(hz));
+  world.add_machine(toy::counter().write("debugged_counter"), toy::spec(hz));
   world.add_passive_machine({{.name = "link", .kind = DeviceKind::Channel}});
   world.connect({.endpoints = {{kTicker, "uart"}, {kHost, "link"}, {kCounter, "uart"}}, .latency = microseconds(3)});
   world.at(microseconds(120), kTicker, [&world] { world.machine(kTicker).set_register("pins", 1, 7); });
@@ -65,9 +65,9 @@ std::vector<std::string> talk(target::DebugTarget& target, std::vector<std::stri
 
 std::string breakpoint(uint32_t address) { return std::format("Z0,{:x},4", address); }
 
-std::string whole_run() {
+std::string whole_run(uint64_t hz) {
   World world;
-  build(world);
+  build(world, hz);
   world.run_until(kEnd);
   return world.trace().format();
 }
@@ -96,8 +96,11 @@ TEST_CASE("the whole world stops when the debugged machine does") {
 }
 
 TEST_CASE("a debugged world makes the run that nobody debugs") {
+  uint64_t hz = 100'000'000;
+  SUBCASE("at 100 MHz") {}
+  SUBCASE("at 7 GHz") { hz = 7'000'000'000; }
   World world;
-  build(world);
+  build(world, hz);
   std::string streamed;
   {
     WorldDebugTarget target(world, kTicker, {.end = kEnd});
@@ -111,8 +114,29 @@ TEST_CASE("a debugged world makes the run that nobody debugs") {
     CHECK(answers.back() == "W00");
   }
   world.run_until(kEnd);
-  CHECK(world.trace().format() == whole_run());
-  CHECK(streamed == whole_run());
+  CHECK(world.trace().format() == whole_run(hz));
+  CHECK(streamed == whole_run(hz));
+}
+
+TEST_CASE("in a world, a step is one instruction above 1 GHz too, and so is a step back") {
+  World world;
+  build(world, 7'000'000'000);
+  WorldDebugTarget target(world, kTicker, {.end = kEnd});
+  REQUIRE(talk(target, {"qSupported:swbreak+", breakpoint(woken()), "c"}).at(2) == kStopped);
+  std::vector<std::pair<uint64_t, uint32_t>> places;
+  const auto place = [&] { return std::pair{target.system().core().cycles(), target.system().core().pc()}; };
+  for (int i = 0; i < 40; ++i) {
+    places.push_back(place());
+    talk(target, {"s"});
+    if (target.system().core().idle_cycles() != 0) break;
+    REQUIRE(place().first == places.back().first + 1);
+  }
+  REQUIRE(places.size() > 3);
+  while (!places.empty()) {
+    talk(target, {"bs"});
+    CHECK(place() == places.back());
+    places.pop_back();
+  }
 }
 
 TEST_CASE("a debugger steps back through a world, and breakpoints outlive a power cycle") {

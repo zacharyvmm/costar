@@ -85,7 +85,8 @@ System::Stop System::run(Time horizon) {
   for (;;) {
     const Stop stop = run_awake(horizon);
     if (stop != Stop::Asleep) return stop;
-    const uint64_t wait = std::min(core_->idle_cycles(), cycles_until(horizon));
+    const uint64_t pause = pause_at_ == kNoPause ? kNoPause : pause_at_ - cycles();
+    const uint64_t wait = std::min({core_->idle_cycles(), cycles_until(horizon), pause});
     if (wait == UINT64_MAX) return Stop::Horizon;  // nothing will ever happen by itself
     core_->skip(wait);
   }
@@ -100,8 +101,10 @@ System::Stop System::run_awake(Time horizon) {
     if (reset_requested_) continue;  // by a watchdog: before the core does anything more, or sleeps on
     if (sent_) return Stop::Sent;
     if (now() >= horizon) return Stop::Horizon;
+    const uint64_t cycle = cycles();
+    if (cycle >= pause_at_) return Stop::Paused;
 
-    const uint64_t budget = cycles_until(std::min(horizon, next_deadline_));
+    const uint64_t budget = std::min(cycles_until(std::min(horizon, next_deadline_)), pause_at_ - cycle);
     if (const uint64_t idle = core_->idle_cycles(); idle > 0) {
       if (next_event() >= horizon) return Stop::Asleep;
       core_->skip(std::min(idle, budget));
@@ -149,7 +152,9 @@ void System::reset() {
   next_deadline_ = kNever;
   for (Part& part : parts_) part.peripheral->reset();
   // Last: it reads the reset vector through what the parts just put at address 0.
+  cycles_before_reset_ += core_->cycles();
   core_->reset(firmware_.entry);
+  cycles_before_reset_ -= core_->cycles();  // a core may go on counting
   base_cycles_ = core_->cycles();
 }
 
@@ -259,7 +264,7 @@ void System::state(StateIo& io) {
     io(part.deadline);
     part.peripheral->state(io);
   }
-  io(hz_, base_cycles_, base_time_, next_deadline_, sent_, reset_requested_, status_, stopped_at_, failure_);
+  io(hz_, base_cycles_, base_time_, cycles_before_reset_, next_deadline_, sent_, reset_requested_, status_, stopped_at_, failure_);
 }
 
 std::vector<uint8_t> System::save() {

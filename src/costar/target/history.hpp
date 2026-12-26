@@ -23,7 +23,6 @@ class ReversibleTarget : public DebugTarget {
     size_t bytes = 256 << 20;
   };
 
-  System::Stop run(Time horizon) override;
   bool reversible() const override { return true; }
   bool step_back() override;
   System::Stop run_back() override;
@@ -31,15 +30,24 @@ class ReversibleTarget : public DebugTarget {
   void changed() override;
 
  protected:
+  // Where a run is.  Above 1 GHz, the time alone doesn't say.
+  struct Position {
+    Time at;
+    uint64_t cycles;
+    auto operator<=>(const Position&) const = default;
+  };
+  Position position() const { return {now(), cycles()}; }
+
   explicit ReversibleTarget(Limits limits) : limits_(limits), interval_(limits.interval) {}
+  System::Stop go(Time horizon, uint64_t pause) override;
   // The past begins now.
   void begin();
 
   // Everything that run() changes, and the reverse.
   virtual std::vector<uint8_t> save() = 0;
   virtual void restore(std::span<const uint8_t> saved) = 0;
-  // As System::run(), with what is known to arrive meanwhile.
-  virtual System::Stop advance(Time horizon) = 0;
+  // As go(), with what is known to arrive meanwhile.
+  virtual System::Stop advance(Time horizon, uint64_t pause = System::kNoPause) = 0;
   // now() is followed by another future than the one that was visited.
   virtual void forget_future() = 0;
   // Whether the core has an instruction to execute now.
@@ -47,21 +55,23 @@ class ReversibleTarget : public DebugTarget {
 
  private:
   struct Snapshot {
-    Time at;
+    Position at;
     bool keep;  // a change by the debugger, which running again doesn't repeat
     std::vector<uint8_t> state;
   };
 
+  // Towards a position ahead.  It may stop before, as go() does.
+  System::Stop go_towards(Position to);
   void take_snapshot(bool keep);
   void thin_out();
   void go_to(size_t snapshot) { restore(snapshots_[snapshot].state); }
-  size_t snapshot_before(Time at) const;
-  size_t come_closer(size_t snapshot, Time end);
-  std::optional<Time> last_instruction_before(Time end, Time from);
+  size_t snapshot_before(Position end) const;
+  size_t come_closer(size_t snapshot, Position end);
+  std::optional<Position> last_instruction_before(Position end, Time from);
 
   Limits limits_;
   Time interval_;
-  std::vector<Snapshot> snapshots_;  // by time; the first is where the past begins
+  std::vector<Snapshot> snapshots_;  // in order; the first is where the past begins
   size_t bytes_ = 0;
 };
 
@@ -84,7 +94,7 @@ class History final : public ReversibleTarget, public Outside {
 
  private:
   struct Arrival {
-    Time at;
+    Position at;
     std::string device;
     std::optional<Frame> frame;  // nullopt: a register write
     uint32_t reg = 0, value = 0;
@@ -92,7 +102,7 @@ class History final : public ReversibleTarget, public Outside {
 
   std::vector<uint8_t> save() override;
   void restore(std::span<const uint8_t> saved) override;
-  System::Stop advance(Time horizon) override;
+  System::Stop advance(Time horizon, uint64_t pause) override;
   void forget_future() override;
 
   // ── Outside ─────────────────────────────────────────────────────────
@@ -106,7 +116,7 @@ class History final : public ReversibleTarget, public Outside {
   void settle();
 
   Outside& outside_;
-  std::vector<Arrival> arrivals_;  // by time
+  std::vector<Arrival> arrivals_;  // in order
   uint64_t next_arrival_ = 0;      // the first after now()
   uint64_t effects_ = 0;           // before now()
   uint64_t effects_shown_ = 0;     // to the outside

@@ -40,6 +40,7 @@ class System final : private Chip {
     Breakpoint,  // the core is about to execute an instruction with one
     Stopped,     // firmware ended, or did what a model can't
     Asleep,      // run_awake() only: nothing happens before the horizon by itself
+    Paused,      // at pause_at()
   };
   // Run until `horizon` at the latest.  An instruction that starts before the
   // horizon is executed, so now() may end up less than one cycle after it.
@@ -47,7 +48,14 @@ class System final : private Chip {
   // As run(), but time stays where the core went to sleep if nothing wakes it
   // before `horizon`: the outside may still wake it earlier.
   Stop run_awake(Time horizon);
+  // Stop when cycles() is `cycle`, though the horizon is later: above 1 GHz
+  // several pass in one nanosecond.  It holds until it is called again.
+  static constexpr uint64_t kNoPause = UINT64_MAX;
+  void pause_at(uint64_t cycle) { pause_at_ = cycle; }
   Time now() const override;
+  // Cycles that have passed since this system was made.  The core's own count
+  // starts again with every reset.
+  uint64_t cycles() const { return cycles_before_reset_ + core_->cycles(); }
   // When something will happen by itself: now() if the core is awake, else
   // the next deadline or core timer (kNever: only the outside can wake it).
   Time next_event() const;
@@ -125,6 +133,8 @@ class System final : private Chip {
   uint64_t hz_;
   uint64_t base_cycles_ = 0;
   Time base_time_;
+  uint64_t cycles_before_reset_ = 0;
+  uint64_t pause_at_ = kNoPause;  // in cycles()
   Time next_deadline_ = kNever;
   bool sent_ = false;
   bool reset_requested_ = false;

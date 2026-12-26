@@ -2319,6 +2319,10 @@ registers with `target.xml`, memory, breakpoints, watchpoints, steps, and
 `monitor` commands for virtual time. Time stands still while the system is
 stopped. Reading a peripheral's registers from GDB has no side effects.
 
+A step is one cycle, not a stretch of time: above 1 GHz several instructions
+start in the same nanosecond, and GDB stops between them like between any others.
+The past is kept in the same way, by time and cycle.
+
 With `History` around the system, `reverse-step` and `reverse-continue` work
 too. It keeps snapshots and whatever arrived from outside, and goes back by
 restoring one and running forward again. Effects that the outside has already

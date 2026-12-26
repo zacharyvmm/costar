@@ -511,12 +511,14 @@ GdbSession::Why GdbSession::step() {
       if (!receive(true)) return Why::Interrupted;
       continue;
     }
-    if (target_.run(next) == System::Stop::Stopped) return after(System::Stop::Stopped);
+    const bool this_nanosecond = next <= target_.now();
+    const System::Stop stop = this_nanosecond ? target_.step() : target_.run(next);
+    if (stop == System::Stop::Stopped) return after(stop);
   }
   System* const system = &target_.system();
   const uint64_t before = system->core().cycles();
   for (;;) {
-    const System::Stop stop = target_.run(target_.now() + 1);  // an instruction takes a nanosecond or more
+    const System::Stop stop = target_.step();
     const bool was_reset = &target_.system() != system;
     const bool executed = was_reset || system->core().cycles() != before;  // else it only met its own breakpoint
     if (stop == System::Stop::Stopped || (stop == System::Stop::Breakpoint && executed)) return after(stop);

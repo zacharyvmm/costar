@@ -43,7 +43,10 @@ void WorldDebugTarget::started(System& system) {
   for (const auto& [address, size, kind] : watchpoints_) system.core().set_watchpoint(address, size, kind, true);
 }
 
-void WorldDebugTarget::ended(std::unique_ptr<System> system) { last_ = std::move(system); }
+void WorldDebugTarget::ended(std::unique_ptr<System> system) {
+  cycles_before_ += system->cycles();
+  last_ = std::move(system);
+}
 
 void WorldDebugTarget::set_breakpoint(uint32_t address, bool on) {
   if (on) breakpoints_.insert(address);
@@ -67,6 +70,10 @@ void WorldDebugTarget::changed() {
 
 Time WorldDebugTarget::now() const { return cpu_.system() != nullptr ? system().now() : reached_; }
 
+uint64_t WorldDebugTarget::cycles() const {
+  return cycles_before_ + (cpu_.system() != nullptr ? system().cycles() : 0);
+}
+
 Time WorldDebugTarget::next_event() const {
   // From the host, something can come at any time.
   constexpr Time kLook = milliseconds(1);
@@ -74,15 +81,23 @@ Time WorldDebugTarget::next_event() const {
   return options_.realtime ? std::min(next, time_add(now(), kLook)) : next;
 }
 
-System::Stop WorldDebugTarget::run(Time horizon) {
-  if (options_.realtime) return run_realtime(horizon);
-  return reversible_ ? ReversibleTarget::run(horizon) : advance(horizon);
+System::Stop WorldDebugTarget::go(Time horizon, uint64_t pause) {
+  if (options_.realtime) return run_realtime(horizon, pause);
+  return reversible_ ? ReversibleTarget::go(horizon, pause) : advance(horizon, pause);
 }
 
-System::Stop WorldDebugTarget::advance(Time horizon) {
+System::Stop WorldDebugTarget::advance(Time horizon, uint64_t pause) {
   const Time limit = std::min(horizon, time_add(options_.end, 1));
+  const auto pause_system = [&](uint64_t cycle) {
+    if (cpu_.system() != nullptr) system().pause_at(cycle);
+  };
+  pause_system(pause == System::kNoPause ? pause : pause - cycles_before_);
   reached_ = std::max(reached_, world_.run_led_by(machine_, limit));
-  if (reached_ < limit) return cpu_.at_breakpoint() ? System::Stop::Breakpoint : System::Stop::Stopped;
+  pause_system(System::kNoPause);
+  if (reached_ < limit) {
+    if (!cpu_.at_breakpoint()) return System::Stop::Stopped;
+    return system().core().at_breakpoint() ? System::Stop::Breakpoint : System::Stop::Paused;
+  }
   // The world has nothing more for a machine that sleeps, but its time passes too.
   if (limit != kNever) cpu_.advance_to(limit);
   const bool over = limit != horizon;
@@ -91,7 +106,7 @@ System::Stop WorldDebugTarget::advance(Time horizon) {
 
 // Virtual time stood still before this, however long that took, and passes at
 // the wall clock's pace from here.
-System::Stop WorldDebugTarget::run_realtime(Time horizon) {
+System::Stop WorldDebugTarget::run_realtime(Time horizon, uint64_t pause) {
   using Clock = std::chrono::steady_clock;
   const Clock::time_point started = Clock::now();
   const Time from = reached_;
@@ -100,7 +115,7 @@ System::Stop WorldDebugTarget::run_realtime(Time horizon) {
     world_.poll_host();
     const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started);
     const Time due = time_add(from, static_cast<Time>(elapsed.count()));
-    const System::Stop stop = advance(std::min(horizon, std::max(due, reached_ + 1)));
+    const System::Stop stop = advance(std::min(horizon, std::max(due, reached_ + 1)), pause);
     if (stop != System::Stop::Horizon || now() >= horizon) return stop;
     if (due < horizon) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
@@ -112,18 +127,21 @@ std::vector<uint8_t> WorldDebugTarget::save() {
   World::Saved parts = world_.save();
   uint64_t records = world_.trace().records().size(), count = parts.size();
   target::StateIo io;
-  io(reached_, records, count);
+  io(reached_, cycles_before_, records, count);
   for (std::vector<uint8_t>& part : parts) io(part);
   return io.take();
 }
 
 void WorldDebugTarget::restore(std::span<const uint8_t> saved) {
-  uint64_t records = 0, count = 0;
+  Time reached = 0;
+  uint64_t cycles_before = 0, records = 0, count = 0;
   target::StateIo io(saved);
-  io(reached_, records, count);
+  io(reached, cycles_before, records, count);
   World::Saved parts(count);
   for (std::vector<uint8_t>& part : parts) io(part);
-  world_.rewind(parts, records);
+  world_.rewind(parts, records);  // which ends the machine's system, and starts another
+  reached_ = reached;
+  cycles_before_ = cycles_before;
 }
 
 void WorldDebugTarget::forget_future() { shown_ = world_.trace().records().size(); }
