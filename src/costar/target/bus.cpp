@@ -144,17 +144,16 @@ bool Bus::read_block(uint32_t address, std::span<uint8_t> to) const {
 
 bool Bus::copy_in(uint32_t address, std::span<const uint8_t> from, uint8_t* Page::* side) {
   const uint32_t start = address;
-  const auto size = static_cast<uint32_t>(from.size());
   while (!from.empty()) {
     const size_t part = std::min<size_t>(from.size(), kPageSize - address % kPageSize);
     uint8_t* to = direct(address, static_cast<uint32_t>(part), side);
-    if (to == nullptr) return false;
+    if (to == nullptr) break;
     std::copy_n(from.begin(), part, to);
     from = from.subspan(part);
     address += static_cast<uint32_t>(part);
   }
-  changed(start, size);
-  return true;
+  if (address != start) changed(start, address - start);  // what was written stays, even if not all could be
+  return from.empty();
 }
 
 bool Bus::write_block(uint32_t address, std::span<const uint8_t> from) { return copy_in(address, from, &Page::write); }

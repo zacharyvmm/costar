@@ -162,10 +162,19 @@ void ProcessPool::start(size_t id, std::optional<std::chrono::milliseconds> limi
   std::cout.flush();
   std::cerr.flush();
   std::fflush(nullptr);
-  const Ends report = open_pipe(), out = open_pipe(), err = open_pipe();
   const int parent = getpid();
-  const int pid = fork();
-  if (pid < 0) fail("cannot start a process");
+  Ends report, out, err;
+  int pid = -1;
+  try {
+    for (Ends* ends : {&report, &out, &err}) *ends = open_pipe();
+    pid = fork();
+    if (pid < 0) fail("cannot start a process");
+  } catch (...) {
+    for (const Ends& ends : {report, out, err}) {
+      if (ends.read >= 0) close(ends.read), close(ends.write);
+    }
+    throw;
+  }
   if (pid == 0) {
 #ifdef __linux__
     prctl(PR_SET_PDEATHSIG, SIGKILL);  // however costar ends, its children end with it

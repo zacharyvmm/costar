@@ -211,6 +211,42 @@ TEST_CASE("firmware can stop itself, reset the chip, or do what costar can't") {
   CHECK(world.quiescent());
 }
 
+TEST_CASE("a watchdog resets a chip at its deadline, whether it sleeps or not") {
+  // Marks every boot, starts the watchdog, then sleeps or loops for ever.
+  const auto watched = [](bool sleeps) {
+    toy::Program program = toy::program().li(1, 5).store(1, 13).li(1, 1'000).store(1, 13, 16).label("wait");
+    if (sleeps) program.wfi();
+    return program.jump("wait").write(sleeps ? "watched_asleep" : "watched_awake");
+  };
+  for (const bool sleeps : {true, false}) {
+    CAPTURE(sleeps);
+    const Build build = [file = watched(sleeps)](World& world) { world.add_machine(file, toy::spec()); };
+    const Outcome whole = run_in_slices(build, 5'000, kNever);
+    CHECK(std::ranges::count(whole.trace, '\n') == 5);
+    for (const Time slice : {Time{700}, Time{333}, Time{10}}) CHECK(run_in_slices(build, 5'000, slice) == whole);
+  }
+}
+
+TEST_CASE("an empty frame doesn't outrun what other machines count on") {
+  // Machine 0 sends to the passive 1, whose model answers a machine that never sleeps, at once: the frame's
+  // transmission is all the time there is between 0 and 2.
+  const Build build = [](World& world) {
+    world.add_passive_machine(kLink);
+    world.add_passive_machine({{.name = "link", .kind = DeviceKind::Channel}, {.name = "out", .kind = DeviceKind::Channel}});
+    world.add_machine(counter_file(), toy::spec());
+    struct Relay : Model {
+      void receive(const Frame&, World& world) override { world.machine(1).send("out", {1}); }
+    };
+    world.add_model({1, "link"}, std::make_unique<Relay>());
+    world.connect({.endpoints = {{0, "link"}, {1, "link"}}, .bits_per_second = 1'000'000});
+    world.connect({.endpoints = {{1, "out"}, {2, "uart"}}, .latency = 10});
+    world.at(1'000, 0, [&world] { world.machine(0).send("link", {}); });
+  };
+  const Outcome whole = run_in_slices(build, 30'000, kNever);
+  CHECK(whole.trace.find("m2 rx uart 01") != std::string::npos);
+  CHECK(run_in_slices(build, 30'000, 10) == whole);
+}
+
 TEST_CASE("the world stops where a machine is about to execute a symbol") {
   World world;
   world.add_machine(counter_file(), toy::spec());

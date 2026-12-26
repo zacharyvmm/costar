@@ -4,7 +4,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include <doctest/doctest.h>
 
+#include <poll.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -58,7 +60,19 @@ class Crash : public costar::Plant {
   }
 };
 
+// Never returns, as firmware in an endless loop.  A byte on file 3 tells.
+class Hang : public costar::Plant {
+ public:
+  void step(Time, costar::World&) override {
+    if (::write(3, "h", 1) != 1) return;
+    volatile bool ever = true;
+    while (ever) {
+    }
+  }
+};
+
 const costar::PlantFactories kPlants = {
+    {"hang", [](const costar::PlantParams&, const costar::Scenario&) { return std::make_unique<Hang>(); }},
     {"room", [](const costar::PlantParams&, const costar::Scenario&) { return std::make_unique<Room>(); }},
     {"crash", [](const costar::PlantParams&, const costar::Scenario&) { return std::make_unique<Crash>(); }},
 };
@@ -221,6 +235,23 @@ TEST_CASE("save points come back as often as wanted, whatever happened since") {
   });
 }
 
+TEST_CASE("a point of another branch isn't gone to from a process of this one") {
+  same_on_both(kRoom, [](Session& s, std::vector<std::string>& log) {
+    run(s, milliseconds(100));
+    const uint64_t fork = s.save_point();
+    run(s, milliseconds(200));
+    s.input(set_register(0, "thermo", 5, 77));
+    run(s, milliseconds(500));
+    const uint64_t with_input = s.save_point();
+    log.push_back(seen(s));
+    s.restore_point(fork);
+    run(s, milliseconds(400));
+    s.save_point();  // kept, later than the input and without it
+    s.restore_point(with_input);
+    log.push_back(seen(s));
+  });
+}
+
 TEST_CASE("a clone goes on by itself, also when its original is gone") {
   same_on_both(kRoom, [](Session& s, std::vector<std::string>& log) {
     s.input(set_register(milliseconds(300), "thermo", 0, 400));
@@ -341,7 +372,41 @@ TEST_CASE("no process is left behind") {
   ::close(ends[0]);
 }
 
+// What the test below starts, and kills.
+int hang() {
+  server = ForkServer::start(kPlants);
+  std::string toml = kRoom;
+  toml.replace(toml.find("\"room\""), 6, "\"hang\"");
+  const auto session = in_its_own(toml);
+  run(*session, milliseconds(100));
+  return 0;
+}
+
+TEST_CASE("a session that hangs ends with a server that is killed") {
+  int ends[2];
+  REQUIRE(::pipe(ends) == 0);
+  const pid_t child = ::fork();
+  if (child == 0) {
+    ::dup2(ends[1], 3);
+    ::closefrom(4);
+    ::execl("/proc/self/exe", "costar_fork_tests", "--hang", nullptr);
+    ::_exit(1);
+  }
+  ::close(ends[1]);
+  const auto read_byte = [&] {  // 1: one came, 0: all processes that could write one have ended
+    pollfd ready{.fd = ends[0], .events = POLLIN, .revents = 0};
+    char byte;
+    return ::poll(&ready, 1, 20'000) == 1 ? ::read(ends[0], &byte, 1) : -1;
+  };
+  CHECK(read_byte() == 1);
+  ::kill(child, SIGKILL);
+  ::waitpid(child, nullptr, 0);
+  CHECK(read_byte() == 0);
+  ::close(ends[0]);
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--hang") return hang();
   server = ForkServer::start(kPlants);
   if (!server) {  // on this system, or with a sanitizer that has a thread of its own
     std::puts("SKIP: this process can't be split");

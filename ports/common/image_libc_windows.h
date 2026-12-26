@@ -12,6 +12,7 @@
 /* clock_gettime() and localtime_r() are inline functions that call these. */
 #define CLOCK_GETTIME    clock_gettime64
 #define TIMESPEC         struct _timespec64
+#define TIMEGM           _mkgmtime
 
 IMAGE_LIBC errno_t localtime_s(struct tm *out, const time_t *t) { return gmtime_s(out, t); }
 
@@ -29,3 +30,5 @@ CALLED_AS_IMPORTED(_gmtime64, gmtime);
 CALLED_AS_IMPORTED(_localtime64, localtime);
 CALLED_AS_IMPORTED(_localtime64_s, localtime_s);
 CALLED_AS_IMPORTED(_ctime64, ctime);
+CALLED_AS_IMPORTED(_mktime64, mktime);
+CALLED_AS_IMPORTED(_timespec64_get, timespec_get);

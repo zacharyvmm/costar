@@ -186,7 +186,7 @@ build/costar run examples/qemu/linux.toml --images images --images build/firmwar
 
 It needs QEMU 9.0 or later (`qemu-system-arm`, `qemu-system-riscv`). The
 devices, the limits and how it works are in
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#16-machines-that-qemu-emulates).
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#17-machines-that-qemu-emulates).
 For QNX, bring your own image: [`docs/QNX.md`](docs/QNX.md).
 
 ## Zephyr test suites with twister

@@ -56,7 +56,7 @@ class Server:
             raise FileNotFoundError(f"cannot find the costar-grpc server {os.fspath(executable)!r}")
         self.executable = path
         self._process = subprocess.Popen([path, "--listen", f"{host}:0", *args], stdin=subprocess.DEVNULL,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="backslashreplace")
         # The server says which port it got: "costar-grpc: listening on HOST:PORT".
         lines: queue.Queue = queue.Queue()
         self._reader = threading.Thread(target=self._read_stderr, args=(lines,), daemon=True)

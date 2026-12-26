@@ -91,6 +91,9 @@ TEST_CASE("the bus reports changes the core did not make itself") {
   bus.write_block(0x2000'0010, std::array<uint8_t, 2>{1, 2});
   *bus.direct_write(0x2000'0020, 1) = 1;
   CHECK(changes == std::vector<uint32_t>{0x2000'0010});
+  // One that runs past the end changes what comes before it.
+  CHECK_FALSE(bus.write_block(0x2000'0ffe, std::array<uint8_t, 4>{1, 2, 3, 4}));
+  CHECK(changes == std::vector<uint32_t>{0x2000'0010, 0x2000'0ffe});
 }
 
 TEST_CASE("a bus snapshot restores memory and aliases") {

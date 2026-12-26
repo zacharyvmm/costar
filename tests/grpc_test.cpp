@@ -401,3 +401,53 @@ TEST_CASE("an image built for the host has variables, and no symbols to stop at"
   CHECK(refused.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
   CHECK(refused.error_message() == "an image built for the host has no breakpoints");
 }
+
+TEST_CASE("a trace of large frames is read in parts that a client accepts") {
+  Fixture f;
+  const uint64_t session = f.create_from(R"(
+[[machine]]
+name = "a"
+devices = [{ name = "eth", kind = "channel" }]
+[[machine]]
+name = "b"
+devices = [{ name = "eth", kind = "channel" }]
+[[wire]]
+endpoints = ["a.eth", "b.eth"]
+)", "large.toml").session();
+  constexpr int kFrames = 40;
+  for (int i = 0; i < kFrames; ++i) {
+    grpc::ClientContext context;
+    v1::InputRequest input;
+    input.set_session(session);
+    input.set_target("a.eth");
+    input.set_at_ns(1'000 * i);
+    input.set_send(std::string(100'000, static_cast<char>(i)));
+    v1::SessionStatus status;
+    REQUIRE(f.client->Input(&context, input, &status).ok());
+  }
+  {
+    grpc::ClientContext context;
+    v1::RunRequest run;
+    run.set_session(session);
+    run.set_until_ns(1'000'000);
+    run.set_wait(true);
+    v1::SessionStatus status;
+    REQUIRE(f.client->Run(&context, run, &status).ok());
+  }
+  uint64_t read = 0, length = 1;
+  while (read < length) {
+    grpc::ClientContext context;
+    v1::WatchRequest request;
+    request.set_session(session);
+    request.set_from_index(read);
+    v1::TraceRecords reply;
+    const grpc::Status status = f.client->ReadTrace(&context, request, &reply);
+    CAPTURE(status.error_message());
+    REQUIRE(status.ok());
+    REQUIRE(reply.records_size() > 0);
+    CHECK(reply.records(0).index() == read);
+    read += static_cast<uint64_t>(reply.records_size());
+    length = reply.length();
+  }
+  CHECK(length >= 2 * kFrames);  // sent and received
+}

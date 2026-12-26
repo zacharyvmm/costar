@@ -158,7 +158,8 @@ def _encode(types: List[pb.DataType], index: int, data: _Bytes, at: int, value: 
     bits = bit_size or 8 * size
     if not -(1 << (bits - 1)) <= value < 1 << bits:
         raise OverflowError(f"{where}: {value} doesn't fit in {bits} bits")
-    count = max(size, (bit_offset + bits + 7) // 8)
+    # Of a bit field only its own bytes: its type's could reach into what follows it.
+    count = (bit_offset + bits + 7) // 8
     mask = (1 << bits) - 1
     word = int.from_bytes(data[at:at + count], "little") & ~(mask << bit_offset) | (value & mask) << bit_offset
     data.put(at, word.to_bytes(count, "little"))

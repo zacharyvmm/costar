@@ -21,6 +21,7 @@ uint64_t all_bits(const PartType::Register& reg) {
   return reg.bytes == 8 ? ~uint64_t{0} : (uint64_t{1} << 8 * reg.bytes) - 1;
 }
 uint32_t to_counts(double value) {
+  if (std::isnan(value)) return 0;
   const double limit = 2147483648.0;
   const double whole = std::trunc(value), rest = value - whole;
   const double rounded = rest >= 0.5 ? whole + 1 : rest <= -0.5 ? whole - 1 : whole;
@@ -292,7 +293,7 @@ void PartModel::start_timer(int index, double microseconds) {
   timer.running = ++timer.start;
   // At least a nanosecond: a timer that starts itself again lets time pass.
   constexpr double kLongest = 9e18;
-  const double wait = std::clamp(std::round(microseconds * 1000), 1.0, kLongest);
+  const double wait = std::isnan(microseconds) ? 1 : std::clamp(std::round(microseconds * 1000), 1.0, kLongest);
   world_->start_model_timer(model_, part_, static_cast<uint32_t>(index), timer.start,
                             time_add(world_->now(), static_cast<Time>(wait)));
 }

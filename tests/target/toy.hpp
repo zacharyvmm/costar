@@ -190,7 +190,7 @@ class Timer final : public target::Peripheral {
 };
 
 // +0: trace `mark`.  +4: the time in ns.  +8: reset the chip.  +12: stop with
-// a status.
+// a status.  +16: reset the chip `value` ns later, as a watchdog does.
 class System final : public target::Peripheral {
  public:
   using Peripheral::Peripheral;
@@ -199,8 +199,10 @@ class System final : public target::Peripheral {
     if (offset == 0) chip_.trace("mark", value);
     if (offset == 8) chip_.request_reset();
     if (offset == 12) chip_.stop(static_cast<int>(value));
+    if (offset == 16) chip_.schedule(*this, chip_.now() + value);
   }
   void reset() override {}
+  void on_time() override { chip_.request_reset(); }
   void state(target::StateIo&) override {}
 };
 

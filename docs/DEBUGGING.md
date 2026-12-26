@@ -1,6 +1,10 @@
 # Debugging firmware with GDB
 
-Firmware on costar is host code: an image is a shared object loaded into the
+This is about firmware built for the host. For a target binary (an ELF file for
+Arm or RISC-V), `costar run --gdb PORT` waits for the target's own GDB, which can
+also step backwards ([ARCHITECTURE.md](ARCHITECTURE.md) §7 and §15).
+
+An image built for the host is a shared object loaded into the
 `costar` process (or `costar-grpc`, or your own program). So GDB debugs it
 like any other code: breakpoints by function name, stepping, watchpoints,
 `print`. What costar adds:

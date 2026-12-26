@@ -40,7 +40,8 @@ class ProcessPool {
   ProcessPool& operator=(const ProcessPool&) = delete;
 
   // Start `work`.  What it sends is its result's report.  If it is still
-  // running after `limit`, it is killed.
+  // running after `limit`, it is killed.  Throws std::system_error if there
+  // can't be another process now.
   void start(size_t id, std::optional<std::chrono::milliseconds> limit, const Work& work);
   // Pieces started that wait() hasn't returned.
   size_t size() const { return running_.size() + finished_.size(); }

@@ -47,6 +47,15 @@ def test_variables_are_changed_by_their_types(tooling):
         session.read("mcu", "settings.nothing")
 
 
+def test_a_bit_field_is_changed_and_nothing_after_it(tooling):
+    session = tooling()
+    session.run_until(ms(1))
+    trim = session.variable("mcu", "settings.trim")  # after it comes a bool
+    assert (trim.size, trim.changes(7)) == (1, [(0, bytes([0b001111]))])
+    whole = session.variable("mcu", "settings")
+    assert whole.changes({"trim": 7}) == [(trim.address - whole.address, bytes([0b001111]))]
+
+
 def test_functions_are_run_to_and_counted(tooling):
     session = tooling()
     shell = session.console("mcu.uart0", prompt="> ", interval=us(250))

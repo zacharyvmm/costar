@@ -5,6 +5,7 @@
 #include <fstream>
 #include <map>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -131,6 +132,15 @@ TEST_CASE("part scripts: dates") {
   CHECK(integer("month(762525296) * 100 + day(762525296)") == 229);
   CHECK(integer("weekday(0)") == 6);          // a Saturday
   CHECK(integer("weekday(762525296)") == 4);  // a Thursday
+  // Nonsense gives something, soon.
+  CHECK(integer("year(0x7fffffffffffffff)") > 2100);
+  CHECK(integer("date(0x7fffffffffffffff, 1, 0x7fffffffffffffff, 0x7fffffffffffffff, 0, 0) * 0") == 0);
+}
+
+TEST_CASE("part scripts: too many brackets are an error") {
+  CHECK(integer(std::string(50, '(') + "1" + std::string(50, ')')) == 1);
+  CHECK_THROWS_WITH(integer(std::string(100'000, '(')), doctest::Contains("nested too deeply"));
+  CHECK_THROWS_WITH(integer(std::string(100'000, '-') + "1"), doctest::Contains("nested too deeply"));
 }
 
 TEST_CASE("part scripts: mistakes are found when they are read") {
@@ -635,7 +645,7 @@ TEST_CASE("a part goes on from a snapshot as if nothing had happened") {
 }
 
 TEST_CASE("scenarios find their parts, and say what is wrong with them") {
-  const fs::path dir = fs::temp_directory_path() / "costar_parts_test";
+  const fs::path dir = fs::temp_directory_path() / ("costar_parts_test-" + std::to_string(std::random_device{}()));
   fs::create_directories(dir / "parts");
   std::ofstream(dir / "parts" / "mine.toml") << "[i2c]\naddress = 0x33\n[register.id]\naddress = 0\nvalue = 0x5A\n";
   const std::string board = "[[machine]]\nname = \"b\"\ndevices = [{ name = \"i2c\", kind = \"channel\" }, "

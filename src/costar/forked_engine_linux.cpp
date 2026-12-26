@@ -444,10 +444,18 @@ class Worker {
     const auto same = [](const LocalEngine::RecordedInput& a, const LocalEngine::RecordedInput& b) {
       return a.id == b.id && a.dropped == b.dropped;
     };
+    // An input that the kept world doesn't have, though it was given before that
+    // point: that world went on without it, in another branch of the run.
+    const auto missed = [](const Kept& kept, const LocalEngine::RecordedInput& r) {
+      const Position &at = r.submitted_at, &here = kept.position;
+      return !r.dropped && (at.steps < here.steps || at.now < here.now || at.ahead_to < here.ahead_to);
+    };
     std::erase_if(kept_, [&](const Kept& kept) {
       const bool before = kept.position.now <= target.time && (!target.position || kept.position.steps <= target.position->steps);
+      const auto inputs = static_cast<std::ptrdiff_t>(kept.inputs);
       return !before || kept.inputs > past.inputs.size() ||
-             !std::equal(now.inputs.begin(), now.inputs.begin() + static_cast<std::ptrdiff_t>(kept.inputs), past.inputs.begin(), same);
+             !std::equal(now.inputs.begin(), now.inputs.begin() + inputs, past.inputs.begin(), same) ||
+             std::any_of(past.inputs.begin() + inputs, past.inputs.end(), [&](const auto& r) { return missed(kept, r); });
     });
     if (!kept_.empty() && hand_over(past, target)) finish();
     engine_->go_to(std::move(past), target);
@@ -519,6 +527,7 @@ class Worker {
 
 // The process that waits: each socket it gets is a new session's.
 [[noreturn]] void wait_for_sessions(Socket server, const PlantFactories& plants, const BoardSource& boards) {
+  ::setpgid(0, 0);             // with those that it splits into: a group to end
   ::signal(SIGCHLD, SIG_IGN);  // nobody waits for these processes
   ::signal(SIGINT, SIG_IGN);   // Ctrl-C is the server's: it closes its sessions
   for (;;) {
@@ -526,7 +535,9 @@ class Worker {
     try {
       session = receive_socket(server.fd());
     } catch (const Gone&) {
-      ::_exit(0);
+      // Closed sessions have ended by now.  If the server was killed, one whose
+      // firmware is in an endless loop never looks at its socket again.
+      ::kill(0, SIGKILL);
     }
     if (::fork() != 0) continue;
     server.close();

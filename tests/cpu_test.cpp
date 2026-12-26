@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -170,6 +171,23 @@ TEST_CASE("a seek and a clone repeat firmware that uses libc's hidden state") {
   CHECK(trace_of(session) == first);
   CHECK(trace_of(*session.clone()) == first);
 }
+
+#ifndef _WIN32
+TEST_CASE("an image's calendar time is virtual, and UTC wherever costar runs") {
+  const char* outer = std::getenv("TZ");
+  const std::string saved = outer == nullptr ? "" : outer;
+  setenv("TZ", "EST5", 1);
+  tzset();
+  World world;
+  add_probe(world, 10);
+  world.run();
+  outer == nullptr ? unsetenv("TZ") : setenv("TZ", saved.c_str(), 1);
+  tzset();
+  CHECK(world.trace().records()[2].text == "Fri Jan  2 00:00:00 1970");
+  CHECK(traced(world.trace().records()) ==
+        std::vector<LabelledValue>{{"mktime", 86400}, {"log", 0}, {"timespec_get", TIME_UTC}, {"ms", 1500}, {"stop", 0}});
+}
+#endif
 
 TEST_CASE("libc functions costar can't give each image its own of stop the machine, saying so") {
   World world;

@@ -1,4 +1,5 @@
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -25,7 +26,8 @@ bool can_delete_loaded_library() noexcept { return true; }  // its mapping keeps
 
 int create_unique_file(std::string& path) noexcept {
   const size_t suffix = path.size() - (path.rfind("XXXXXX") + 6);
-  return mkstemps(path.data(), static_cast<int>(suffix));
+  // Not for the programs this one starts (QEMU), which would keep it open.
+  return mkostemps(path.data(), static_cast<int>(suffix), O_CLOEXEC);
 }
 
 bool allow_usual_access(int fd) noexcept {

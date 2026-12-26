@@ -326,9 +326,13 @@ class Service final : public v1::Costar::Service {
     if (!session) return not_found(request->session());
     return guarded([&] {
       constexpr size_t kMost = 4096;
+      constexpr size_t kMostText = 1024 * 1024;  // clients refuse messages of more than 4 MiB, unless told otherwise
       const Session::TracePart part = session->read_trace(request->from_index(), kMost);
-      for (size_t i = 0; i < part.records.size(); ++i) {
-        to_proto(request->from_index() + i, part.records[i], reply->add_records());
+      size_t text = 0;
+      for (size_t i = 0; i < part.records.size() && text < kMostText; ++i) {
+        v1::TraceRecord* const record = reply->add_records();
+        to_proto(request->from_index() + i, part.records[i], record);
+        text += record->text().size();
       }
       reply->set_length(part.length);
       reply->set_rewinds(part.rewinds);

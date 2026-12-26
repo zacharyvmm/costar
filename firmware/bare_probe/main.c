@@ -13,6 +13,7 @@
  *   7  pends an IRQ line there isn't
  *   8  uses libc functions that costar refuses
  *   9  writes to standard output and standard error, and finishes
+ *  10  calendar time, 1.5 s after the reset
  *
  * Used by tests/cpu_test.cpp and tests/cli.
  */
@@ -130,6 +131,22 @@ static void libc_state(void)
     costar_trace("seeded_by_time", (uint32_t)rand());
 }
 
+static void calendar_time(void)
+{
+    struct tm second_of_january = { .tm_year = 70, .tm_mday = 2 };
+    const time_t t = mktime(&second_of_january);
+    struct timespec now = { 0 };
+
+    costar_trace("mktime", (uint32_t)t);
+#ifndef _WIN32
+    char text[32];
+    costar_log(ctime_r(&t, text), 24); /* without its newline */
+#endif
+    sleep_until(US(1500000));
+    costar_trace("timespec_get", (uint32_t)timespec_get(&now, TIME_UTC));
+    costar_trace("ms", (uint32_t)(now.tv_sec * 1000 + now.tv_nsec / 1000000));
+}
+
 void costar_image_reset(void)
 {
     costar_cpu_init(isr, switch_context);
@@ -157,6 +174,7 @@ void costar_image_reset(void)
         printf("printed by firmware\n");
         fprintf(stderr, "warned by firmware\n");
         break;
+    case 10: calendar_time(); break;
     default: costar_cpu_stop(1);
     }
     costar_cpu_stop(0);

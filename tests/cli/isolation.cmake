@@ -119,6 +119,19 @@ foreach(n 2 3 4)
   endif()
 endforeach()
 
+# With room for fewer processes than -j asks for, there are fewer at once.
+# (Not with sanitizers: they need pipes for themselves, and fail without.)
+if(NOT CMAKE_HOST_WIN32 AND NOT ASAN)
+  probe(crowd crowd 3 "[[sweep]]\nkey = \"input.1.register\"\nrange = [0, 39, 1]\n${finishes}")
+  execute_process(COMMAND sh -c "ulimit -n 64; exec \"$@\"" sh ${COSTAR} test ${DIR}/crowd.toml --images ${IMAGES} -j 40
+                  RESULT_VARIABLE result OUTPUT_VARIABLE out ERROR_VARIABLE err)
+  string(REGEX MATCHALL "crowd" ran "${out}")
+  list(LENGTH ran count)
+  if(NOT count EQUAL 41)  # every value, and the scenario as it is
+    message(FATAL_ERROR "-j 40 with 64 files reported ${count} scenarios:\n${out}${err}")
+  endif()
+endif()
+
 # Under a debugger, scenarios run in the process it is attached to.
 if(GDB)
   execute_process(COMMAND ${CMAKE_COMMAND} -E env DEBUGINFOD_URLS= ASAN_OPTIONS=detect_leaks=0

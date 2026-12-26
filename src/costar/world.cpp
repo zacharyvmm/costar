@@ -317,6 +317,9 @@ void World::step(Time at) {
     many ? instants_.set_leaf(id, next) : instants_.set(id, next);
   }
   if (many) instants_.rebuild();
+  // A model that had its turn may have been handed another frame by a later
+  // one: it answers in another step, at this same time.
+  for (const size_t index : models_waiting_) touched_.add(models_[index].first.machine);
   for (const uint32_t id : senders_) route_outputs(*machines_[id]);
 }
 
@@ -388,14 +391,14 @@ void World::route_outputs(Machine& sender) {
         trace_.record({sent, from.machine, "drop", static_cast<uint32_t>(frame.size()), device});
         continue;
       }
+      const Time transit = wire.shortest_transit();
       for (Delivery& delivery : *deliveries) {
         const uint32_t to = delivery.to.machine;
-        if (machine(to).cpu().runs_ahead()) {
-          // Never before the horizons that count on this wire: an empty
-          // frame is faster than one of a byte.
-          const Time transit = wire.shortest_transit();
-          delivery.at = std::max(delivery.at, transit == 0 ? next_quantum(sent) : time_add(sent, transit));
-        }
+        // Never before the horizons that count on this wire, whoever it goes
+        // to (its answer may go on to a machine that runs ahead): an empty
+        // frame is faster than one of a byte.
+        if (runs_ahead()) delivery.at = std::max(delivery.at, time_add(sent, transit));
+        if (transit == 0 && machine(to).cpu().runs_ahead()) delivery.at = std::max(delivery.at, next_quantum(sent));
         const Time at = delivery.at;
         events_.schedule(at, to, std::move(delivery));
       }
