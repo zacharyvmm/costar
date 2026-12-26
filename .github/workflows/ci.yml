@@ -228,6 +228,41 @@ jobs:
           path: build/scenario-artifacts
           if-no-files-found: ignore
 
+  # Machines that QEMU emulates, which the other jobs skip: Ubuntu 24.04's QEMU
+  # is too old.
+  qemu:
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    steps:
+      - name: Install build tools and QEMU
+        run: >
+          apt-get update && apt-get install -y --no-install-recommends
+          build-essential ca-certificates clang cmake curl git ninja-build python3 libboost-context-dev
+          qemu-system-arm qemu-system-riscv opensbi
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Fetch Linux images
+        run: tests/qemu/fetch_images.sh images
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCOSTAR_QEMU_IMAGES="$PWD/images"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        shell: bash  # with pipefail
+        run: |
+          qemu-system-aarch64 --version
+          ctest --test-dir build -R '^qemu' --output-on-failure | tee qemu.log
+          if grep -q Skipped qemu.log; then
+            echo "::error::QEMU's tests were skipped"
+            exit 1
+          fi
+
   # Line coverage of the engine, the ports and the test firmware.
   coverage:
     runs-on: ubuntu-24.04

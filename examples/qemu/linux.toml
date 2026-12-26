@@ -1,0 +1,40 @@
+# Alpine Linux on AArch64 beside a FreeRTOS machine: Linux asks it something
+# over a UART, and prints the answer.
+#
+#   tests/qemu/fetch_images.sh IMAGES
+#   costar run examples/qemu/linux.toml --images IMAGES --images build/firmware --format console
+name = "linux"
+duration_ms = 3000
+
+[[machine]]
+name = "linux"
+devices = [
+  { name = "console", kind = "channel", qemu = "serial", console = true },
+  { name = "uart", kind = "channel", qemu = "serial" },
+]
+[machine.qemu]
+system = "aarch64"
+machine = "virt"
+cpu = "cortex-a53"
+kernel = "aarch64/vmlinuz-virt"
+initrd = "aarch64/initramfs-virt"
+append = "console=ttyAMA0 quiet rdinit=/bin/sh"
+
+[[machine]]
+name = "rtos"
+image = "freertos_echo.so"
+devices = [{ name = "uart", kind = "channel", irq = 1 }]
+
+[[wire]]
+endpoints = ["linux.uart", "rtos.uart"]
+bits_per_second = 115200
+
+[[input]]
+at_ms = 2000
+target = "linux.console"
+deliver = "b() { /bin/busybox \"$@\"; }; b mount -t devtmpfs dev /dev; b stty -F /dev/ttyAMA1 raw -echo; exec 3<>/dev/ttyAMA1; echo hello >&3; read answer <&3; echo $answer\n"
+
+[[expect.event]]
+machine = "linux"
+label = "log"
+text = "HELLO"

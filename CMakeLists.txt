@@ -8,6 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(COSTAR_BUILD_TESTS "Build costar's tests and test firmware" ${PROJECT_IS_TOP_LEVEL})
 
+include(CMakeDependentOption)
 include(FetchContent)
 include(GNUInstallDirs)
 include(cmake/CostarFirmware.cmake)
@@ -129,6 +130,11 @@ else()
     target_sources(costar PRIVATE src/costar/host_linux.cpp src/costar/os_linux.cpp)
   endif()
 endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(costar PRIVATE src/costar/qemu/board.cpp src/costar/qemu/guest_cpu.cpp src/costar/qemu/process.cpp)
+else()
+  target_sources(costar PRIVATE src/costar/qemu/guest_cpu_elsewhere.cpp)
+endif()
 target_include_directories(costar PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -154,6 +160,31 @@ set_source_files_properties(src/costar/target/riscv/hart.cpp PROPERTIES COMPILE_
 set_source_files_properties(src/costar/target/board_file.cpp PROPERTIES
                             COMPILE_DEFINITIONS COSTAR_BOARDS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/boards")
 costar_instrument(costar)
+
+# ── The QEMU plugin ───────────────────────────────────────────────────
+#
+# What holds QEMU's machines to costar's virtual time (ARCHITECTURE.md §17).
+# QEMU loads it; nothing here links it.  It calls QEMU's internal functions,
+# so it alone is under QEMU's licence, GPL-2.0-or-later.
+
+cmake_dependent_option(COSTAR_QEMU_PLUGIN "Build the GPL-2.0-or-later plugin that machines emulated by QEMU need" ON
+                       [[CMAKE_SYSTEM_NAME STREQUAL "Linux"]] OFF)
+set(qemu_plugin_name costar-qemu-clock.so)
+set(qemu_plugin_built "")
+if(COSTAR_QEMU_PLUGIN)
+  add_library(costar_qemu_clock MODULE src/costar/qemu/plugin/costar_qemu_clock.c)
+  set_target_properties(costar_qemu_clock PROPERTIES PREFIX "" SUFFIX "" OUTPUT_NAME ${qemu_plugin_name}
+                        C_VISIBILITY_PRESET hidden)
+  target_compile_options(costar_qemu_clock PRIVATE -Wall -Wextra)
+  if(CMAKE_SIZEOF_VOID_P EQUAL 4)  # QEMU is the host's
+    target_compile_options(costar_qemu_clock PRIVATE -m64)
+    target_link_options(costar_qemu_clock PRIVATE -m64)
+  endif()
+  target_link_libraries(costar_qemu_clock PRIVATE ${CMAKE_DL_LIBS})
+  set(qemu_plugin_built $<TARGET_FILE:costar_qemu_clock>)
+endif()
+set_source_files_properties(src/costar/qemu/board.cpp PROPERTIES COMPILE_DEFINITIONS
+  "COSTAR_QEMU_PLUGIN_NAME=\"${qemu_plugin_name}\";COSTAR_QEMU_PLUGIN_DIR=\"${CMAKE_INSTALL_LIBDIR}/costar\";COSTAR_QEMU_PLUGIN_BUILT=\"${qemu_plugin_built}\"")
 
 # ── The costar command ────────────────────────────────────────────────
 
@@ -215,7 +246,6 @@ endif()
 
 # The installed engine needs Boost.Context from the system; a fetched one
 # can't be exported with it.
-include(CMakeDependentOption)
 cmake_dependent_option(COSTAR_INSTALL "Generate install rules" ON "Boost_FOUND" OFF)
 if(COSTAR_INSTALL)
   include(CMakePackageConfigHelpers)
@@ -223,6 +253,9 @@ if(COSTAR_INSTALL)
   set(config_dir ${CMAKE_INSTALL_LIBDIR}/cmake/costar)
 
   install(TARGETS costar costar-cli EXPORT costarTargets)
+  if(COSTAR_QEMU_PLUGIN)
+    install(TARGETS costar_qemu_clock LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/costar)
+  endif()
   install(FILES include/costar.h include/costar_host.h include/costar_i2c.h include/costar_spi.h
                 DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
   install(DIRECTORY src/costar DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp"

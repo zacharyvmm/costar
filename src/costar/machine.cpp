@@ -46,6 +46,13 @@ Machine::Machine(uint32_t id, const std::optional<std::filesystem::path>& image,
   boot();
 }
 
+Machine::Machine(uint32_t id, const MakeCpu& make_cpu, const Time& now, Trace& trace, Touched& touched)
+    : id_(id), now_(now), trace_(trace), touched_(touched), cpu_(make_cpu(effects_)) {
+  if (!cpu_->runs_ahead()) throw std::invalid_argument("a CPU made elsewhere must run ahead of the world");
+  devices_ = Devices(cpu_->devices());
+  boot();
+}
+
 // The image's destructors may still call costar.h: unload it while the
 // machine and its CPU exist.
 Machine::~Machine() { cpu_->power_off(); }
@@ -170,6 +177,7 @@ void Machine::deliver(std::string_view device, Frame frame) {
   trace_.record({now_, id_, "rx", static_cast<uint32_t>(frame.size()), frame_text(device, frame)});
   if (fibers_ == nullptr) {
     cpu_->receive(device, std::move(frame));
+    note_failure();
   } else {
     channel.received.push_back(std::move(frame));
     raise_irq_of(devices_.find(device));
@@ -231,6 +239,7 @@ void Machine::set_register(std::string_view device, uint32_t reg, uint32_t value
   trace_.record_write(now_, id_, "set", device, reg, value);
   if (fibers_ == nullptr) {
     cpu_->input(device, reg, value);
+    note_failure();
   } else {
     raise_irq_of(devices_.find(device));
   }
@@ -255,7 +264,7 @@ CpuMemory& Machine::cpu_memory() {
   catch_up();
   CpuMemory* memory = cpu_->memory();
   if (memory != nullptr) return *memory;
-  throw std::invalid_argument(powered_ && has_image() ? "this firmware's memory can't be reached"
+  throw std::invalid_argument(powered_ && has_firmware() ? "this firmware's memory can't be reached"
                                                       : "the machine is off or has no firmware");
 }
 

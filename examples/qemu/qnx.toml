@@ -1,0 +1,52 @@
+# QNX on QEMU's AArch64 `virt` machine, beside a FreeRTOS machine, with the
+# devices that `mkqnximage --type=qemu --arch=aarch64le` gives it.  Bring your
+# own image: docs/QNX.md has the steps.
+#
+#   costar run examples/qemu/qnx.toml --images OUTPUT_DIR --images build/firmware
+#
+# No QNX image has been run on costar yet.  Its tests boot a stand-in, a small
+# bare-metal guest, with this file.
+name = "qnx"
+duration_ms = 30000
+
+[[machine]]
+name = "qnx"
+devices = [
+  { name = "console", kind = "channel", qemu = "serial", console = true },
+  { name = "uart", kind = "channel", qemu = "serial" },       # a PL011 at 0x09040000, interrupt 40
+  { name = "eth", kind = "channel", qemu = "virtio-net-device", mac = "52:54:00:b2:be:3c" },
+]
+[machine.qemu]
+system = "aarch64"
+machine = "virt,gic-version=2"
+cpu = "cortex-a57"
+cpus = 2
+memory_mb = 1024
+kernel = "ifs.bin"
+drives = [{ file = "disk.raw", device = "virtio-blk-device" }]
+# The random numbers come from `seed`, not from the host's /dev/urandom.
+args = ["-object", "rng-builtin,id=rng0", "-device", "virtio-rng-device,rng=rng0"]
+
+[[machine]]
+name = "rtos"
+image = "freertos_echo.so"
+devices = [{ name = "uart", kind = "channel", irq = 1 }]
+
+[[wire]]
+endpoints = ["qnx.uart", "rtos.uart"]
+bits_per_second = 115200
+
+# Log in once it's up, start a driver for the second UART and use it.  Adjust
+# the time, the account and the commands to your image.
+[[input]]
+at_ms = 15000
+target = "qnx.console"
+deliver = "root\n"
+[[input]]
+at_ms = 16000
+target = "qnx.console"
+deliver = "uname -a; devc-serpl011 -F -b115200 -u2 0x09040000,40 & sleep 1; echo hello >/dev/ser2\n"
+
+[[expect.event]]
+machine = "rtos"
+label = "rx"

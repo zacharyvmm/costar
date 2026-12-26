@@ -16,6 +16,7 @@
 #include "costar/models.hpp"
 #include "costar/host.hpp"
 #include "costar/plant.hpp"
+#include "costar/qemu/spec.hpp"
 #include "costar/target/target_cpu.hpp"
 #include "costar/time.hpp"
 #include "costar/trace.hpp"
@@ -33,6 +34,8 @@ struct MachineSpec {
   std::optional<uint64_t> block_ps = {};            // cpu.ns_per_block, in picoseconds; none: kDefaultBlockPs
   // The image is a target binary, and this its board: `devices` are the board's.
   std::optional<target::TargetSpec> target = {};
+  std::optional<qemu::Spec> qemu = {};              // [machine.qemu]: a machine that QEMU emulates
+  std::optional<std::string> console = {};          // qemu: the serial device whose lines are logged
 };
 
 // A host action at a virtual time, on one device or (WriteVariable, Power)

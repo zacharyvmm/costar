@@ -1,6 +1,7 @@
 #include "costar/scenario.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -15,6 +16,7 @@
 #include <toml++/toml.hpp>
 
 #include "costar.h"
+#include "costar/qemu/guest_cpu.hpp"
 #include "costar/target/board_file.hpp"
 #include "costar/world.hpp"
 
@@ -271,6 +273,7 @@ class Parser {
   MachineSpec machine(const toml::table& t) const {
     MachineSpec spec{.name = required_string(t, "name", "a machine")};
     const std::string what = "machine '" + spec.name + "'";
+    if (t.contains("qemu")) return qemu_machine(t, std::move(spec), what);
     allow_keys(t, what, {"name", "image", "board", "devices", "stack_check", "cpu"});
     for (const MachineSpec& other : scenario_.machines) {
       if (other.name == spec.name) fail("two machines are named '" + spec.name + "'");
@@ -302,6 +305,100 @@ class Parser {
     for_each_device(t, what, [&](const toml::table& d) { spec.devices.push_back(device(d, what)); });
     check_device_names(spec, what);
     return spec;
+  }
+
+  // A machine that QEMU emulates.
+  MachineSpec qemu_machine(const toml::table& t, MachineSpec spec, const std::string& what) const {
+    allow_keys(t, what, {"name", "image", "board", "devices", "stack_check", "cpu", "qemu"});
+    for (const char* key : {"image", "board", "stack_check", "cpu"}) {
+      if (t.contains(key)) fail(what + ": " + key + " doesn't go with qemu: [machine.qemu] says what QEMU emulates");
+    }
+    const toml::node& qemu = *t.get("qemu");
+    if (!qemu.is_table()) fail(what + ": qemu must be a table ([machine.qemu])");
+    spec.qemu = qemu_spec(*qemu.as_table(), what + ": qemu");
+    for_each_device(t, what, [&](const toml::table& d) {
+      spec.devices.push_back(device(d, what, /*of_guest=*/true));
+      attach_to_guest(spec, d, what);
+    });
+    check_device_names(spec, what);
+    return spec;
+  }
+
+  // [machine.qemu]: the machine QEMU emulates.  Its files are looked for as
+  // images are.
+  qemu::Spec qemu_spec(const toml::table& t, const std::string& what) const {
+    allow_keys(t, what, {"system", "binary", "machine", "cpu", "cpus", "memory_mb", "kernel", "dtb", "initrd", "bios",
+                         "append", "drives", "args", "clock_base", "seed", "ns_per_instruction", "quantum_ms",
+                         "quantum_us", "quantum_ns", "reply_timeout_s"});
+    qemu::Spec spec{.system = required_string(t, "system", what), .machine = required_string(t, "machine", what)};
+    if (const auto binary = optional_string(t, "binary", what)) spec.binary = find_image(*binary, what + ".binary");
+    spec.cpu = optional_string(t, "cpu", what).value_or("");
+    spec.cpus = static_cast<uint32_t>(optional_integer(t, "cpus", what, 1, 512).value_or(spec.cpus));
+    spec.memory_mb =
+        static_cast<uint32_t>(optional_integer(t, "memory_mb", what, 1, UINT32_MAX).value_or(spec.memory_mb));
+    const auto file = [&](std::string_view key) -> std::optional<fs::path> {
+      const auto path = optional_string(t, key, what);
+      return path ? std::optional(find_image(*path, what + "." + std::string(key))) : std::nullopt;
+    };
+    spec.kernel = file("kernel");
+    spec.dtb = file("dtb");
+    spec.initrd = file("initrd");
+    spec.bios = file("bios");
+    spec.append = optional_string(t, "append", what).value_or("");
+    if (!spec.kernel && (spec.initrd || !spec.append.empty())) fail(what + ": initrd and append go with kernel");
+    for_each_table(t, "drives", [&](const toml::table& d) {
+      const std::string drive = what + ", a drive";
+      allow_keys(d, drive, {"file", "format", "readonly", "device"});
+      qemu::Drive parsed{.file = find_image(required_string(d, "file", drive), drive)};
+      parsed.format = optional_string(d, "format", drive).value_or(parsed.format);
+      parsed.readonly = optional_bool(d, "readonly", drive);
+      parsed.device = optional_string(d, "device", drive).value_or(parsed.device);
+      spec.drives.push_back(std::move(parsed));
+    });
+    spec.args = strings(t, "args", what);
+    spec.clock_base = optional_string(t, "clock_base", what).value_or(spec.clock_base);
+    spec.seed = static_cast<uint32_t>(optional_integer(t, "seed", what, 0, UINT32_MAX).value_or(spec.seed));
+    const auto ns = static_cast<uint64_t>(optional_integer(t, "ns_per_instruction", what, 1, 1024).value_or(1));
+    if (!std::has_single_bit(ns)) fail(what + ": ns_per_instruction must be a power of 2 (QEMU counts by shifting)");
+    spec.icount_shift = static_cast<unsigned>(std::countr_zero(ns));
+    spec.quantum = time(t, "quantum", what).value_or(spec.quantum);
+    if (spec.quantum < 1000 || spec.quantum > milliseconds(100)) fail(what + ": quantum must be 1 us to 100 ms");
+    spec.patience = std::chrono::seconds(
+        optional_integer(t, "reply_timeout_s", what, 1, 86400).value_or(spec.patience.count()));
+    return spec;
+  }
+
+  // A device of a QEMU machine says how the guest reaches it: `qemu`, as QEMU
+  // names it.
+  void attach_to_guest(MachineSpec& machine, const toml::table& t, const std::string& of) const {
+    using Kind = qemu::Attachment::Kind;
+    static const std::map<std::string, Kind, std::less<>> kChannels{
+        {"serial", Kind::Serial},          {"pci-serial", Kind::PciSerial},  {"virtserialport", Kind::VirtioSerial},
+        {"virtio-net-pci", Kind::Net},     {"virtio-net-device", Kind::Net}, {"kvaser_pci", Kind::Can},
+        {"ctucan_pci", Kind::Can}};
+    static const std::map<std::string, Kind, std::less<>> kRegisters{{"pl061", Kind::Gpio}};
+    const DeviceSpec& device = machine.devices.back();
+    const std::string what = of + ", device '" + device.name + "'";
+    const std::string model = required_string(t, "qemu", what);
+    const auto& kinds = device.kind == DeviceKind::Channel ? kChannels : kRegisters;
+    const auto kind = kinds.find(model);
+    if (kind == kinds.end() || device.kind == DeviceKind::Memory || device.watchdog) {
+      fail(what + ": qemu must be serial, pci-serial, virtserialport, virtio-net-pci, virtio-net-device, kvaser_pci or "
+                  "ctucan_pci for a channel, or pl061 for registers");
+    }
+    qemu::Attachment attachment{.device = device.name, .kind = kind->second, .model = model};
+    attachment.mac = optional_string(t, "mac", what).value_or("");
+    if (!attachment.mac.empty() && attachment.kind != Kind::Net) fail(what + ": only a network card has a mac");
+    if (optional_bool(t, "console", what)) {
+      if (attachment.kind != Kind::Serial && attachment.kind != Kind::PciSerial &&
+          attachment.kind != Kind::VirtioSerial) {
+        fail(what + ": only a serial port can be the console");
+      }
+      if (machine.console) fail(of + ": two devices are the console");
+      machine.console = device.name;
+    }
+    if (t.contains("irq")) fail(what + ": QEMU's machine has its own interrupts, so its devices have no irq");
+    machine.qemu->attachments.push_back(std::move(attachment));
   }
 
   // A machine whose image is a target binary: its devices are its board's, and
@@ -362,10 +459,14 @@ class Parser {
     }
   }
 
-  DeviceSpec device(const toml::table& t, const std::string& machine) const {
+  DeviceSpec device(const toml::table& t, const std::string& machine, bool of_guest = false) const {
     DeviceSpec spec{.name = required_string(t, "name", machine + ": a device"), .kind = DeviceKind::Channel};
     const std::string what = machine + ", device '" + spec.name + "'";
-    allow_keys(t, what, {"name", "kind", "irq", "size"});
+    if (of_guest) {
+      allow_keys(t, what, {"name", "kind", "irq", "size", "qemu", "mac", "console"});
+    } else {
+      allow_keys(t, what, {"name", "kind", "irq", "size"});
+    }
     const std::string kind = required_string(t, "kind", what);
     if (kind == "registers" || kind == "watchdog") {
       spec.kind = DeviceKind::Registers;
@@ -442,7 +543,7 @@ class Parser {
     const std::string type = required_string(t, "type", what);
     const std::string bus = required_string(t, "bus", what);
     ModelSpec spec{.bus = endpoint(bus, DeviceKind::Channel, what), .part = I2cRegistersSpec{}};
-    if (scenario_.machines[spec.bus.machine].image) {
+    if (scenario_.machines[spec.bus.machine].image || scenario_.machines[spec.bus.machine].qemu) {
       fail(what + ": its bus " + bus + " must be a device of a passive machine (one without an image)");
     }
     const auto device = [&](std::string_view key, DeviceKind kind) {
@@ -590,6 +691,7 @@ class Parser {
       in.target = {machine_id(target, what), ""};
       in.symbol = *symbol;
       in.offset = static_cast<uint32_t>(optional_integer(t, "offset", what, 0, UINT32_MAX).value_or(0));
+      if (scenario_.machines[in.target.machine].qemu) fail(what + ": costar can't reach the memory of a QEMU machine");
       if (!scenario_.machines[in.target.machine].image) fail(what + ": '" + target + "' has no firmware");
       return in;
     }
@@ -1042,14 +1144,21 @@ std::vector<std::string> check_expectations(const Scenario& scenario, const Trac
   return failures;
 }
 
+static Machine& add_guest(World& world, const MachineSpec& machine) {
+  return world.add_machine([&machine](Outside& outside) {
+    return qemu::make_guest_cpu(machine.name, *machine.qemu, machine.devices, machine.console, outside);
+  });
+}
+
 void build_world(const Scenario& scenario, World& world, const PlantFactories& plants) {
   if (scenario.stall_limit) world.set_stall_limit(*scenario.stall_limit);
   if (scenario.stack_check) world.set_stack_check(*scenario.stack_check);
   if (scenario.quantum) world.set_quantum(*scenario.quantum);
   for (const MachineSpec& machine : scenario.machines) {
-    Machine& added = !machine.image   ? world.add_passive_machine(machine.devices)
-                     : machine.target ? world.add_machine(*machine.image, *machine.target)
-                                      : world.add_machine(*machine.image, machine.devices);
+    Machine& added = machine.qemu      ? add_guest(world, machine)
+                     : !machine.image  ? world.add_passive_machine(machine.devices)
+                     : machine.target  ? world.add_machine(*machine.image, *machine.target)
+                                       : world.add_machine(*machine.image, machine.devices);
     added.set_name(machine.name);
     if (machine.stack_check) added.set_stack_check(*machine.stack_check);
     if (machine.block_ps) added.set_block_ps(*machine.block_ps);

@@ -1,0 +1,95 @@
+# Alpine Linux on two Cortex-A53, wired to a FreeRTOS machine: it boots to a
+# shell, asks the FreeRTOS machine three things over a UART, keeps both CPUs
+# busy meanwhile, checks a disk, answers a ping, and powers off.
+#
+# The kernel and initramfs come from tests/qemu/fetch_images.sh.
+name = "linux-aarch64"
+duration_ms = 6000
+
+[[machine]]
+name = "linux"
+devices = [
+  { name = "console", kind = "channel", qemu = "serial", console = true },
+  { name = "uart", kind = "channel", qemu = "serial" },
+  { name = "eth", kind = "channel", qemu = "virtio-net-pci", mac = "52:54:00:12:34:56" },
+]
+[machine.qemu]
+system = "aarch64"
+machine = "virt,gic-version=3"
+cpu = "cortex-a53"
+cpus = 2
+memory_mb = 256
+ns_per_instruction = 2
+kernel = "aarch64/vmlinuz-virt"
+initrd = "aarch64/initramfs-virt"
+append = "console=ttyAMA0 quiet rdinit=/bin/sh"
+drives = [{ file = "aarch64/initramfs-virt", readonly = false }]
+
+[[machine]]
+name = "rtos"
+image = "freertos_echo.so"
+devices = [{ name = "uart", kind = "channel", irq = 1 }]
+
+[[machine]]
+name = "host"
+devices = [{ name = "eth", kind = "channel" }]
+
+[[wire]]
+endpoints = ["linux.uart", "rtos.uart"]
+bits_per_second = 115200
+
+[[wire]]
+endpoints = ["linux.eth", "host.eth"]
+latency_us = 10
+
+[[input]]
+at_ms = 1500
+target = "linux.console"
+deliver = "b() { /bin/busybox \"$@\"; }; b mount -t devtmpfs dev /dev; b mount -t proc proc /proc; b modprobe virtio_blk; b modprobe virtio_net; b ip addr add 10.0.0.2/24 dev eth0; b ip link set eth0 up\n"
+
+[[input]]
+at_ms = 2500
+target = "linux.console"
+deliver = "b stty -F /dev/ttyAMA1 raw -echo; exec 3<>/dev/ttyAMA1; (while :; do :; done) & p=$!; (while :; do :; done) & q=$!; for i in 1 2 3; do echo hello $i >&3; read x <&3; echo got $x; done; kill $p $q\n"
+
+# An ICMP echo request, after an ARP request for the guest's address.
+[[input]]
+at_ms = 3500
+target = "host.eth"
+send_hex = "ffffffffffff525400000001080600010800060400015254000000010a0000010000000000000a000002"
+[[input]]
+at_ms = 3600
+target = "host.eth"
+send_hex = "52540012345652540000000108004500002000004000400126db0a0000010a0000020800f7fd0001000100000000"
+
+[[input]]
+at_ms = 4000
+target = "linux.console"
+deliver = "b nproc; b sha256sum /dev/vda; echo written | b dd of=/dev/vda conv=fsync; b head -c 8 /dev/vda; echo; b poweroff -f\n"
+
+[expect]
+[[expect.event]]
+label = "log"
+machine = "linux"
+text = "got HELLO 3"
+[[expect.event]]
+label = "log"
+machine = "linux"
+text = "2"
+[[expect.event]]
+label = "log"
+machine = "linux"
+text = "written"
+# The disk as the guest reads it: the file, and zeros to a whole sector.
+[[expect.event]]
+label = "log"
+machine = "linux"
+text = "892e7c568081ddae98905854a31a1b4fa42b2886c76847b2629a9dedf05adc65  /dev/vda"
+[[expect.event]]
+label = "rx"
+machine = "host"
+text = "eth 525400000001525400123456080600010800060400025254001234560a0000025254000000010a000001"
+[[expect.event]]
+label = "stop"
+machine = "linux"
+after_ms = 4000
