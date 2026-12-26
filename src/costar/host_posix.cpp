@@ -31,9 +31,14 @@ bool interrupted(int error) { return error == EINTR; }
 bool would_block(int error) { return error == EAGAIN || error == EWOULDBLOCK || error == EINPROGRESS; }
 void fail(const std::string& what, int error) { throw std::system_error(error, std::generic_category(), what); }
 
-bool writable(SocketHandle socket) {
+bool writable(SocketHandle socket, int wait_ms) {
   pollfd p{socket, POLLOUT, 0};
-  return ::poll(&p, 1, 0) == 1;
+  return ::poll(&p, 1, wait_ms) == 1;
+}
+
+bool readable(SocketHandle socket, int wait_ms) {
+  pollfd p{socket, POLLIN, 0};
+  return ::poll(&p, 1, wait_ms) == 1;
 }
 
 // `fd` may be shared with other programs (a terminal), so it is never made

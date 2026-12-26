@@ -2,6 +2,9 @@
 // real GDB: riscv_gdb.py.
 #include <doctest/doctest.h>
 
+#include <thread>
+
+#include "costar/host_os.hpp"
 #include "costar/target/history.hpp"
 #include "gdb_script.hpp"
 #include "riscv_program.hpp"
@@ -94,6 +97,51 @@ TEST_CASE("a debugged run is the run that nobody debugs") {
   CHECK(debugged.x(s1) == 1);
   CHECK(alone.out.events == debugged.out.events);
   CHECK(alone.system.save() == debugged.system.save());
+}
+
+TEST_CASE("debuggers connect over TCP, one after the other") {
+  Machine machine(counting());
+  DebugTarget target(machine.system);
+  GdbServer server(0);
+  CHECK_THROWS_AS(GdbServer{server.port()}, std::system_error);  // taken
+  // Sends `packets`, and returns all that was answered by the time `last` was.
+  const auto debugger = [&](std::string packets, std::string last) {
+    host_os::Socket socket(SOCK_STREAM);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(server.port());
+    ::connect(socket.get(), reinterpret_cast<const sockaddr*>(&address), sizeof address);
+    host_os::writable(socket.get(), 5000);  // connected
+    ::send(socket.get(), packets.data(), packets.size(), host_os::kSendFlags);
+    std::string answers;
+    char buffer[4096];
+    while (answers.find(last) == std::string::npos && host_os::readable(socket.get(), 5000)) {
+      const auto size = ::recv(socket.get(), buffer, sizeof buffer, 0);
+      if (size <= 0) break;
+      answers.append(buffer, static_cast<size_t>(size));
+    }
+    return answers;
+  };
+  std::string answers;
+  GdbSession::End end{};
+  {
+    std::thread first([&] { answers = debugger("$p20#d2", "$00000080#88"); });
+    end = server.serve(target);  // until it hangs up
+    first.join();
+    CHECK(end == GdbSession::End::HungUp);
+    CHECK(answers == "+$00000080#88");
+  }
+  {
+    // More than a socket takes at once, and Ctrl-C while the firmware runs.
+    std::thread second([&] { answers = debugger("$m80000000,1000#e2$vCont;c#a8\x03$D#44", "$OK#9a"); });
+    end = server.serve(target);
+    second.join();
+    CHECK(end == GdbSession::End::Detached);
+    CHECK(answers.size() > 0x2000);
+    CHECK(answers.find("$T02") != std::string::npos);
+    CHECK(answers.ends_with("$OK#9a"));
+  }
 }
 
 TEST_CASE("firmware that fails stops once to be looked at; one that ends is gone") {

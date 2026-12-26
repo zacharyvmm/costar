@@ -45,6 +45,7 @@
 
 #include "arm/boards.hpp"
 #include "costar/target/arm/stellaris.hpp"
+#include "costar/os.hpp"
 #include "costar/target/board_file.hpp"
 #include "costar/target/coverage.hpp"
 #include "costar/target/gdb.hpp"
@@ -192,7 +193,7 @@ struct Records final : InstructionObserver {
     if (options.coverage.empty() && options.trace.empty()) return;
     lines = load_line_table(options.file);
     if (!options.trace.empty()) {
-      trace_file.open(options.trace);
+      trace_file.open(options.trace, std::ios::binary);
       trace.emplace(trace_file, system, lines);
     }
     if (!system.core().observe(this)) throw std::runtime_error("this core can't be observed");
@@ -204,7 +205,7 @@ struct Records final : InstructionObserver {
   void write() {
     if (trace) trace->finish();
     if (options.coverage.empty()) return;
-    std::ofstream out(options.coverage);
+    std::ofstream out(options.coverage, std::ios::binary);
     coverage.write_lcov(out, system.firmware(), lines);
   }
 
@@ -225,7 +226,7 @@ void write_signature(System& system, const std::string& file) {
   const ElfImage::Symbol* begin = system.firmware().find("begin_signature");
   const ElfImage::Symbol* end = system.firmware().find("end_signature");
   if (begin == nullptr || end == nullptr) throw std::runtime_error("the ELF has no begin_signature and end_signature");
-  std::ofstream out(file);
+  std::ofstream out(file, std::ios::binary);
   for (uint32_t at = begin->address; at < end->address; at += 4) {
     out << std::format("{:08x}\n", system.bus().peek(at, 4).value_or(0));
   }
@@ -296,6 +297,7 @@ int run(const Options& options) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  costar::os::keep_newlines();
   try {
     return run(parse(argc, argv));
   } catch (const std::exception& error) {

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <memory>
 
+#include "costar/os.hpp"
 #include "costar/target/board_file.hpp"
 #include "costar/target/nrf/model.hpp"
 #include "costar/target/stm32/model.hpp"
@@ -44,6 +45,7 @@ struct Nowhere : Outside {
 }  // namespace
 
 int main(int argc, char** argv) {
+  costar::os::keep_newlines();
   if (argc != 2) return std::fprintf(stderr, "usage: %s BOARD.toml\n", argv[0]), 2;
   const BoardSpec board = load_board(argv[1]);
   Catalog types = catalog();

@@ -58,6 +58,7 @@ function(_costar_add_image name)
   target_compile_definitions(${name} PRIVATE ${IMAGE_DEFINITIONS})
   _costar_link_as_image(${name})
   costar_optimize_by_default(${name})
+  costar_same_arithmetic_everywhere(${name})
   costar_instrument(${name})
 endfunction()
 

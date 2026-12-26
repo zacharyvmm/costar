@@ -431,7 +431,6 @@ TEST_CASE("stacks are measured, and scanned when a machine powers off") {
 
 // ── Variables, by symbol ────────────────────────────────────────────────
 
-#ifdef __linux__  // elsewhere images' symbols aren't read
 TEST_CASE("an image's variables, statics too, are read and written by name in each machine's own copy") {
   World world;
   costar::Machine& first = world.add_machine(PING_PONG_1);
@@ -467,7 +466,6 @@ TEST_CASE("an image's variables, statics too, are read and written by name in ea
   first.power_off();
   CHECK_THROWS_AS(ticks(first), std::invalid_argument);
 }
-#endif
 
 // ── CPU time (firmware/freertos_deadline, INSTRUMENT_KERNEL) ────────────
 

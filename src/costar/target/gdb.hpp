@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -104,7 +105,8 @@ class GdbServer {
   GdbSession::End serve(DebugTarget& target);
 
  private:
-  int listener_;
+  struct Listener;
+  std::unique_ptr<Listener> listener_;
   uint16_t port_;
 };
 

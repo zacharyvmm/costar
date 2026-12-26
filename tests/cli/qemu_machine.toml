@@ -1,0 +1,8 @@
+# A machine that QEMU emulates: an error on hosts other than Linux.
+duration_ms = 1
+
+[[machine]]
+name = "guest"
+[machine.qemu]
+system = "aarch64"
+machine = "virt"

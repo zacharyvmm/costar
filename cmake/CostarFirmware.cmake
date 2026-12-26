@@ -88,6 +88,13 @@ function(costar_optimize_by_default target)
   target_compile_options(${target} PRIVATE $<$<STREQUAL:$<CONFIG>,>:${level}>)
 endfunction()
 
+# Compilers may fuse a multiplication and the addition behind it, which rounds
+# once instead of twice, and do so on arm64 but not on x86_64.  Results, and so
+# traces, must not depend on the host.  (costar's targets and images only.)
+function(costar_same_arithmetic_everywhere target)
+  target_compile_options(${target} PRIVATE -ffp-contract=off)
+endfunction()
+
 include(${CMAKE_CURRENT_LIST_DIR}/CostarImage.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/CostarThreadX.cmake)
 

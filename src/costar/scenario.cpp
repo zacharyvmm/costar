@@ -32,6 +32,35 @@ namespace {
 // A sweep's range may have at most this many values.
 constexpr uint64_t kMaxSweepValues = 1'000'000;
 
+// `value` units of `scale` ns.  nullopt: negative, or too long for a Time.
+std::optional<Time> scaled_time(int64_t value, uint32_t scale) {
+  Time ns = 0;
+  if (value < 0 || __builtin_mul_overflow(static_cast<Time>(value), Time{scale}, &ns) || ns == kNever) return std::nullopt;
+  return ns;
+}
+
+// The same, to the nearest ns, and up from halfway.  Exact, with integers: a
+// long double, which could hold the product, has another precision on each host.
+std::optional<Time> scaled_time(double value, uint32_t scale) {
+  if (!std::isfinite(value) || value < 0) return std::nullopt;
+  int exponent = 0;
+  const auto significand = static_cast<uint64_t>(std::ldexp(std::frexp(value, &exponent), 53));
+  const uint64_t low = (significand & UINT32_MAX) * scale;
+  const uint64_t high = (significand >> 32) * scale + (low >> 32);
+  const uint64_t rest = low & UINT32_MAX;
+  // The product is (high * 2^32 + rest) * 2^(exponent - 53).  In half ns:
+  const int shift = 52 - exponent;
+  uint64_t halves = 0;
+  if (shift >= 32) {
+    halves = shift - 32 < 64 ? high >> (shift - 32) : 0;
+  } else {
+    const bool too_long = shift <= -32 || high >> (32 + shift) != 0;
+    if (too_long) return std::nullopt;
+    halves = high << (32 - shift) | (shift >= 0 ? rest >> shift : rest << -shift);
+  }
+  return halves / 2 + halves % 2;
+}
+
 // Reads one scenario file, strictly: unknown keys, wrong types and values
 // outside their range are errors that name the file and the table.
 // Machines are parsed first so that wires and inputs can refer to them.
@@ -237,24 +266,19 @@ class Parser {
   // representable.
   std::optional<Time> time(const toml::table& t, std::string_view key, const std::string& what) const {
     std::optional<Time> result;
-    for (const auto& [suffix, scale] : {std::pair{"_ms", 1e6L}, std::pair{"_us", 1e3L}, std::pair{"_ns", 1.0L}}) {
+    for (const auto& [suffix, scale] : {std::pair{"_ms", 1'000'000u}, std::pair{"_us", 1000u}, std::pair{"_ns", 1u}}) {
       const std::string name = std::string(key) + suffix;
       const toml::node* node = t.get(name);
       if (node == nullptr) continue;
       if (result) fail(what + ": give only one of " + std::string(key) + "_ms, _us or _ns");
-      long double value;
       if (node->is_integer()) {
-        value = static_cast<long double>(*node->value<int64_t>());
-      } else if (node->is_floating_point() && scale != 1.0L) {
-        value = *node->value<double>();
+        result = scaled_time(*node->value<int64_t>(), scale);
+      } else if (node->is_floating_point() && scale != 1) {
+        result = scaled_time(*node->value<double>(), scale);
       } else {
-        fail(what + ": " + name + " must be a number" + (scale == 1.0L ? " of whole nanoseconds" : ""));
+        fail(what + ": " + name + " must be a number" + (scale == 1 ? " of whole nanoseconds" : ""));
       }
-      const long double ns = std::round(value * scale);
-      if (!std::isfinite(value) || value < 0 || ns >= static_cast<long double>(kNever)) {
-        fail(what + ": " + name + " must be a non-negative time that fits in 64-bit nanoseconds");
-      }
-      result = static_cast<Time>(ns);
+      if (!result) fail(what + ": " + name + " must be a non-negative time that fits in 64-bit nanoseconds");
     }
     return result;
   }

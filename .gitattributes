@@ -1,3 +1,7 @@
 # Golden traces are compared byte for byte, on Windows too.
 *.trace text eol=lf
 *.toml text eol=lf
+tests/target/riscv_random.expected text eol=lf
+tests/target/arm/data/*.txt text eol=lf
+tests/target/arm/data/*.expected binary
+*.elf binary

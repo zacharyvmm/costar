@@ -7,6 +7,7 @@
 #include <exception>
 #include <string>
 
+#include "costar/os.hpp"
 #include "costar/target/system.hpp"
 #include "boards.hpp"
 
@@ -65,6 +66,7 @@ int run(const std::string& board, const std::string& elf, Time limit, Time slice
 }  // namespace
 
 int main(int count, char** arguments) {
+  costar::os::keep_newlines();
   if (count < 3) {
     std::fprintf(stderr, "usage: %s BOARD ELF [LIMIT_MS [SLICE_NS]]\n", arguments[0]);
     return 2;

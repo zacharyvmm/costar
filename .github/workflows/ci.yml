@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  # Linux on x86_64, with everything: Zephyr, gRPC, the Python
+  # Linux on x86_64 and arm64, with everything: Zephyr, gRPC, the Python
   # client, twister and the release tarball.
   build-and-test:
     strategy:
@@ -14,6 +14,7 @@ jobs:
       matrix:
         include:
           - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
     name: build-and-test (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     steps:
@@ -105,6 +106,7 @@ jobs:
       matrix:
         include:
           - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
     name: action (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     steps:
@@ -158,6 +160,98 @@ jobs:
         run: |
           echo "::error::the failing scenario passed, or left no artifacts"
           exit 1
+
+  # The engine, the command, FreeRTOS, ThreadX and bare-metal images, and target
+  # binaries on their boards, with Apple's Clang, on arm64 and x86_64: the same
+  # goldens, vectors and hashes as on Linux.  Boost.Context is fetched; there is
+  # no gRPC, and no Zephyr images or QEMU guests (they need Linux).
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm64, runner: macos-15}
+          - {arch: x86_64, runner: macos-15-intel}
+    name: macos (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install build tools
+        run: brew list ninja >/dev/null 2>&1 || brew install ninja
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_DISABLE_FIND_PACKAGE_Boost=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j "$(sysctl -n hw.ncpu)" --output-junit junit.xml
+
+      - name: Upload the test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-macos-${{ matrix.arch }}
+          path: build/junit.xml
+
+      - name: Upload failing scenarios
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scenario-artifacts-macos-${{ matrix.arch }}
+          path: build/scenario-artifacts
+          if-no-files-found: ignore
+
+  # The same on Windows, with MSYS2's Clang (MinGW-w64).
+  windows:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_DISABLE_FIND_PACKAGE_Boost=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j "$(nproc)" --output-junit junit.xml
+
+      - name: Upload the test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-windows
+          path: build/junit.xml
+
+      - name: Upload failing scenarios
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scenario-artifacts-windows
+          path: build/scenario-artifacts
+          if-no-files-found: ignore
 
   # Everything built as 32-bit x86, so firmware runs with an MCU's ILP32 data
   # model (Zephyr images on board native_sim).  Boost.Context is fetched and
@@ -231,7 +325,14 @@ jobs:
   # Machines that QEMU emulates, which the other jobs skip: Ubuntu 24.04's QEMU
   # is too old.
   qemu:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    name: qemu (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     container: ubuntu:26.04
     steps:
       - name: Install build tools and QEMU

@@ -35,7 +35,7 @@ one.
 | STM32F4 boards at register level, for target binaries (§16) | implemented (F401, F405/F407, F411, F429, F446) |
 | nRF52 boards at register level (§18), and radio between machines (§6) | implemented (nRF52840, nRF52832; Bluetooth LE, IEEE 802.15.4) |
 | 32-bit (ILP32) builds of engine and images | implemented |
-| Hosts other than Linux: macOS and Windows | the engine, the command, and FreeRTOS, ThreadX and bare-metal images build; tested only as §13 says |
+| Hosts other than Linux: macOS and Windows | implemented, but for Zephyr images and QEMU guests; tested only as §13 says |
 | Releases: install tarball, container image, GitHub Action, dev container | implemented (Ubuntu 24.04; x86_64, and arm64 except the container image) |
 
 ## 1. The core idea: costar is a virtual CPU
@@ -71,7 +71,7 @@ is made for it (`World::add_machine(MakeCpu)`), as any other kind would be:
 | Runs | at the world's instants | ahead of the world, to a horizon (§8) | as target binaries |
 | Devices | the scenario's (`devices = [...]`) | the board's peripherals that face outside | the scenario's, each one of QEMU's |
 | Snapshots | no (sessions replay) | yes | no (sessions replay) |
-| Variables by symbol | yes, on Linux hosts | yes, and by address | no |
+| Variables by symbol | yes | yes, and by address | no |
 | Stopping at a symbol | no (use GDB) | yes | no |
 | Stack checks, stall limit, CPU speed | yes | no: an error in a scenario | no: an error in a scenario |
 
@@ -1549,7 +1549,8 @@ src/costar/                         the engine (namespace costar)
   cpu.hpp     what runs firmware: the interface of every kind (§1)
   fiber_cpu.* images built for the host: threads, IRQ lines, timers, interrupt delivery
   irq.hpp     sets of IRQ lines, and their timers
-  image_symbols.*  the variables of a loaded image, by name
+  image_symbols.*, image_symbols_<os>.cpp  the variables of a loaded image, by name; reading the
+              system's format (ELF, Mach-O, PE) for them, with object_file.hpp
   devices.*   Channel, Registers, Memory
   wires.*     links and buses: latency, speed, shared medium, faults
   radio.*     the air between radios: transmissions, collisions, loss
@@ -1588,7 +1589,7 @@ src/costar/                         the engine (namespace costar)
               joins them, radio.cpp is on the air (§18)
     stm32/    the STM32 peripherals, one file each, on model.* (registers, clock
               gate, warnings); rcc.* hands out clocks, resets and shared interrupts
-    gdb.*, history.*, debug_target.hpp      GDB server, going back in time
+    gdb.*, gdb_server.cpp, history.*, debug_target.hpp   GDB's protocol, over TCP, and going back in time
     coverage.*, line_table.*                coverage and traces of a binary
   world_debug.*   GDB on one machine of a world
   debug_types.*   the types of a firmware's variables, from its DWARF
@@ -1607,6 +1608,7 @@ apps/costar-grpc/                   the costar-grpc server
   trace.*     records, formatting (text, JSON lines, Perfetto), filters
   diff.*      unified diffs of golden traces
   time.hpp    Time (ns), kNever
+  uint128.hpp 128-bit integers, on 32-bit hosts too
 cmake/CostarFirmware.cmake          costar_add_{freertos,threadx,bare,zephyr}_image()
 cmake/CostarImage.cmake             what they share: options, sources, linking as an image
 cmake/CostarThreadX.cmake           where ThreadX's source comes from
@@ -1977,9 +1979,13 @@ In costar_legacy:
   | | Linux | macOS | Windows |
   |---|---|---|---|
   | Processors | x86_64, i686, arm64 | arm64, x86_64 | x86_64 |
-  | Compilers | GCC, Clang | Apple's Clang | MinGW-w64 (Clang) |
+  | Compilers | GCC, Clang | Apple's Clang | MinGW-w64 (Clang), with the same C runtime (UCRT) for costar and its images |
   | FreeRTOS, ThreadX and bare-metal images | yes | yes | yes |
   | Zephyr images | yes | no: native_sim needs Linux | no |
+  | Target binaries on boards (§15, §16), and their GDB server | yes | yes | yes |
+  | Machines that QEMU emulates (§17) | x86_64, arm64 | no: an error says so | no: an error says so |
+  | Variables of host images by name | yes | yes | with the COFF symbol table that MinGW-w64 writes (not with `-s` or a PDB) |
+  | Going back in a session with host images (§10) | from keyframes (`fork()`) | by replaying | by replaying |
   | `INSTRUMENT` | yes | yes | yes |
   | `YIELD_ON_VOLATILE` | yes | with LLVM's Clang, not Apple's | no |
   | UDP and TCP bridges, `--console` | yes | yes | yes |
@@ -1987,19 +1993,46 @@ In costar_legacy:
   | TAP bridges | yes | no | no |
   | `tools/gdb/costar.py` | x86_64 | no | no |
 
-  How far each is tested:
+  **The same results on every host.** Traces, goldens, saved states and hashes
+  don't depend on the system or the processor costar runs on:
+  - The engine's and the images' code is compiled with `-ffp-contract=off`
+    (`costar_same_arithmetic_everywhere()`): compilers for arm64 otherwise fuse a
+    multiplication with the addition behind it, which rounds differently.
+  - Times in scenarios become nanoseconds with integers. A `long double` has 64
+    bits of precision on x86_64, 113 on arm64 Linux and 53 on Apple's arm64.
+  - The cores do multiply-add with integers on Windows, as MinGW-w64's `fma()`
+    is often wrong by a last place (`target/host_fma.hpp`).
+  - Generated numbers come from code of costar's own, not from the C++
+    library's distributions, and nothing is printed in a hash table's order.
+  - Files that are compared are read and written as bytes, and git keeps them
+    with `\n` on Windows (`.gitattributes`).
+
+  What still differs is in the firmware of images built for the host: the sizes
+  of its types (`long` has 4 bytes on Windows, and plain `char` is unsigned on
+  arm64 Linux), the last digits of the host's `sin()`, `exp()` and the like, and
+  how many basic blocks `INSTRUMENT` counts, which is up to the compiler.
+  Target binaries have none of these.
+
+  How far each is tested. **Nothing has run on a Mac, on Windows or on an arm64
+  processor yet**: CI's jobs for them will be the first to.
   - Linux on x86_64: everything, in CI and by hand.
-  - Linux on arm64: a cross build passes the test suite under qemu-user,
-    except the test of `--console` on a terminal (qemu-user lacks the ioctl
-    that costar needs there, `TIOCGDEV`) and `cli_isolation`'s step under
-    GDB. CI has a job for an arm64 runner, which hasn't run yet.
-  - Windows: a zig (Clang, MinGW-w64) cross build passes the scenarios, with
-    the same golden traces, and the unit tests under Wine. Nothing has run
-    on Windows itself yet, and typing at a `--console` hasn't been tried. CI
-    has a job for it.
-  - macOS: everything compiles and links for both processors with zig, and
-    LLVM's linker accepts the images. **Nothing has run on a Mac yet.** CI's
-    macOS jobs will be the first to do so.
+  - Linux on arm64: a cross build (GCC 15) passes the test suite under qemu-user,
+    the target cores' and boards' tests included. The registers, memory and traces
+    of the test binaries, and the traces of scenarios, are byte for byte those of
+    x86_64. qemu-user can't run the test of `--console` on a terminal (it lacks
+    `TIOCGDEV`), `cli_isolation`'s step under GDB, or the tests of sessions in
+    processes of their own (it has threads itself). QEMU guests weren't tried
+    there: their plugin compiles and links.
+  - Windows: a zig (Clang, MinGW-w64) cross build passes the tests under Wine,
+    with the same golden traces and the same registers, memory and traces.
+    Variables of host images were tested with images from MinGW-w64's GCC, as zig
+    writes no COFF symbol table. Typing at a `--console` hasn't been tried, nor
+    has piping text to one, which Wine can't do.
+  - macOS: everything compiles and links for both processors with zig, and compiles
+    with the headers of LLVM 19's C++ library, about as old as Xcode 16's. The
+    reader of variables found those in images for both processors, on Linux.
+  - Linux on i686: CI's `build-32bit` job. By hand, only that the RISC-V core
+    compiles.
 
   Notes on Windows:
   - `--console` reads a console, a file or a Windows pipe. A pipe that can't
@@ -2475,7 +2508,8 @@ These are Renode's models as they come.
 
 Linux and QNX need a processor with an MMU, which neither images built for the
 host nor costar's own cores (§15) have. A machine with a `[machine.qemu]` table
-runs in a QEMU process of its own, on Linux hosts. Its devices are costar
+runs in a QEMU process of its own, on Linux hosts (x86_64 and arm64); elsewhere
+such a scenario ends with an error that says so. Its devices are costar
 devices: they have wires, inputs, bridges, expectations and trace records like
 any other machine's, and it works beside machines of the other kinds. Nothing
 in costar knows which operating system the guest runs.
@@ -2613,6 +2647,12 @@ Ubuntu and Fedora build it: only then does the program export the functions the
 plugin calls. The plugin says which is missing. It was tested with 10.2.1. It is
 found next to the `costar` program, in `lib/costar` of its installation, or at
 `$COSTAR_QEMU_PLUGIN`.
+
+It needs a Linux host. costar hands QEMU the plugin and in-memory files as
+descriptors (`LD_PRELOAD`, `/proc/self/fd`, `memfd_create()`), and
+`PR_SET_PDEATHSIG` ends a guest with costar. macOS has other ways to do these,
+but nobody could try them, so it has the error rather than untested code.
+Windows also has no `fork()`.
 
 The plugin calls QEMU's internal functions, so that one file is under QEMU's
 licence, GPL-2.0-or-later. costar neither links nor includes it: the two are

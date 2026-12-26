@@ -361,7 +361,7 @@ TEST_CASE("a client stops a target binary at a symbol, and reads and writes its 
       .types = &toy::types()};
   Fixture f({}, boards);
   const std::string scenario = "[[machine]]\nname = \"m\"\nboard = \"toy\"\nimage = \"" +
-                               toy::counter().write("grpc").string() + "\"";
+                               toy::counter().write("grpc").generic_string() + "\"";
   const uint64_t session = f.create_from(scenario, "toy.toml").session();
   v1::SessionStatus status;
   std::string data;

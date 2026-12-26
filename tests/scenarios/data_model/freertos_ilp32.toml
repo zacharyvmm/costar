@@ -1,6 +1,6 @@
 # The data model of a FreeRTOS image (firmware/data_model) in
 # a 32-bit build (cmake/toolchains/linux-i686.cmake): ILP32, as on Cortex-M.
-# Registered only in 32-bit builds; freertos_lp64.toml is the other one.
+# Registered only in 32-bit builds; freertos_lp64.toml and freertos_llp64.toml are the others.
 name = "freertos-data-model-ilp32"
 
 [[machine]]

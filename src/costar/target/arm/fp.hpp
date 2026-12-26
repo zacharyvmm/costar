@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "costar/target/arm/decode.hpp"
+#include "costar/target/host_fma.hpp"
 
 namespace costar::target::arm::fp {
 
@@ -182,7 +183,8 @@ F sqrt(F a, uint32_t& fpscr) {
 template <class F>
 F muladd(F addend, F a, F b, uint32_t& fpscr) {
   using H = typename Host<F>::Type;
-  if (quick(fpscr) && (fpscr & kInexact) != 0 && is_normal(a) && is_normal(b) && is_normal_or_zero(addend)) {
+  if (kHostFma && quick(fpscr) && (fpscr & kInexact) != 0 && is_normal(a) && is_normal(b) &&
+      is_normal_or_zero(addend)) {
     const F result = std::bit_cast<F>(std::fma(std::bit_cast<H>(a), std::bit_cast<H>(b), std::bit_cast<H>(addend)));
     if (above_lowest(result)) return result;
   }

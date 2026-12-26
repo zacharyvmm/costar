@@ -95,6 +95,22 @@ TEST_CASE("a scenario file describes machines, wires and timed inputs") {
   CHECK(s.inputs[2].data == Frame{'h', 'i'});
 }
 
+TEST_CASE("times are to the nearest nanosecond, on every host") {
+  const auto duration = [](const std::string& value) { return parse("duration" + value + "\n[[machine]]\nname = \"a\"").duration; };
+  // As doubles, these are a little less than half a nanosecond over; a product rounded to a double isn't.
+  CHECK(duration("_ms = 5e-7") == 0);
+  CHECK(duration("_ms = 5.5e-6") == 5);
+  CHECK(duration("_ms = 1.9999995") == 1'999'999);
+  CHECK(duration("_ms = 1.0000005") == 1'000'001);
+  CHECK(duration("_ms = 0.1") == 100'000);
+  CHECK(duration("_us = 0.5") == 500);
+  CHECK(duration("_us = 0.0005") == 1);
+  CHECK(duration("_us = 0.0625") == 63);  // exactly halfway: up
+  CHECK(duration("_us = 3408924902464435.5") == 3'408'924'902'464'435'500);
+  CHECK(duration("_ms = 18446744073709") == 18'446'744'073'709'000'000u);
+  CHECK(duration("_ms = 3e-308") == 0);
+}
+
 TEST_CASE("scenario errors name the file and the problem") {
   CHECK_THROWS_WITH(parse("[[wire]]\nendpoints = [\"x.uart\", \"y.uart\"]"),
                     doctest::Contains("test.toml: wire 1: no machine named 'x'"));

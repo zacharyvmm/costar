@@ -36,6 +36,13 @@ SocketHandle set_up(SocketHandle socket) {
   return kNoSocket;
 }
 
+timeval time_limit(int wait_ms) {
+  timeval limit{};
+  limit.tv_sec = wait_ms / 1000;
+  limit.tv_usec = wait_ms % 1000 * 1000;
+  return limit;
+}
+
 HANDLE handle_of(int fd) { return reinterpret_cast<HANDLE>(_get_osfhandle(fd)); }
 
 // The keys typed so far, as UTF-8.  A console's handle says it is ready for
@@ -100,14 +107,22 @@ bool would_block(int error) { return error == WSAEWOULDBLOCK || error == WSAEINP
 void fail(const std::string& what, int error) { throw std::system_error(error, std::system_category(), what); }
 
 // select(), as WSAPoll() doesn't report a failed connection on older systems.
-bool writable(SocketHandle socket) {
+bool writable(SocketHandle socket, int wait_ms) {
   fd_set can_write, failed;
   FD_ZERO(&can_write);
   FD_ZERO(&failed);
   FD_SET(socket, &can_write);
   FD_SET(socket, &failed);
-  const timeval now{0, 0};
-  return ::select(0, nullptr, &can_write, &failed, &now) > 0;
+  const timeval limit = time_limit(wait_ms);
+  return ::select(0, nullptr, &can_write, &failed, wait_ms < 0 ? nullptr : &limit) > 0;
+}
+
+bool readable(SocketHandle socket, int wait_ms) {
+  fd_set can_read;
+  FD_ZERO(&can_read);
+  FD_SET(socket, &can_read);
+  const timeval limit = time_limit(wait_ms);
+  return ::select(0, &can_read, nullptr, nullptr, wait_ms < 0 ? nullptr : &limit) > 0;
 }
 
 ReadResult read_available(int fd, size_t most) {
