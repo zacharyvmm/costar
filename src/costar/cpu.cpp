@@ -10,6 +10,7 @@
 #include <boost/context/protected_fixedsize_stack.hpp>
 
 #include "costar/debug.hpp"
+#include "costar/os.hpp"
 
 #if defined(__SANITIZE_ADDRESS__)
 #define COSTAR_ASAN 1
@@ -19,7 +20,6 @@
 #endif
 #endif
 #ifdef COSTAR_ASAN
-#include <pthread.h>
 #include <sanitizer/asan_interface.h>
 #include <sanitizer/common_interface_defs.h>
 #endif
@@ -452,12 +452,9 @@ void Cpu::retire([[maybe_unused]] costar_thread thread) {
     retirer_stack_ = running_->bottom();
     retirer_stack_size_ = running_->stack.size;
   } else {  // whichever host thread this is
-    pthread_attr_t attr;
-    void* bottom = nullptr;
-    if (pthread_getattr_np(pthread_self(), &attr) != 0) std::abort();
-    pthread_attr_getstack(&attr, &bottom, &retirer_stack_size_);
-    pthread_attr_destroy(&attr);
-    retirer_stack_ = bottom;
+    const std::span<const char> stack = os::thread_stack();
+    retirer_stack_ = stack.data();
+    retirer_stack_size_ = stack.size();
   }
   void* fake_stack = nullptr;
   start_switch(&fake_stack, thread->bottom(), thread->stack.size);

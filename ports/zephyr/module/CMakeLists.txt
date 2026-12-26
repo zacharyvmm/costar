@@ -38,6 +38,7 @@ endif()
 
 # costar_add_zephyr_image(... INSTRUMENT | INSTRUMENT_KERNEL): basic blocks of
 # the application, and of the kernel, cost time (ports/common/busy_poll.c).
+# YIELD_ON_VOLATILE: the application's volatile and atomic loads do.
 # The kernel library is defined after modules, so its flag is added once the
 # Zephyr build's own directory is done.
 if(COSTAR_INSTRUMENT STREQUAL "app" OR COSTAR_INSTRUMENT STREQUAL "kernel")
@@ -45,8 +46,13 @@ if(COSTAR_INSTRUMENT STREQUAL "app" OR COSTAR_INSTRUMENT STREQUAL "kernel")
   if(COSTAR_INSTRUMENT STREQUAL "kernel")
     cmake_language(DEFER DIRECTORY ${ZEPHYR_BASE} CALL target_compile_options kernel PRIVATE -fsanitize-coverage=trace-pc)
   endif()
+elseif(COSTAR_INSTRUMENT STREQUAL "volatile")
+  include(${CMAKE_CURRENT_LIST_DIR}/../../../cmake/CostarYieldPlugin.cmake)
+  _costar_require_yield_plugin(app plugin)
+  _costar_yield_plugin_option(${plugin} option)
+  target_compile_options(app PRIVATE ${option})
 elseif(COSTAR_INSTRUMENT)
-  message(FATAL_ERROR "COSTAR_INSTRUMENT must be app or kernel, not '${COSTAR_INSTRUMENT}'")
+  message(FATAL_ERROR "COSTAR_INSTRUMENT must be app, kernel or volatile, not '${COSTAR_INSTRUMENT}'")
 endif()
 
 # The native_sim/native/64/costar board (boards/costar): zephyr/zephyr.exe

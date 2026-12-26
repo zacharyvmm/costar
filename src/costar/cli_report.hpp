@@ -44,6 +44,8 @@ GoldenCheck check_golden(const Scenario& scenario, const Trace& trace, bool full
 
 // Replace `file`'s content, all at once: a failure leaves it as it was.
 void write_file(const std::filesystem::path& file, const std::string& content);
+constexpr int kStandardOutput = 1;
+constexpr int kStandardError = 2;
 
 // Write all of `text` to `fd`, from any thread, without the C++ streams.
 void say(int fd, std::string_view text) noexcept;

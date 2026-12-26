@@ -1,0 +1,32 @@
+# Firmware without an RTOS (firmware/bare_superloop): main() sleeps between
+# interrupts.  A frame that arrives between ticks is echoed on arrival, one
+# that arrives with a tick is handled in the same pass of the loop, and the
+# button ends main(), whose value is the stop status.
+name = "bare-superloop"
+
+[[machine]]
+name = "mcu"
+image = "bare_superloop.so"
+devices = [
+  { name = "uart", kind = "channel", irq = 5 },
+  { name = "button", kind = "registers", irq = 6 },
+]
+
+[[input]]
+at_us = 1500
+target = "mcu.uart"
+deliver = "between"
+
+[[input]]
+at_ms = 3
+target = "mcu.uart"
+deliver = "with a tick"
+
+[[input]]
+at_us = 4200
+target = "mcu.button"
+register = 0
+value = 1
+
+[expect]
+trace = "bare_superloop.trace"

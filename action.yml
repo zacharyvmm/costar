@@ -5,8 +5,8 @@
 #   - run: cmake -S . -B build && cmake --build build && ctest --test-dir build
 #
 # After it, `costar` is on the PATH and find_package(costar) works
-# (CMAKE_PREFIX_PATH).  Releases are built on Ubuntu 24.04 for x86_64:
-# use runs-on: ubuntu-24.04.  See README.md, "Using costar in CI".
+# (CMAKE_PREFIX_PATH).  Releases are built on Ubuntu 24.04 for x86_64
+# and arm64: use runs-on: ubuntu-24.04 or ubuntu-24.04-arm.  See README.md, "Using costar in CI".
 name: costar
 description: Install costar (deterministic simulation of RTOS firmware) and run scenarios with it
 author: zacharyvmm

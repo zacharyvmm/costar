@@ -23,6 +23,12 @@
 
 #include "costar.h"
 
+#ifdef _WIN32 /* its headers have none of these; every image does (image_libc.c) */
+long random(void);
+long lrand48(void);
+char *initstate(unsigned int seed, char *state, size_t size);
+#endif
+
 #define US(us)        ((costar_time)(us) * 1000)
 
 #define SOFTWARE_IRQ  3

@@ -8,7 +8,11 @@ FetchContent_MakeAvailable(doctest)
 add_executable(costar_tests main.cpp cpu_test.cpp freertos_test.cpp devices_test.cpp host_test.cpp models_test.cpp scenario_test.cpp
   session_test.cpp trace_test.cpp wires_test.cpp)
 target_link_libraries(costar_tests PRIVATE costar doctest::doctest)
+if(NOT WIN32)
+  target_sources(costar_tests PRIVATE host_posix_test.cpp)
+endif()
 costar_instrument(costar_tests)
+costar_optimize_by_default(costar_tests)
 target_compile_definitions(costar_tests PRIVATE
   BARE_PROBE="$<TARGET_FILE:bare_probe>"
   PING_PONG_1="$<TARGET_FILE:freertos_ping_pong_1>"
@@ -58,6 +62,23 @@ set(image_dir $<TARGET_FILE_DIR:freertos_link_node>)
 set(artifacts ${PROJECT_BINARY_DIR}/scenario-artifacts)
 costar_add_scenario_tests(scenarios SCENARIOS scenarios IMAGES ${image_dir} ARTIFACTS ${artifacts})
 costar_add_scenario_tests(examples SCENARIOS ${PROJECT_SOURCE_DIR}/examples IMAGES ${image_dir})
+# YIELD_ON_VOLATILE's, where its compiler plugin was built; elsewhere, one skipped test.
+if(TARGET bare_flags)
+  costar_add_scenario_tests(yield SCENARIOS scenarios/yield/bare_flags.toml scenarios/yield/busy_loop.toml
+                            IMAGES ${image_dir} ARTIFACTS ${artifacts})
+else()
+  add_test(NAME yield COMMAND ${CMAKE_COMMAND} -E echo "SKIP: no headers to build the YIELD_ON_VOLATILE plugin")
+  set_tests_properties(yield PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+endif()
+if(TARGET zephyr_busy_loop_volatile)
+  costar_add_scenario_tests(yield SCENARIOS scenarios/yield/zephyr_busy_loop.toml IMAGES ${image_dir} LABELS zephyr
+                            ARTIFACTS ${artifacts})
+endif()
+# An image that asks for a plugin its compiler can't have says what to do.
+add_test(NAME yield_plugin_missing
+  COMMAND ${CMAKE_COMMAND} -DSOURCE=${PROJECT_SOURCE_DIR} -DDIR=${CMAKE_CURRENT_BINARY_DIR}/yield_plugin_missing
+          "-DGENERATOR=${CMAKE_GENERATOR}" -DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM} -DCOMPILER=${CMAKE_C_COMPILER}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/yield_plugin_missing.cmake)
 # And all of them through one costar test.
 add_test(NAME scenario_directory
   COMMAND costar-cli test ${CMAKE_CURRENT_SOURCE_DIR}/scenarios --images ${image_dir} -j 4 --timeout-s 60)
@@ -99,6 +120,10 @@ set_tests_properties(cli_run_timeout cli_test_timeout PROPERTIES TIMEOUT 30)
 add_test(NAME cli_stack_overflow
   COMMAND ${CMAKE_COMMAND} "-DCOMMAND=$<TARGET_FILE:costar-cli>;run;${CMAKE_CURRENT_SOURCE_DIR}/cli/stack_overflow.toml;--images;${image_dir};--stacks"
           "-DMESSAGE=costar: machine parser, thread 'parser': [0-9]+ bytes of stack used, 10240 allowed [(]1024 declared[)]\n.*costar: machine parser: thread 'parser' overran its stack at 0 ns: it used [0-9]+ bytes, more than the 10240 allowed for its 1024-byte stack"
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/expect_failure.cmake)
+add_test(NAME cli_threadx_stack_overflow
+  COMMAND ${CMAKE_COMMAND} "-DCOMMAND=$<TARGET_FILE:costar-cli>;run;${CMAKE_CURRENT_SOURCE_DIR}/cli/threadx_stack_overflow.toml;--images;${image_dir}"
+          "-DMESSAGE=costar: machine mcu: thread 'parser' overran its stack at 0 ns: it used [0-9]+ bytes, more than the 10240 allowed for its 1024-byte stack"
           -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/expect_failure.cmake)
 # Through costar_add_scenario_tests, a stall, a hang and a stack overrun are failed tests.
 costar_add_scenario_tests(cli SCENARIOS cli/heap_api.toml IMAGES ${image_dir})
@@ -270,7 +295,7 @@ if(TARGET zephyr_shell)
   set_tests_properties(cli_console_zephyr_shell PROPERTIES LABELS zephyr)
 endif()
 find_package(Python3 COMPONENTS Interpreter QUIET)
-if(Python3_Interpreter_FOUND)
+if(Python3_Interpreter_FOUND AND NOT WIN32)  # Python has no pseudo-terminals there
   add_test(NAME cli_console_terminal
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cli/console_test.py $<TARGET_FILE:costar-cli>
             ${CMAKE_CURRENT_SOURCE_DIR}/cli/console_echo.toml ${image_dir})
@@ -295,16 +320,17 @@ add_test(NAME cli_break_on_bad_spec
 set_tests_properties(cli_break_on_bad_spec PROPERTIES WILL_FAIL TRUE)
 # Under GDB, with tools/gdb/costar.py: the break stops in the firmware, and
 # the extension lists machines and RTOS threads and shows suspended threads'
-# stacks.  It reads x86_64 contexts only, so not in a 32-bit build.  In an
+# stacks.  It reads x86_64 Linux contexts only, so not in other builds.  In an
 # optimized build (releases), costar_trace and nct_swap_threads can be inlined
 # into their callers, so either frame is accepted.
-if(COSTAR_GDB AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+if(COSTAR_GDB AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" AND
+   CMAKE_SIZEOF_VOID_P EQUAL 8)
   set(gdb_run ${CMAKE_COMMAND} -DGDB=${COSTAR_GDB} -DEXTENSION=${PROJECT_SOURCE_DIR}/tools/gdb/costar.py)
   set(ping_pong "$<TARGET_FILE:costar-cli>;run;${CMAKE_CURRENT_SOURCE_DIR}/cli/ping_pong_firmware.toml;--images;${image_dir}")
   add_test(NAME gdb_break_on
     COMMAND ${gdb_run} -DSCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/cli/gdb_break_on.gdb
             "-DCOMMAND=${ping_pong};--break-on;board:received=2"
-            "-DEXPECT=costar: break on 1000000 m0 received 2\n;SIGTRAP;#[0-9]+ +0x[0-9a-f]+ in (costar_trace \\(|costar::Machine::trace\\();#[0-9]+ +0x[0-9a-f]+ in prvReceiver \\(;\\* board +m0 +1000000 ns +cpu awake +5 threads;running here +receiver +FreeRTOS task prvReceiver\n;suspended +sender +FreeRTOS task prvSender +in [^\n]*xQueueGenericSend;suspended +IDLE +FreeRTOS task prvIdleTask;in xQueueGenericSend \\(.*in prvSender \\(;exited normally"
+            "-DEXPECT=costar: break on 1000000 m0 received 2\n;SIGTRAP;#[0-9]+ +(0x[0-9a-f]+ in )?(costar_trace \\(|costar::Machine::trace ?\\();#[0-9]+ +0x[0-9a-f]+ in prvReceiver \\(;\\* board +m0 +1000000 ns +cpu awake +5 threads;running here +receiver +FreeRTOS task prvReceiver\n;suspended +sender +FreeRTOS task prvSender +in [^\n]*xQueueGenericSend;suspended +IDLE +FreeRTOS task prvIdleTask;in xQueueGenericSend \\(.*in prvSender \\(;exited normally"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/gdb.cmake)
   add_test(NAME gdb_break_at
     COMMAND ${gdb_run} -DSCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/cli/gdb_break_at.gdb

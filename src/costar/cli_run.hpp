@@ -57,9 +57,6 @@ struct Run {
 // listed for debuggers (DebugEntry).
 Run run_scenario(const Scenario& scenario, const PlantFactories& plants, const RunSettings& settings);
 
-// Put back a terminal that a console run put in raw mode.  Async-signal-safe.
-void restore_terminal() noexcept;
-
 // Ends the process when a scenario runs longer than its wall-clock budget.
 // Firmware in a busy loop that makes no costar calls never gives control
 // back, so only another thread can notice.  `expire` runs with the

@@ -15,6 +15,7 @@ target_link_libraries(costar_target_tests PRIVATE costar doctest::doctest)
 target_compile_definitions(costar_target_tests PRIVATE COSTAR_TARGET_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}")
 set_source_files_properties(riscv_arithmetic_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-frounding-math")
 costar_instrument(costar_target_tests)
+costar_optimize_by_default(costar_target_tests)  # its copies of inline functions may be the engine's too
 add_test(NAME costar_target_tests COMMAND costar_target_tests)
 set_tests_properties(costar_target_tests PROPERTIES TIMEOUT 300)
 

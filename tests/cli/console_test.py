@@ -36,12 +36,21 @@ def read_until(fd, expected, timeout=5.0):
     return data
 
 
+def settings(terminal):
+    """The terminal's settings, but for PENDIN: macOS sets that by itself when a
+    terminal leaves raw mode, until somebody reads from it."""
+    found = termios.tcgetattr(terminal)
+    if sys.platform == "darwin":
+        found[3] &= ~0x20000000
+    return found
+
+
 def start(stdout=None):
     """A console run on a new terminal (standard output too, unless given),
     once the terminal is in raw mode: (master, terminal, its settings
     before, process)."""
     master, terminal = pty.openpty()
-    before = termios.tcgetattr(terminal)
+    before = settings(terminal)
     process = subprocess.Popen(
         [costar, "run", scenario, "--images", images, "--console", "echo.uart"],
         stdin=terminal, stdout=terminal if stdout is None else stdout, stderr=subprocess.PIPE)
@@ -61,7 +70,7 @@ def finish(master, terminal, before, process):
         process.kill()
         raise AssertionError("the run did not end")
     assert status == 0, f"exit status {status}: {process.stderr.read()!r}"
-    assert termios.tcgetattr(terminal) == before, "the terminal was not put back"
+    assert settings(terminal) == before, "the terminal was not put back"
     os.close(master)
     os.close(terminal)
 
@@ -93,7 +102,16 @@ def output_blocked():
     """Standard output is a full pipe nobody reads: a signal still ends the
     run, at once, and the terminal is put back."""
     read, write = os.pipe()
-    fcntl.fcntl(write, fcntl.F_SETPIPE_SZ, 4096)  # a page: it fills quickly
+    if hasattr(fcntl, "F_SETPIPE_SZ"):
+        fcntl.fcntl(write, fcntl.F_SETPIPE_SZ, 4096)  # a page: it fills quickly
+    else:  # macOS: full from the start
+        os.set_blocking(write, False)
+        try:
+            while True:
+                os.write(write, b"." * 512)
+        except BlockingIOError:
+            pass
+        os.set_blocking(write, True)
     master, terminal, before, process = start(stdout=write)
     os.close(write)
     os.set_blocking(master, False)
@@ -119,7 +137,7 @@ def terminal_not_reopenable():
     if os.geteuid() == 0:
         return  # permissions don't stop root
     master, terminal = pty.openpty()
-    before = termios.tcgetattr(terminal)
+    before = settings(terminal)
     os.chmod(os.ttyname(terminal), 0)
     process = subprocess.Popen(
         [costar, "run", scenario, "--images", images, "--console", "echo.uart"],
@@ -131,7 +149,7 @@ def terminal_not_reopenable():
         raise AssertionError("the run did not end")
     error = process.stderr.read()
     assert status == 1 and b"can't open the console's terminal again" in error, (status, error)
-    assert termios.tcgetattr(terminal) == before, "the terminal was not put back"
+    assert settings(terminal) == before, "the terminal was not put back"
     os.close(master)
     os.close(terminal)
 
@@ -142,7 +160,7 @@ def other_controlling_terminal():
     error, and A is left as it was."""
     master_a, terminal_a = pty.openpty()
     master_b, terminal_b = pty.openpty()
-    before = termios.tcgetattr(terminal_a)
+    before = settings(terminal_a)
     path_a, path_b = os.ttyname(terminal_a), os.ttyname(terminal_b)
 
     def switch_terminals():
@@ -166,7 +184,7 @@ def other_controlling_terminal():
         raise AssertionError("the run did not end")
     error = process.stderr.read()
     assert status == 1 and b"can't open the console's terminal again" in error, (status, error)
-    assert termios.tcgetattr(terminal_a) == before, "terminal A was not put back"
+    assert settings(terminal_a) == before, "terminal A was not put back"
     for fd in (master_a, terminal_a, master_b, terminal_b):
         os.close(fd)
 
@@ -201,6 +219,7 @@ console(lambda master, process: process.send_signal(signal.SIGTERM))
 output_reader_gone()
 output_blocked()
 terminal_not_reopenable()
-other_controlling_terminal()
+if sys.platform != "darwin":  # there an open /dev/tty is whichever terminal controls the session now
+    other_controlling_terminal()
 pty_bridge()
 print("ok")

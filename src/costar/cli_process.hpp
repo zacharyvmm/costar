@@ -24,15 +24,17 @@ struct WorkResult {
   double seconds = 0;
 };
 
-// Runs pieces of work side by side, each in a process of its own (fork()).
+// Runs pieces of work side by side, each in a process of its own.  Where a
+// process can be split in two, that is a fork() of this one.  On Windows it is
+// this program started again with the same arguments, which finds in
+// given_work() which piece it is there for, and does it with do_given_work().
 class ProcessPool {
  public:
   using Work = std::function<void(const std::function<void(std::string_view)>& send)>;
 
   // Without `isolated`, work runs in this process, during start(): for a
-  // debugger, which would not follow it into another, and for hosts where a
-  // process can't be split in two.
-  explicit ProcessPool(bool isolated) : isolated_(isolated) {}
+  // debugger, which would not follow it into another.
+  explicit ProcessPool(bool isolated);
   ~ProcessPool();
   ProcessPool(const ProcessPool&) = delete;
   ProcessPool& operator=(const ProcessPool&) = delete;
@@ -45,27 +47,16 @@ class ProcessPool {
   // The next to finish.
   WorkResult wait();
 
+  // The piece that this process was started for, if it was.
+  static std::optional<size_t> given_work();
+  // Do it, and end this process.
+  [[noreturn]] static void do_given_work(const Work& work);
+
  private:
-  using Clock = std::chrono::steady_clock;
-
-  struct Pipe {
-    int fd = -1;  // the end this process reads; -1 once everything is read
-    std::string text = {};
-  };
-  struct Child {
-    size_t id;
-    int pid;
-    Pipe report, out, err;
-    Clock::time_point started;
-    std::optional<Clock::time_point> deadline;
-    bool overdue = false;  // killed at its deadline
-  };
-
-  [[noreturn]] void run_child(const Work& work, int report, int out, int err);
-  WorkResult finish(Child& child, int status);
+  struct Child;
 
   bool isolated_;
-  std::vector<Child> running_;
+  std::vector<std::unique_ptr<Child>> running_;
   std::vector<WorkResult> finished_;
 };
 

@@ -100,15 +100,54 @@ std::string crashed_with(int signal) {
   return "crashed with " + name + " (" + strsignal(signal) + ")";
 }
 
+using Clock = std::chrono::steady_clock;
+
+struct Pipe {
+  int fd = -1;  // the end this process reads; -1 once everything is read
+  std::string text = {};
+};
+
+[[noreturn]] void run_child(const ProcessPool::Work& work, int report, int out, int err) {
+  dup2(out, STDOUT_FILENO);
+  dup2(err, STDERR_FILENO);
+  close(out);
+  close(err);
+  int status = 0;
+  try {
+    work([report](std::string_view text) { write_all(report, text); });
+  } catch (const std::exception& error) {
+    std::cerr << "costar: " << error.what() << '\n';
+    status = 1;
+  }
+  // The ordinary way out: coverage counts are written, leaks are found.
+  std::exit(status);
+}
+
 }  // namespace
 
+struct ProcessPool::Child {
+  size_t id;
+  int pid;
+  Pipe report, out, err;
+  Clock::time_point started;
+  std::optional<Clock::time_point> deadline;
+  bool overdue = false;  // killed at its deadline
+
+  WorkResult finish(int status);
+};
+
+ProcessPool::ProcessPool(bool isolated) : isolated_(isolated) {}
+
 ProcessPool::~ProcessPool() {
-  for (Child& child : running_) {
-    kill(child.pid, SIGKILL);
-    finish(child, 0);
-    waitpid(child.pid, nullptr, 0);
+  for (const std::unique_ptr<Child>& child : running_) {
+    kill(child->pid, SIGKILL);
+    child->finish(0);
+    waitpid(child->pid, nullptr, 0);
   }
 }
+
+std::optional<size_t> ProcessPool::given_work() { return std::nullopt; }  // fork()ed ones have theirs
+void ProcessPool::do_given_work(const Work&) { throw std::logic_error("this process was given no work"); }
 
 void ProcessPool::start(size_t id, std::optional<std::chrono::milliseconds> limit, const Work& work) {
   const Clock::time_point started = Clock::now();
@@ -135,35 +174,19 @@ void ProcessPool::start(size_t id, std::optional<std::chrono::milliseconds> limi
     static_cast<void>(parent);
 #endif
     for (const Ends& ends : {report, out, err}) close(ends.read);
-    for (const Child& other : running_) {
-      for (const int fd : {other.report.fd, other.out.fd, other.err.fd}) {
+    for (const std::unique_ptr<Child>& other : running_) {
+      for (const int fd : {other->report.fd, other->out.fd, other->err.fd}) {
         if (fd >= 0) close(fd);
       }
     }
+    running_.clear();
     run_child(work, report.write, out.write, err.write);
   }
   for (const Ends& ends : {report, out, err}) close(ends.write);
-  Child child{.id = id, .pid = pid, .report = {report.read}, .out = {out.read}, .err = {err.read},
-              .started = started, .deadline = {}};
-  if (limit) child.deadline = started + *limit;
+  auto child = std::make_unique<Child>(Child{.id = id, .pid = pid, .report = {report.read}, .out = {out.read},
+                                             .err = {err.read}, .started = started, .deadline = {}});
+  if (limit) child->deadline = started + *limit;
   running_.push_back(std::move(child));
-}
-
-void ProcessPool::run_child(const Work& work, int report, int out, int err) {
-  dup2(out, STDOUT_FILENO);
-  dup2(err, STDERR_FILENO);
-  close(out);
-  close(err);
-  running_.clear();
-  int status = 0;
-  try {
-    work([report](std::string_view text) { write_all(report, text); });
-  } catch (const std::exception& error) {
-    std::cerr << "costar: " << error.what() << '\n';
-    status = 1;
-  }
-  // The ordinary way out: coverage counts are written, leaks are found.
-  std::exit(status);
 }
 
 WorkResult ProcessPool::wait() {
@@ -178,9 +201,9 @@ WorkResult ProcessPool::wait() {
     std::vector<pollfd> fds;
     std::vector<Pipe*> pipes;
     bool ending = false;  // a child has closed its pipes, and is about to be gone
-    for (Child& child : running_) {
-      ending = ending || (child.report.fd < 0 && child.out.fd < 0 && child.err.fd < 0);
-      for (Pipe* pipe : {&child.report, &child.out, &child.err}) {
+    for (const std::unique_ptr<Child>& child : running_) {
+      ending = ending || (child->report.fd < 0 && child->out.fd < 0 && child->err.fd < 0);
+      for (Pipe* pipe : {&child->report, &child->out, &child->err}) {
         if (pipe->fd < 0) continue;
         fds.push_back({pipe->fd, POLLIN, 0});
         pipes.push_back(pipe);
@@ -194,7 +217,7 @@ WorkResult ProcessPool::wait() {
       if (fds[i].revents != 0) read_some(pipes[i]->fd, pipes[i]->text);
     }
     for (size_t i = 0; i < running_.size();) {
-      Child& child = running_[i];
+      Child& child = *running_[i];
       if (child.deadline && !child.overdue && Clock::now() >= *child.deadline) {
         child.overdue = true;
         kill(child.pid, SIGKILL);
@@ -204,21 +227,21 @@ WorkResult ProcessPool::wait() {
         ++i;
         continue;
       }
-      finished_.push_back(finish(child, status));
+      finished_.push_back(child.finish(status));
       running_.erase(running_.begin() + static_cast<std::ptrdiff_t>(i));
     }
   }
 }
 
-WorkResult ProcessPool::finish(Child& child, int status) {
-  for (Pipe* pipe : {&child.report, &child.out, &child.err}) drain(pipe->fd, pipe->text);
-  WorkResult result{.id = child.id,
-                    .report = std::move(child.report.text),
-                    .out = std::move(child.out.text),
-                    .err = std::move(child.err.text),
+WorkResult ProcessPool::Child::finish(int status) {
+  for (Pipe* pipe : {&report, &out, &err}) drain(pipe->fd, pipe->text);
+  WorkResult result{.id = id,
+                    .report = std::move(report.text),
+                    .out = std::move(out.text),
+                    .err = std::move(err.text),
                     .ended = {},
-                    .seconds = std::chrono::duration<double>(Clock::now() - child.started).count()};
-  if (child.overdue) {
+                    .seconds = std::chrono::duration<double>(Clock::now() - started).count()};
+  if (overdue) {
     result.ended = "hung, and was killed";
   } else if (WIFSIGNALED(status)) {
     result.ended = crashed_with(WTERMSIG(status));
@@ -291,7 +314,9 @@ CrashGuard::CrashGuard(std::function<void(const std::string&)> save) : state_(st
 #ifdef COSTAR_ASAN
   __sanitizer_set_death_callback(State::save_now);  // it has a signal stack already
 #else
-  const stack_t stack{.ss_sp = state.stack.data(), .ss_flags = 0, .ss_size = state.stack.size()};
+  stack_t stack{};  // systems order its fields differently
+  stack.ss_sp = state.stack.data();
+  stack.ss_size = state.stack.size();
   sigaltstack(&stack, &state.outer_stack);
 #endif
   struct sigaction action{};

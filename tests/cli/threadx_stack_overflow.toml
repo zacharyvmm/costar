@@ -1,0 +1,10 @@
+# A ThreadX thread that copies a 32 KiB message onto its 1 KiB stack
+# (firmware/threadx_stack_overflow): costar stops the machine and names it.
+name = "threadx-stack-overflow"
+
+[[machine]]
+name = "mcu"
+image = "threadx_stack_overflow.so"
+
+[[expect.event]]
+label = "parsed"

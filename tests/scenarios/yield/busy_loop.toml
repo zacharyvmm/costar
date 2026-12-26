@@ -1,0 +1,12 @@
+# The spinning task of scenarios/busy_loop.toml, built with YIELD_ON_VOLATILE
+# instead of INSTRUMENT.  64 loads cost 640 ns at a time, so the tick at 5 ms
+# preempts the spin up to that much late.
+name = "busy-loop-yield"
+duration_ms = 10
+
+[[machine]]
+name = "spinner"
+image = "freertos_busy_loop_volatile.so"
+
+[expect]
+trace = "busy_loop.trace"

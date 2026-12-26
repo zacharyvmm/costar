@@ -3,8 +3,7 @@
 // requirements and the Python client's.  It is docker/Dockerfile's `base`
 // stage, without costar installed: build it from the workspace.
 //
-// costar runs on Linux only; this gives macOS and Windows a Linux to run it
-// in (VS Code's Dev Containers extension, or GitHub Codespaces).
+// It gives macOS and Windows a Linux with everything, Zephyr included (VS Code's Dev Containers extension, or GitHub Codespaces).
 {
   "name": "costar",
   "build": {

@@ -1,0 +1,34 @@
+0 m0 worker 1
+0 m0 worker_reset 0
+0 m0 worker 1
+0 m0 worker_deleted 0
+0 m0 sleeper_terminated 0
+0 m0 sleeper_deleted 0
+0 m0 received 1
+0 m0 sent 1
+0 m0 slice 100
+10000000 m0 received 2
+10000000 m0 sent 2
+10000000 m0 slice 101
+20000000 m0 received 3
+20000000 m0 sent 3
+20000000 m0 slice 200
+30000000 m0 low_priority 7
+30000000 m0 high_got_mutex 0
+30000000 m0 low_priority 9
+30000000 m0 slice 201
+40000000 m0 slice 102
+50000000 m0 blink 7
+50000000 m0 slice 103
+60000000 m0 slice 202
+70000000 m0 slice 203
+80000000 m0 slice 104
+90000000 m0 slice 105
+100000000 m0 slice 204
+110000000 m0 slice 205
+133300000 m1 tx uart 70696e67
+133400000 m0 rx uart 70696e67
+133400000 m0 tx uart 70696e67
+133500000 m1 rx uart 70696e67
+150000000 m0 blink 7
+250000000 m0 blink 7

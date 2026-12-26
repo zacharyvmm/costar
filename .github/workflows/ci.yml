@@ -6,8 +6,16 @@ on:
   pull_request:
 
 jobs:
+  # Linux on x86_64, with everything: Zephyr, gRPC, the Python
+  # client, twister and the release tarball.
   build-and-test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+    name: build-and-test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,7 +24,7 @@ jobs:
       - name: Install build tools
         run: >
           sudo apt-get update && sudo apt-get install -y ninja-build libboost-context-dev gdb
-          libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+          gcc-13-plugin-dev libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
 
       - name: Fetch Zephyr v4.5.0
         run: |
@@ -45,7 +53,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit
+          name: junit-${{ matrix.arch }}
           path: build/junit.xml
 
       # Each failing scenario's trace, console text, golden diff and summary.
@@ -53,7 +61,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: scenario-artifacts
+          name: scenario-artifacts-${{ matrix.arch }}
           path: build/scenario-artifacts
           if-no-files-found: ignore
 
@@ -75,7 +83,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: twister
+          name: twister-${{ matrix.arch }}
           path: twister-out/twister_report.xml
 
       # The release tarball, for the action job.
@@ -85,20 +93,26 @@ jobs:
       - name: Upload the tarball
         uses: actions/upload-artifact@v4
         with:
-          name: tarball
+          name: tarball-${{ matrix.arch }}
           path: dist
 
   # The GitHub Action (action.yml), from this checkout, installing the
   # tarball built above on a runner without gRPC or a costar build.
   action:
     needs: build-and-test
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+    name: action (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
-          name: tarball
+          name: tarball-${{ matrix.arch }}
           path: dist
 
       - id: tarball
@@ -137,7 +151,7 @@ jobs:
           args: --set input.1.value=4
           junit: failing.xml
           artifacts: failing
-          artifact-name: action-failing-scenario
+          artifact-name: action-failing-scenario-${{ matrix.arch }}
 
       - name: Check the failure
         if: steps.failing.outcome != 'failure' || hashFiles('failing/inputs-*/summary.txt') == ''
@@ -195,7 +209,7 @@ jobs:
           submodules: true
 
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libboost-context-dev gdb
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libboost-context-dev gdb gcc-13-plugin-dev
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCOSTAR_SANITIZE=address,undefined

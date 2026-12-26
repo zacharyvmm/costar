@@ -27,7 +27,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 repository=${COSTAR_REPOSITORY:-zacharyvmm/costar}
 prefix=${COSTAR_PREFIX:-${RUNNER_TEMP:-/tmp}/costar}
 
-[ "$(uname -s)" = Linux ] || fail "costar runs on Linux; on $(uname -s), use its container image (see README.md)"
+[ "$(uname -s)" = Linux ] || fail "releases are built for Linux; on $(uname -s), build costar from source (see README.md)"
 
 # The binaries are built on Ubuntu 24.04 (glibc 2.39, Boost 1.83).
 os=unknown
@@ -71,7 +71,10 @@ else
   fi
   version=${version#v}
   arch=$(uname -m)
-  [ "$arch" = x86_64 ] || fail "releases are built for x86_64 only, not $arch"
+  case $arch in
+    x86_64 | aarch64) ;;
+    *) fail "releases are built for x86_64 and aarch64, not $arch" ;;
+  esac
   name=costar-$version-ubuntu-24.04-$arch.tar.gz
   download=$(mktemp -d)
   tarball=$download/$name

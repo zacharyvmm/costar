@@ -2,17 +2,14 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <cstdlib>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include "costar/diff.hpp"
+#include "costar/os.hpp"
 
 namespace costar::cli {
 
@@ -138,28 +135,19 @@ void write_file(const fs::path& file, const std::string& content) {
   out.commit();
 }
 
-void say(int fd, std::string_view text) noexcept {
-  for (size_t done = 0; done < text.size();) {
-    const ssize_t n = write(fd, text.data() + done, text.size() - done);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) return;
-    done += static_cast<size_t>(n);
-  }
-}
+void say(int fd, std::string_view text) noexcept { os::write_all(fd, text); }
 
-Output::Output(std::optional<fs::path> file) : file_(std::move(file)), fd_(STDOUT_FILENO) {
+Output::Output(std::optional<fs::path> file) : file_(std::move(file)), fd_(kStandardOutput) {
   if (!file_) return;
   temporary_ = file_->string() + ".XXXXXX";
-  fd_ = mkstemp(temporary_.data());
+  fd_ = os::create_unique_file(temporary_);
   if (fd_ < 0) throw std::runtime_error("cannot write " + file_->string());
-  const mode_t mask = umask(0);
-  umask(mask);
-  ok_ = fchmod(fd_, 0666 & ~mask) == 0;
+  ok_ = os::allow_usual_access(fd_);
 }
 
 Output::~Output() {
   if (!file_ || committed_) return;
-  close(fd_);
+  os::close_file(fd_);
   std::error_code error;
   fs::remove(temporary_, error);
 }
@@ -184,7 +172,7 @@ bool Output::try_commit() noexcept {
 
 bool Output::finish() noexcept {
   if (!file_) return ok_;
-  ok_ = close(fd_) == 0 && ok_;
+  ok_ = os::close_file(fd_) && ok_;
   std::error_code error;
   if (ok_) fs::rename(temporary_, *file_, error);
   if (!ok_ || error) {
@@ -195,12 +183,7 @@ bool Output::finish() noexcept {
 }
 
 void Output::flush() noexcept {
-  for (size_t done = 0; ok_ && done < buffer_.size();) {
-    const ssize_t n = write(fd_, buffer_.data() + done, buffer_.size() - done);
-    if (n < 0 && errno == EINTR) continue;
-    ok_ = n > 0;
-    done += ok_ ? static_cast<size_t>(n) : 0;
-  }
+  ok_ = ok_ && os::write_all(fd_, buffer_);
   buffer_.clear();
 }
 

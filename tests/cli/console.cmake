@@ -5,7 +5,7 @@
 #         [-DTRACE=<file> -DTRACE_OUTPUT=<regex>] -P console.cmake
 string(RANDOM LENGTH 8 suffix)
 set(input ${CMAKE_CURRENT_BINARY_DIR}/console-input-${suffix}.txt)
-file(WRITE ${input} "${INPUT}")
+file(CONFIGURE OUTPUT ${input} CONTENT "${INPUT}" @ONLY NEWLINE_STYLE UNIX)  # file(WRITE) makes CRLF on Windows
 if(TRACE)
   file(REMOVE ${TRACE})
   list(APPEND COMMAND --trace ${TRACE})

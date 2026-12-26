@@ -207,9 +207,10 @@ $ZEPHYR_BASE/scripts/twister -p native_sim/native/64/costar --board-root $M/boar
 - **`COSTAR_EXECUTABLE`** is the `costar` program that `zephyr.exe` runs. It
   can also be an environment variable; by default it's `costar` on the
   `PATH`. Its path is fixed when the application is built.
-- **`COSTAR_INSTRUMENT`** (`-x COSTAR_INSTRUMENT=app` or `kernel`) makes
-  code take CPU time, as `costar_add_zephyr_image()`'s `INSTRUMENT` and
-  `INSTRUMENT_KERNEL` do: the image then links `busy_poll.c` too.
+- **`COSTAR_INSTRUMENT`** (`-x COSTAR_INSTRUMENT=app`, `kernel` or
+  `volatile`) makes code take CPU time, as `costar_add_zephyr_image()`'s
+  `INSTRUMENT`, `INSTRUMENT_KERNEL` and `YIELD_ON_VOLATILE` do: the image then
+  links `busy_poll.c` too.
 - **Python.** twister needs its requirements (`natsort`, `ply`,
   `junitparser`, … from `scripts/requirements-run-test.txt`) in the Python
   it runs with.

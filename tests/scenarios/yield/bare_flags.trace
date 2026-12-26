@@ -1,0 +1,5 @@
+1000320 m0 volatile_flag_us 1000
+2000000 m0 atomic_load_us 2000
+3000320 m0 spin_lock_us 3000
+4000000 m0 status_register_us 4000
+4000000 m0 stop 0

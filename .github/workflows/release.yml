@@ -3,8 +3,8 @@ name: Release
 # Pushing a tag v<version> releases costar (docs/RELEASING.md):
 # - the image, ghcr.io/zacharyvmm/costar:<version> and :latest (a
 #   pre-release, v<version>-rc.1 say, only :<version>-rc.1);
-# - a GitHub release with the install tarball, which the action (action.yml)
-#   installs, and the Python client's sdist and wheel.
+# - a GitHub release with the install tarballs (x86_64 and aarch64), which the
+#   action (action.yml) installs, and the Python client's sdist and wheel.
 # Run by hand (workflow_dispatch), it builds and tests all of them, and
 # publishes nothing.
 on:
@@ -36,10 +36,17 @@ jobs:
           python_version=$(tools/release/check-version.sh --python ${TAG:+"$TAG"})
           echo "python_version=$python_version" >>"$GITHUB_OUTPUT"
 
-  # Build and test as CI does, in Release, then package.
+  # Build and test as CI does, in Release, then package: a tarball for each
+  # architecture, and the Python client (the same everywhere) once.
   tarball:
     needs: version
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    name: tarball (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,7 +55,7 @@ jobs:
       - name: Install build tools
         run: >
           sudo apt-get update && sudo apt-get install -y ninja-build libboost-context-dev gdb
-          libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+          gcc-13-plugin-dev libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
 
       - name: Fetch Zephyr v4.5.0
         run: |
@@ -92,6 +99,7 @@ jobs:
 
       # A pre-release's wheel is one too: 0.3.0-rc.1 is 0.3.0rc1 to pip.
       - name: Build the Python client
+        if: matrix.arch == 'x86_64'
         env:
           VERSION: ${{ needs.version.outputs.python_version }}
         run: |
@@ -103,7 +111,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-assets
+          name: release-assets-${{ matrix.arch }}
           path: dist
           if-no-files-found: error
 
@@ -157,7 +165,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: release-assets
+          pattern: release-assets-*
+          merge-multiple: true
           path: dist
 
       - uses: softprops/action-gh-release@v2

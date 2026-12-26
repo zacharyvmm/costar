@@ -43,13 +43,23 @@ if(ASAN)
 else()
   set(crashed "crashed with SIGSEGV \\([^\n]+\\)")
 endif()
+set(aborted "crashed with SIGABRT \\([^\n]+\\)")
+if(CMAKE_HOST_WIN32)
+  set(crashed "crashed with an access violation \\(0xc0000005\\)")
+  set(aborted "crashed with abort\\(\\)")
+  set(first_rand 17767)  # 15 bits of the others'
+  set(second_rand 6249)
+else()
+  set(first_rand 1804289383)
+  set(second_rand 1681692777)
+endif()
 string(CONCAT expected
   "^PASS libc\n"
   "FAIL crash\n  ${crashed}\n  artifacts: [^\n]+\n"
-  "FAIL abort\n  crashed with SIGABRT \\([^\n]+\\)\n  artifacts: [^\n]+\n"
+  "FAIL abort\n  ${aborted}\n  artifacts: [^\n]+\n"
   "FAIL hang\n  timed out after 1 s of wall-clock time[^\n]+\n  artifacts: [^\n]+\n"
   "printed by firmware\nPASS print\n"
-  "FAIL bad-irq\n  crashed with SIGABRT \\([^\n]+\\)\n  artifacts: [^\n]+\n"
+  "FAIL bad-irq\n  ${aborted}\n  artifacts: [^\n]+\n"
   "FAIL [^\n]*7_unloadable.toml\n  [^\n]*7_unloadable.toml[^\n]*name[^\n]*\n"
   "SKIP skipped \\(nothing in \\[expect\\]\\)\n"
   "PASS sweep\n"
@@ -101,7 +111,7 @@ foreach(mode "--update" "")
   endif()
 endforeach()
 file(READ ${DIR}/goldens/1.trace golden)
-expect_match("a golden" "${golden}" "\n0 m0 rand 1804289383\n.*\n1000000 m0 rand 1681692777\n")
+expect_match("a golden" "${golden}" "\n0 m0 rand ${first_rand}\n.*\n1000000 m0 rand ${second_rand}\n")
 foreach(n 2 3 4)
   file(READ ${DIR}/goldens/${n}.trace other)
   if(NOT other STREQUAL golden)
