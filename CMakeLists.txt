@@ -53,6 +53,10 @@ add_library(costar
   src/costar/models.cpp
   src/costar/scenario.cpp
   src/costar/session.cpp
+  src/costar/target/bus.cpp
+  src/costar/target/catalog.cpp
+  src/costar/target/elf.cpp
+  src/costar/target/system.cpp
   src/costar/trace.cpp
   src/costar/wires.cpp
   src/costar/world.cpp)

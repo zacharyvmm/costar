@@ -48,6 +48,7 @@ if(TARGET costar_grpc)
 endif()
 
 add_test(NAME costar_tests COMMAND costar_tests)
+add_subdirectory(target)
 
 # Scenario files with golden traces, run through the costar command: one test
 # per scenario.  The example's host bridge makes it a skipped one.

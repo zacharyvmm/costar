@@ -1,0 +1,247 @@
+#include "costar/target/system.hpp"
+
+#include <algorithm>
+#include <format>
+#include <stdexcept>
+#include <utility>
+
+namespace costar::target {
+
+namespace {
+
+constexpr uint64_t kNsPerSecond = 1'000'000'000;
+
+template <class Types>
+const auto& factory(const Types& types, const std::string& type, std::string_view what) {
+  const auto it = types.find(type);
+  if (it == types.end()) throw std::invalid_argument(std::format("board: no {} type \"{}\"", what, type));
+  return it->second;
+}
+
+}  // namespace
+
+System::System(const BoardSpec& board, const ElfImage& firmware, Outside& outside, Time now,
+               const Catalog& types)
+    : outside_(outside), firmware_(firmware), hz_(board.core.hz), base_time_(now) {
+  if (hz_ == 0 || hz_ > 10 * kNsPerSecond) throw std::invalid_argument("board: the core's clock must be 1 Hz to 10 GHz");
+  for (const MemorySpec& m : board.memories) bus_.add_memory(m.name, m.base, m.size, m.writable, m.writable ? 0 : 0xFF);
+  for (const AliasSpec& a : board.aliases) bus_.map_alias(a.base, a.target, a.size);
+  for (const ElfImage::Segment& segment : firmware_.segments) {
+    if (!bus_.load(segment.address, segment.bytes)) {
+      throw std::runtime_error(std::format("firmware: {} bytes at 0x{:08x} are outside {}'s memory",
+                                           segment.bytes.size(), segment.address, board.name));
+    }
+  }
+  core_ = factory(types.cores, board.core.type, "core")(*this, bus_, board.core);
+  for (const PeripheralSpec& spec : board.peripherals) {
+    if (find(spec.name) != nullptr) throw std::invalid_argument("board: two peripherals are named " + spec.name);
+    auto peripheral = factory(types.peripherals, spec.type, "peripheral")(*this, spec);
+    bus_.add_peripheral(spec.base, spec.size, *peripheral);
+    parts_.push_back({std::move(peripheral)});
+  }
+  reset();
+}
+
+System::~System() = default;
+
+// ── Time ──────────────────────────────────────────────────────────────
+
+Time System::time_at(uint64_t cycles) const {
+  const uint64_t passed = cycles - base_cycles_;
+  const Time seconds = passed / hz_ * kNsPerSecond;
+  return base_time_ + seconds + passed % hz_ * kNsPerSecond / hz_;
+}
+
+uint64_t System::cycles_until(Time at) const {
+  const uint64_t cycles = core_->cycles();
+  if (at == kNever) return UINT64_MAX;
+  if (at <= base_time_) return 0;
+  // The first cycle whose time, rounded down to a nanosecond, is `at` or later.
+  const Time wait = at - base_time_;
+  const uint64_t rest = wait % kNsPerSecond * hz_;
+  const uint64_t target = base_cycles_ + wait / kNsPerSecond * hz_ + (rest + kNsPerSecond - 1) / kNsPerSecond;
+  return target > cycles ? target - cycles : 0;
+}
+
+// Measure time from now(), as the clock is about to change.
+void System::rebase() {
+  base_time_ = now();
+  base_cycles_ = core_->cycles();
+}
+
+Time System::now() const { return time_at(core_->cycles()); }
+
+Time System::next_event() const {
+  if (stopped()) return kNever;
+  const uint64_t idle = core_->idle_cycles();
+  if (idle == 0) return now();
+  const Time wakes = idle == UINT64_MAX ? kNever : time_at(core_->cycles() + idle);
+  return std::max(now(), std::min(wakes, next_deadline_));
+}
+
+// ── Running ───────────────────────────────────────────────────────────
+
+System::Stop System::run(Time horizon) {
+  sent_ = false;
+  while (!stopped()) {
+    if (reset_requested_) reset();
+    run_deadlines();
+    if (stopped()) break;
+    if (sent_) return Stop::Sent;
+    if (now() >= horizon) return Stop::Horizon;
+
+    const uint64_t budget = cycles_until(std::min(horizon, next_deadline_));
+    if (const uint64_t idle = core_->idle_cycles(); idle > 0) {
+      const uint64_t skipped = std::min(idle, budget);
+      if (skipped == UINT64_MAX) return Stop::Horizon;  // nothing will ever happen by itself
+      core_->skip(skipped);
+      continue;
+    }
+    core_->run(budget);
+    if (core_->at_breakpoint() && !stopped()) return Stop::Breakpoint;
+  }
+  return Stop::Stopped;
+}
+
+void System::run_deadlines() {
+  while (next_deadline_ <= now()) {
+    // Board order among peripherals due together.
+    Part& due = *std::ranges::find(parts_, next_deadline_, &Part::deadline);
+    due.deadline = kNever;
+    find_next_deadline();
+    due.peripheral->on_time();
+  }
+}
+
+void System::find_next_deadline() {
+  next_deadline_ = kNever;
+  for (const Part& part : parts_) next_deadline_ = std::min(next_deadline_, part.deadline);
+}
+
+void System::reset() {
+  reset_requested_ = false;
+  rebase();
+  for (Part& part : parts_) part.deadline = kNever;
+  next_deadline_ = kNever;
+  core_->reset(firmware_.entry);
+  base_cycles_ = core_->cycles();
+  for (Part& part : parts_) part.peripheral->reset();
+}
+
+// ── The outside ───────────────────────────────────────────────────────
+
+std::vector<DeviceSpec> System::devices() const {
+  std::vector<DeviceSpec> all;
+  for (const Part& part : parts_) std::ranges::move(part.peripheral->devices(), std::back_inserter(all));
+  return all;
+}
+
+Peripheral& System::owner_of(std::string_view device) const {
+  for (const Part& part : parts_) {
+    for (const DeviceSpec& spec : part.peripheral->devices()) {
+      if (spec.name == device) return *part.peripheral;
+    }
+  }
+  throw std::invalid_argument("no peripheral has device " + std::string(device));
+}
+
+void System::receive(std::string_view device, Frame frame) { owner_of(device).receive(device, std::move(frame)); }
+
+void System::input(std::string_view device, uint32_t reg, uint32_t value) { owner_of(device).input(device, reg, value); }
+
+Peripheral* System::find(std::string_view name) {
+  const auto it = std::ranges::find_if(parts_, [&](const Part& part) { return part.peripheral->name() == name; });
+  return it == parts_.end() ? nullptr : it->peripheral.get();
+}
+
+// ── Chip ──────────────────────────────────────────────────────────────
+
+void System::schedule(Peripheral& peripheral, Time at) {
+  const auto part = std::ranges::find_if(parts_, [&](const Part& p) { return p.peripheral.get() == &peripheral; });
+  if (part == parts_.end()) throw std::logic_error(peripheral.name() + ": schedule() before the board is built");
+  part->deadline = at;
+  const Time before = next_deadline_;
+  find_next_deadline();
+  if (next_deadline_ < before) core_->request_stop();  // its budget reaches past the new deadline
+}
+
+bool System::dma_read(uint32_t address, std::span<uint8_t> to) {
+  if (bus_.read_block(address, to)) return true;
+  uint32_t value = 0;
+  if (to.size() > 4 || !bus_.read(address, static_cast<unsigned>(to.size()), value)) return false;
+  for (size_t i = 0; i < to.size(); ++i) to[i] = static_cast<uint8_t>(value >> (8 * i));
+  return true;
+}
+
+bool System::dma_write(uint32_t address, std::span<const uint8_t> from) {
+  if (bus_.write_block(address, from)) return true;
+  if (from.size() > 4) return false;
+  uint32_t value = 0;
+  for (size_t i = 0; i < from.size(); ++i) value |= static_cast<uint32_t>(from[i]) << (8 * i);
+  return bus_.write(address, static_cast<unsigned>(from.size()), value);
+}
+
+void System::set_core_clock(uint64_t hz) {
+  if (hz == hz_) return;
+  if (hz == 0 || hz > 10 * kNsPerSecond) return unsupported(std::format("a core clock of {} Hz", hz));
+  rebase();
+  hz_ = hz;
+  core_->request_stop();  // its budget was counted at the old speed
+}
+
+void System::request_reset() {
+  reset_requested_ = true;
+  core_->request_stop();
+}
+
+void System::send(std::string_view device, Frame frame) {
+  outside_.send(now(), device, std::move(frame));
+  sent_ = true;
+  core_->request_stop();
+}
+
+void System::set_output(std::string_view device, uint32_t reg, uint32_t value) {
+  outside_.set_output(now(), device, reg, value);
+}
+
+void System::trace(std::string_view label, uint32_t value, std::string text) {
+  outside_.trace(now(), label, value, std::move(text));
+}
+
+void System::log(std::string_view text) { outside_.log(now(), text); }
+
+void System::stop(int status) {
+  if (!stopped()) status_ = status;
+  core_->request_stop();
+}
+
+void System::unsupported(std::string message) {
+  if (stopped()) return;
+  trace("unsupported", core_->pc(), std::format("{} (pc 0x{:08x})", message, core_->pc()));
+  stop(1);
+}
+
+// ── Snapshots ─────────────────────────────────────────────────────────
+
+void System::state(StateIo& io) {
+  bus_.state(io);
+  core_->state(io);
+  for (Part& part : parts_) {
+    io(part.deadline);
+    part.peripheral->state(io);
+  }
+  io(hz_, base_cycles_, base_time_, next_deadline_, sent_, reset_requested_, status_);
+}
+
+std::vector<uint8_t> System::save() {
+  StateIo io;
+  state(io);
+  return io.take();
+}
+
+void System::restore(std::span<const uint8_t> snapshot) {
+  StateIo io(snapshot);
+  state(io);
+}
+
+}  // namespace costar::target
