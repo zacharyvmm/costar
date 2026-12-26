@@ -23,6 +23,7 @@ struct TargetSpec {
   // The machine's names for devices of the board, if not the board's own.
   std::map<std::string, std::string, std::less<>> device_names = {};
   const Catalog* types = &catalog();
+  translate::Mode translate = translate::Mode::Off;
 };
 
 // The board's devices, under the machine's names.
@@ -73,6 +74,8 @@ class TargetCpu final : public Cpu, private Outside, private CpuMemory {
 
   // For debuggers: nullptr when off.
   System* system() { return system_.get(); }
+  // nullptr: before the first power-on, or there is to be none.
+  const translate::Translation* translation() const { return translation_.get(); }
   // Tell `watcher` (nullptr: nobody any more) about each System from now on,
   // and about the one there is, if there is one.
   void watch(SystemWatcher* watcher);
@@ -92,16 +95,19 @@ class TargetCpu final : public Cpu, private Outside, private CpuMemory {
   bool can_write(uint64_t address, size_t size) const override;
   bool fixed_addresses() const override { return true; }
 
+  void translate();
   std::string_view machine_name(std::string_view board_device) const;
   std::string_view board_name(std::string_view machine_device) const;
   void report_stop();
   void end_system();
   void start_system();
 
+  const std::string firmware_name_;
   const ElfImage firmware_;
   const TargetSpec spec_;
   Outside& machine_;
   std::unique_ptr<System> system_;
+  std::shared_ptr<translate::Translation> translation_;  // once the first power-on has asked for it
   SystemWatcher* watcher_ = nullptr;
   // Everything that starts before this has been executed (0: unknown, as
   // after a frame was sent).

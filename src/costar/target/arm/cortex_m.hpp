@@ -16,6 +16,7 @@
 #include "costar/target/arm/state.hpp"
 #include "costar/target/board.hpp"
 #include "costar/target/core.hpp"
+#include "costar/target/translate/tier.hpp"
 
 namespace costar::target::arm {
 
@@ -141,6 +142,9 @@ class CortexM final : public Core {
   std::optional<uint32_t> watch_hit() const override { return watch_hit_; }
   bool observe(InstructionObserver* observer) override;
 
+  std::shared_ptr<const translate::Frontend> translator() const override;
+  void use(std::shared_ptr<const translate::Library> library) override;
+
   void state(StateIo& io) override;
 
   // ── What instructions need from the core (see ops.hpp) ──────────────
@@ -205,6 +209,12 @@ class CortexM final : public Core {
     bool valid = false;
     std::array<DirectAccess, kDirectEntries> read, write;
     std::array<DirectCode, kCodeEntries> code;
+    // For translated code, by prepare_tier(): what it may use, and whether it may run.
+    bool windows_known = false, may_run = false;
+    unsigned entries = 0;  // by the interpreter instead, since something changed
+    translate::Window ram, rom;
+    translate::Window stack;  // around stack_top, the last one asked for
+    uint32_t stack_top = 0;
   };
 
   struct Location {
@@ -214,6 +224,30 @@ class CortexM final : public Core {
   Location locate(uint32_t pc, bool alone);
   void interpret(CodePage& page);
   bool decode_at(CodePage& page);
+
+  // Translated code: how it went from s.r[15], with left_ cycles.
+  enum class Ran {
+    Nothing,  // the interpreter has to execute the next instruction
+    Some,
+    Stopped,  // the slice is over
+  };
+  Ran run_translated();
+  bool prepare_tier();
+  void prepare_stack();
+  translate::Tier::Answer allows_stores(uint32_t address);
+  translate::Tier::Answer allows(uint32_t address, bool write, bool fetch);
+  static CortexM& core_of(translate::Context& context) { return *static_cast<CortexM*>(context.core); }
+  translate::Outcome outcome(bool done, uint64_t left) const;
+  uint8_t* direct_for_tier(uint32_t address, unsigned size, unsigned flags, bool write) const;
+  static translate::Loaded load_for_tier(translate::Context& context, uint32_t address, uint32_t how, uint32_t pc,
+                                         uint64_t left);
+  static translate::Outcome store_for_tier(translate::Context& context, uint32_t address, uint32_t how, uint32_t value,
+                                           uint32_t pc, uint64_t left);
+  static translate::Outcome load_block_for_tier(translate::Context& context, uint32_t address, uint32_t* values,
+                                                uint32_t count, uint32_t pc, uint64_t left);
+  static translate::Outcome store_block_for_tier(translate::Context& context, uint32_t address, const uint32_t* values,
+                                                 uint32_t count, uint32_t pc, uint64_t left);
+  static translate::Exit execute_for_tier(translate::Context& context, uint32_t pc, uint64_t left);
 
   CodePage& code_page(uint32_t address, const uint8_t* host);
   void attach(CodePage& page, const uint8_t* host);
@@ -447,6 +481,8 @@ class CortexM final : public Core {
   uint32_t alone_at_ = 1;  // the address of an instruction that must be executed on its own (odd: none)
   std::vector<CodePage*> straddling_;  // whose last instruction was decoded together with the next page
   uint32_t trapped_offsets_ = 0;       // address bits that must be 0: all if unaligned accesses fault, else none
+  std::unique_ptr<translate::Tier> tier_;  // nullptr: there is no translated code
+  bool tier_stale_ = true;                 // prepare_tier() has something to do
 };
 
 }  // namespace costar::target::arm

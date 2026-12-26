@@ -5,6 +5,7 @@ add_executable(costar_target_tests ../main.cpp
   arm/core_test.cpp
   arm/debug_test.cpp
   arm/freertos_test.cpp
+  arm/translate_test.cpp
   board_file_test.cpp
   bus_test.cpp
   coverage_test.cpp
@@ -30,29 +31,32 @@ add_executable(costar_target_tests ../main.cpp
   stm32_timer_test.cpp
   stm32_world_test.cpp
   system_test.cpp
+  translate_test.cpp
   world_debug_test.cpp
   world_test.cpp)
 target_link_libraries(costar_target_tests PRIVATE costar doctest::doctest)
 target_include_directories(costar_target_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(costar_target_tests PRIVATE
   COSTAR_TARGET_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}" ARM_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/arm/data"
-  COSTAR_BOARDS_DIR="${PROJECT_SOURCE_DIR}/boards" ECHO_IMAGE="$<TARGET_FILE:freertos_echo>")
+  COSTAR_BOARDS_DIR="${PROJECT_SOURCE_DIR}/boards" ECHO_IMAGE="$<TARGET_FILE:freertos_echo>"
+  COSTAR_TARGET_TEST_CACHE="${CMAKE_CURRENT_BINARY_DIR}/translations")
 add_dependencies(costar_target_tests freertos_echo)
 set_source_files_properties(riscv_arithmetic_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-frounding-math")
 costar_instrument(costar_target_tests)
 costar_optimize_by_default(costar_target_tests)  # its copies of inline functions may be the engine's too
-# The four longest cases, which take minutes in a coverage or sanitizer build, are tests of their own that run beside
-# the rest.  costar_target_tests has every other case.
+# The longest cases, which take minutes in a coverage or sanitizer build, are tests of their own that run beside the
+# rest.  Each has the cases of its pattern that none before it has, and costar_target_tests all others.
 # The limit is long, as coverage's atomic counters are several times slower on some of CI's machines.
-set(long_cases)
+set(taken)
 foreach(case IN ITEMS "freertos=arm: FreeRTOS keeps*" "instructions=arm: random instructions*"
-                      "snapshots=arm: a snapshot at any time*" "worlds=random worlds run*")
-  string(REGEX MATCH "^([a-z]+)=(.*)$" matched "${case}")
-  add_test(NAME costar_target_tests_${CMAKE_MATCH_1} COMMAND costar_target_tests "-tc=${CMAKE_MATCH_2}")
+                      "snapshots=arm: a snapshot at any time*" "worlds=random worlds run*"
+                      "translate_freertos=translate: FreeRTOS*" "translate_arm=translate: *Arm*" "translate=translate:*")
+  string(REGEX MATCH "^([a-z_]+)=(.*)$" matched "${case}")
+  add_test(NAME costar_target_tests_${CMAKE_MATCH_1} COMMAND costar_target_tests "-tc=${CMAKE_MATCH_2}" "-tce=${taken}")
   set_tests_properties(costar_target_tests_${CMAKE_MATCH_1} PROPERTIES TIMEOUT 900)
-  string(APPEND long_cases "${CMAKE_MATCH_2},")
+  string(APPEND taken "${CMAKE_MATCH_2},")
 endforeach()
-add_test(NAME costar_target_tests COMMAND costar_target_tests "-tce=${long_cases}")
+add_test(NAME costar_target_tests COMMAND costar_target_tests "-tce=${taken}")
 set_tests_properties(costar_target_tests PROPERTIES TIMEOUT 900)
 # Boards in scenarios, through the costar command.
 costar_add_scenario_tests(target SCENARIOS scenarios
@@ -175,6 +179,8 @@ endif()
 
 if(Python3_FOUND)
   set(out ${CMAKE_CURRENT_BINARY_DIR})
+  costar_add_target_script(translate translate.py --costar $<TARGET_FILE:costar-cli> --out ${out}/translate)
+  set_tests_properties(translate PROPERTIES LABELS translate)
   foreach(tool gdb gdb_errors coverage execution_trace pcap record)
     set(with_gdb "")
     if(COSTAR_RISCV_GDB)

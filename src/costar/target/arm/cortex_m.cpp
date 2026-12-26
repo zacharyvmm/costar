@@ -296,6 +296,7 @@ void CortexM::lockup(const std::string& why) {
 
 void CortexM::context_changed() {
   s.fp_ready = 0;
+  tier_stale_ = true;
   const Limit limit = stack_limit(secure_, process_stack_active());
   s.sp_limit = limit.applies ? limit.value : 0;
   trapped_offsets_ = (bank_[secure_].ccr & 8) != 0 ? ~0u : 0;
@@ -305,6 +306,8 @@ void CortexM::context_changed() {
   for (unsigned n = 0; n < kDirectEntries; ++n) view_->read[n] = view_->write[n] = no_access(n);
   view_->code.fill({1, nullptr});  // no page has an odd address
   view_->valid = true;
+  view_->windows_known = false;
+  view_->entries = 0;
 }
 
 void CortexM::forget_views() {
@@ -591,9 +594,10 @@ void CortexM::write_register(size_t index, uint64_t wide_value) {
 
 void CortexM::set_breakpoint(uint32_t address, bool on) {
   if (on) {
-    breakpoints_.insert(address);
-  } else {
-    breakpoints_.erase(address);
+    if (breakpoints_.insert(address).second && tier_) tier_->set_breakpoint(address, true);
+  } else if (breakpoints_.erase(address) != 0 && tier_) {
+    tier_->set_breakpoint(address, false);
+    for (const auto& [start, page] : pages_) reset_page(*page);  // to enter the function again
   }
   const auto page = pages_.find(address & ~(CodePage::kSize - 1));
   if (page != pages_.end()) page->second->insns[address % CodePage::kSize / 2].handler = 0;

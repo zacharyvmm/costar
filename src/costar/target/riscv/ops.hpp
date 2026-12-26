@@ -70,6 +70,8 @@ namespace ops {
 namespace sf = softfloat;
 
 #define COSTAR_RISCV_INLINE [[gnu::always_inline]] inline
+// The same for a lambda.
+#define COSTAR_RISCV_INLINED __attribute__((always_inline))
 
 // ── Helpers ───────────────────────────────────────────────────────────
 
@@ -314,34 +316,43 @@ COSTAR_RISCV_INLINE Next write_float(State& s, const Insn& i, Bits value) {
 
 COSTAR_RISCV_INLINE bool float_off(const State& s) { return (s.mstatus & mstatus::kFs) == 0; }
 
+// Functions add to a copy of the flags.  Shown the State itself, a call would
+// keep all of it in memory in generated code.
+template <class F>
+COSTAR_RISCV_INLINE Next with_flags(State& s, sf::Round round, F operation) {
+  uint8_t flags = s.fflags;
+  sf::Context context{round, flags};
+  const Next next = operation(context);
+  s.fflags = flags;
+  return next;
+}
+
 // Runs `operation` with the instruction's rounding mode, unless there is none.
 template <class Env, class F>
 COSTAR_RISCV_INLINE Next rounded(State& s, const Insn& i, Env& env, F operation) {
   constexpr uint8_t kDynamic = 7;
   const uint8_t mode = i.rm == kDynamic ? s.frm : i.rm;
   if (float_off(s) || mode > 4) return env.illegal(i);
-  sf::Context context{static_cast<sf::Round>(mode), s.fflags};
   s.mstatus |= mstatus::kFs;  // flags may change
-  return operation(context);
+  return with_flags(s, static_cast<sf::Round>(mode), operation);
 }
 // As rounded(), for those that don't round.
 template <class Env, class F>
 COSTAR_RISCV_INLINE Next unrounded(State& s, const Insn& i, Env& env, F operation) {
   if (float_off(s)) return env.illegal(i);
-  sf::Context context{sf::Round::NearestEven, s.fflags};
   s.mstatus |= mstatus::kFs;
-  return operation(context);
+  return with_flags(s, sf::Round::NearestEven, operation);
 }
 
 template <class Bits, class Env, class F>
 COSTAR_RISCV_INLINE Next float_binary(State& s, const Insn& i, Env& env, F operation) {
-  return rounded(s, i, env, [&](sf::Context& context) {
+  return rounded(s, i, env, [&](sf::Context& context) COSTAR_RISCV_INLINED {
     return write_float(s, i, operation(context, read_float<Bits>(s, i.rs1), read_float<Bits>(s, i.rs2)));
   });
 }
 template <class Bits, class Env>
 COSTAR_RISCV_INLINE Next float_multiply_add(State& s, const Insn& i, Env& env, bool negate_product, bool negate_addend) {
-  return rounded(s, i, env, [&](sf::Context& context) {
+  return rounded(s, i, env, [&](sf::Context& context) COSTAR_RISCV_INLINED {
     const auto flip = [](Bits value, bool negate) { return negate ? value ^ sf::kSign<Bits> : value; };
     const Bits a = flip(read_float<Bits>(s, i.rs1), negate_product);
     const Bits c = flip(read_float<Bits>(s, i.rs3), negate_addend);
@@ -356,7 +367,7 @@ COSTAR_RISCV_INLINE Next float_sign(State& s, const Insn& i, Env& env, F sign_of
 }
 template <class Bits, class Env, class F>
 COSTAR_RISCV_INLINE Next float_compare(State& s, const Insn& i, Env& env, F holds) {
-  return unrounded(s, i, env, [&](sf::Context& context) {
+  return unrounded(s, i, env, [&](sf::Context& context) COSTAR_RISCV_INLINED {
     return set(s, i, holds(context, read_float<Bits>(s, i.rs1), read_float<Bits>(s, i.rs2)));
   });
 }
@@ -407,16 +418,16 @@ COSTAR_RISCV_DEFINE_FLOAT(Fadd, return float_binary<Bits>(s, i, env, sf::add<Bit
 COSTAR_RISCV_DEFINE_FLOAT(Fsub, return float_binary<Bits>(s, i, env, sf::subtract<Bits>);)
 COSTAR_RISCV_DEFINE_FLOAT(Fmul, return float_binary<Bits>(s, i, env, sf::multiply<Bits>);)
 COSTAR_RISCV_DEFINE_FLOAT(Fdiv, return float_binary<Bits>(s, i, env, sf::divide<Bits>);)
-COSTAR_RISCV_DEFINE_FLOAT(Fsqrt, return rounded(s, i, env, [&](sf::Context& context) {
+COSTAR_RISCV_DEFINE_FLOAT(Fsqrt, return rounded(s, i, env, [&](sf::Context& context) COSTAR_RISCV_INLINED {
   return write_float(s, i, sf::square_root(context, read_float<Bits>(s, i.rs1)));
 });)
 COSTAR_RISCV_DEFINE_FLOAT(Fsgnj, return float_sign<Bits>(s, i, env, [](Bits, Bits b) { return b; });)
 COSTAR_RISCV_DEFINE_FLOAT(Fsgnjn, return float_sign<Bits>(s, i, env, [](Bits, Bits b) { return ~b; });)
 COSTAR_RISCV_DEFINE_FLOAT(Fsgnjx, return float_sign<Bits>(s, i, env, [](Bits a, Bits b) { return a ^ b; });)
-COSTAR_RISCV_DEFINE_FLOAT(Fmin, return unrounded(s, i, env, [&](sf::Context& context) {
+COSTAR_RISCV_DEFINE_FLOAT(Fmin, return unrounded(s, i, env, [&](sf::Context& context) COSTAR_RISCV_INLINED {
   return write_float(s, i, sf::minimum(context, read_float<Bits>(s, i.rs1), read_float<Bits>(s, i.rs2)));
 });)
-COSTAR_RISCV_DEFINE_FLOAT(Fmax, return unrounded(s, i, env, [&](sf::Context& context) {
+COSTAR_RISCV_DEFINE_FLOAT(Fmax, return unrounded(s, i, env, [&](sf::Context& context) COSTAR_RISCV_INLINED {
   return write_float(s, i, sf::maximum(context, read_float<Bits>(s, i.rs1), read_float<Bits>(s, i.rs2)));
 });)
 COSTAR_RISCV_DEFINE_FLOAT(Feq, return float_compare<Bits>(s, i, env, sf::equal<Bits>);)
@@ -427,13 +438,13 @@ COSTAR_RISCV_DEFINE_FLOAT(Fclass, if (float_off(s)) return env.illegal(i);
 
 template <class Integer, class Bits, class Env>
 COSTAR_RISCV_INLINE Next float_to_integer(State& s, const Insn& i, Env& env) {
-  return rounded(s, i, env, [&](sf::Context& context) {
+  return rounded(s, i, env, [&](sf::Context& context) COSTAR_RISCV_INLINED {
     return set(s, i, static_cast<uint32_t>(sf::to_integer<Integer>(context, read_float<Bits>(s, i.rs1))));
   });
 }
 template <class Bits, class Integer, class Env>
 COSTAR_RISCV_INLINE Next integer_to_float(State& s, const Insn& i, Env& env) {
-  return rounded(s, i, env, [&](sf::Context& context) {
+  return rounded(s, i, env, [&](sf::Context& context) COSTAR_RISCV_INLINED {
     return write_float(s, i, sf::from_integer<Bits>(context, int64_t{static_cast<Integer>(s.x[i.rs1])}));
   });
 }
@@ -446,12 +457,12 @@ COSTAR_RISCV_DEFINE(FcvtSWu) { return integer_to_float<uint32_t, uint32_t>(s, i,
 COSTAR_RISCV_DEFINE(FcvtDW) { return integer_to_float<uint64_t, int32_t>(s, i, env); }
 COSTAR_RISCV_DEFINE(FcvtDWu) { return integer_to_float<uint64_t, uint32_t>(s, i, env); }
 COSTAR_RISCV_DEFINE(FcvtSD) {
-  return rounded(s, i, env, [&](sf::Context& context) {
+  return rounded(s, i, env, [&](sf::Context& context) COSTAR_RISCV_INLINED {
     return write_float(s, i, sf::convert<uint32_t>(context, read_float<uint64_t>(s, i.rs1)));
   });
 }
 COSTAR_RISCV_DEFINE(FcvtDS) {
-  return rounded(s, i, env, [&](sf::Context& context) {
+  return rounded(s, i, env, [&](sf::Context& context) COSTAR_RISCV_INLINED {
     return write_float(s, i, sf::convert<uint64_t>(context, read_float<uint32_t>(s, i.rs1)));
   });
 }

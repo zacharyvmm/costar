@@ -420,7 +420,11 @@ COSTAR_OP(Qdsub) { return saturating_sum(c.s, i, true, true), Flow::Next; }
 // The 36 lane-by-lane additions and subtractions.  `amount` is the operation
 // (ADD8 ADD16 ASX - SUB8 SUB16 SAX) and `imm` the prefix: 0 plain (sets GE),
 // 1 Q, 2 H, and 4 more if unsigned.
-inline void parallel(State& s, unsigned operation, unsigned prefix, uint32_t n, uint32_t m, unsigned rd) {
+// Without the State, which a call would keep in memory in generated code.
+struct Lanes {
+  uint32_t result, ge;
+};
+inline Lanes parallel(unsigned operation, unsigned prefix, uint32_t n, uint32_t m) {
   const bool bytes = (operation & 3) == 0, is_unsigned = (prefix & 4) != 0;
   const unsigned kind = prefix & 3, width = bytes ? 8 : 16, lanes = 32 / width;
   const uint32_t lane_mask = (1u << width) - 1;
@@ -450,11 +454,12 @@ inline void parallel(State& s, unsigned operation, unsigned prefix, uint32_t n, 
     }
     result |= (static_cast<uint32_t>(value) & lane_mask) << shift;
   }
-  if (kind == 0) s.ge = ge;
-  s.r[rd] = result;
+  return {result, ge};
 }
 COSTAR_OP(Parallel) {
-  parallel(c.s, i.amount, i.imm, reg(c.s, i.rn), reg(c.s, i.rm), i.rd);
+  const Lanes lanes = parallel(i.amount, i.imm, reg(c.s, i.rn), reg(c.s, i.rm));
+  if ((i.imm & 3) == 0) c.s.ge = lanes.ge;
+  c.s.r[i.rd] = lanes.result;
   return Flow::Next;
 }
 
@@ -673,20 +678,49 @@ COSTAR_ALWAYS_INLINE Block block_of(const State& s, const Insn& i, uint32_t word
   const uint32_t base = reg(s, i.rn), size = words * 4;
   return i.has(Insn::kPreIndex) ? Block{base - size, base - size} : Block{base, base + size};
 }
+// Generated code has a Cpu for each kind of block, that accesses it as a whole:
+// kBlock is i.imm, or i.amount of the floating-point operations.
+template <class Cpu>
+concept KnowsBlock = requires { Cpu::kBlock; };
+// Calls f(n) for every n below `end`, without a loop, until one returns false.
+template <unsigned end, unsigned n = 0, class Function>
+COSTAR_ALWAYS_INLINE bool each(const Function& f) {
+  if constexpr (n == end) {
+    return true;
+  } else {
+    return f(n) && each<end, n + 1>(f);
+  }
+}
+// Calls f(n) for every register in `list`.
+template <uint32_t list, class Function>
+COSTAR_ALWAYS_INLINE void each_register(const Function& f) {
+  if constexpr (list != 0) {
+    f(static_cast<unsigned>(std::countr_zero(list)));
+    each_register<list & (list - 1)>(f);
+  }
+}
 COSTAR_OP(Ldm) {
   const Block block = block_of(c.s, i, static_cast<uint32_t>(std::popcount(i.imm)));
   if (i.has(Insn::kWriteback) && !within_limit(c, i.rn, block.updated)) return Flow::Fault;
   uint32_t values[16];
-  uint32_t address = block.start;
   unsigned count = 0;
-  for (uint32_t list = i.imm; list != 0; list &= list - 1) {
-    if (!c.template load<4>(address, values[count++], Insn::kAligned)) return Flow::Fault;
-    address += 4;
+  if constexpr (KnowsBlock<Cpu>) {
+    if (!c.template load_block<std::popcount(Cpu::kBlock)>(block.start, values)) return Flow::Fault;
+  } else {
+    uint32_t address = block.start;
+    for (uint32_t list = i.imm; list != 0; list &= list - 1) {
+      if (!c.template load<4>(address, values[count++], Insn::kAligned)) return Flow::Fault;
+      address += 4;
+    }
   }
   const uint32_t base = reg(c.s, i.rn);
   if (i.has(Insn::kWriteback)) write_base(c.s, i.rn, block.updated);
   count = 0;
-  for (uint32_t list = i.imm & 0x7FFF; list != 0; list &= list - 1) c.s.r[std::countr_zero(list)] = values[count++];
+  if constexpr (KnowsBlock<Cpu>) {
+    each_register<Cpu::kBlock & 0x7FFF>([&](unsigned n) __attribute__((always_inline)) { c.s.r[n] = values[count++]; });
+  } else {
+    for (uint32_t list = i.imm & 0x7FFF; list != 0; list &= list - 1) c.s.r[std::countr_zero(list)] = values[count++];
+  }
   if ((i.imm & 0x8000) == 0) return Flow::Next;
   const Flow flow = exchange(c, values[count]);
   if (flow == Flow::Fault && i.has(Insn::kWriteback)) c.s.r[i.rn] = base;
@@ -695,10 +729,17 @@ COSTAR_OP(Ldm) {
 COSTAR_OP(Stm) {
   const Block block = block_of(c.s, i, static_cast<uint32_t>(std::popcount(i.imm)));
   if (i.has(Insn::kWriteback) && !within_limit(c, i.rn, block.updated)) return Flow::Fault;
-  uint32_t address = block.start;
-  for (uint32_t list = i.imm; list != 0; list &= list - 1) {
-    if (!c.template store<4>(address, c.s.r[std::countr_zero(list)], Insn::kAligned)) return Flow::Fault;
-    address += 4;
+  if constexpr (KnowsBlock<Cpu>) {
+    uint32_t values[16];
+    unsigned count = 0;
+    each_register<Cpu::kBlock>([&](unsigned n) __attribute__((always_inline)) { values[count++] = c.s.r[n]; });
+    if (!c.template store_block<std::popcount(Cpu::kBlock)>(block.start, values)) return Flow::Fault;
+  } else {
+    uint32_t address = block.start;
+    for (uint32_t list = i.imm; list != 0; list &= list - 1) {
+      if (!c.template store<4>(address, c.s.r[std::countr_zero(list)], Insn::kAligned)) return Flow::Fault;
+      address += 4;
+    }
   }
   if (i.has(Insn::kWriteback)) write_base(c.s, i.rn, block.updated);
   return Flow::Next;
@@ -799,15 +840,30 @@ COSTAR_ALWAYS_INLINE bool fp_ready(Cpu& c) {
   return c.s.fp_ready != 0 || c.prepare_fp();
 }
 
+// FPSCR for a function that adds to its flags: a copy, which goes back at the
+// end of the statement.  Shown the State itself, a call would keep all of it in
+// memory in generated code.
+class Status {
+ public:
+  COSTAR_ALWAYS_INLINE explicit Status(State& state) : state_(state), value_(state.fpscr) {}
+  Status(const Status&) = delete;
+  COSTAR_ALWAYS_INLINE ~Status() { state_.fpscr = value_; }
+  COSTAR_ALWAYS_INLINE operator uint32_t&() { return value_; }
+
+ private:
+  State& state_;
+  uint32_t value_;
+};
+
 // rd = function(rd, rn, rm), in either precision.
 template <class Cpu, class Function>
 COSTAR_ALWAYS_INLINE Flow fp_operation(Cpu& c, const Insn& i, Function function) {
   if (!fp_ready(c)) return Flow::Fault;
   State& s = c.s;
   if (i.has(Insn::kDouble)) {
-    write_d(s, i.rd, function(read_d(s, i.rd), read_d(s, i.rn & 15), read_d(s, i.rm & 15), s.fpscr));
+    write_d(s, i.rd, function(read_d(s, i.rd), read_d(s, i.rn & 15), read_d(s, i.rm & 15), Status(s)));
   } else {
-    s.s[i.rd] = function(s.s[i.rd], s.s[i.rn], s.s[i.rm], s.fpscr);
+    s.s[i.rd] = function(s.s[i.rd], s.s[i.rn], s.s[i.rm], Status(s));
   }
   return Flow::Next;
 }
@@ -862,8 +918,8 @@ COSTAR_OP(Vcmp) {  // rd with rm, or with zero (kPreIndex)
   const bool with_zero = i.has(Insn::kPreIndex), quiet_is_invalid = i.has(Insn::kVariant);
   const uint32_t flags =
       i.has(Insn::kDouble)
-          ? fp::compare(read_d(s, i.rd), with_zero ? uint64_t{0} : read_d(s, i.rm & 15), quiet_is_invalid, s.fpscr)
-          : fp::compare(s.s[i.rd], with_zero ? 0u : s.s[i.rm], quiet_is_invalid, s.fpscr);
+          ? fp::compare(read_d(s, i.rd), with_zero ? uint64_t{0} : read_d(s, i.rm & 15), quiet_is_invalid, Status(s))
+          : fp::compare(s.s[i.rd], with_zero ? 0u : s.s[i.rm], quiet_is_invalid, Status(s));
   s.fpscr = (s.fpscr & 0x0FFF'FFFF) | flags;
   return Flow::Next;
 }
@@ -877,9 +933,9 @@ COSTAR_OP(Vrint) {
 COSTAR_OP(VcvtPrecision) {
   if (!fp_ready(c)) return Flow::Fault;
   if (i.has(Insn::kDouble)) {
-    c.s.s[i.rd] = fp::to_single(read_d(c.s, i.rm & 15), c.s.fpscr);
+    c.s.s[i.rd] = fp::to_single(read_d(c.s, i.rm & 15), Status(c.s));
   } else {
-    write_d(c.s, i.rd, fp::to_double(c.s.s[i.rm], c.s.fpscr));
+    write_d(c.s, i.rd, fp::to_double(c.s.s[i.rm], Status(c.s)));
   }
   return Flow::Next;
 }
@@ -887,16 +943,16 @@ COSTAR_OP(VcvtFromHalf) {
   if (!fp_ready(c)) return Flow::Fault;
   const auto value = static_cast<uint16_t>(c.s.s[i.rm] >> (i.has(Insn::kVariant) ? 16 : 0));
   if (i.has(Insn::kDouble)) {
-    write_d(c.s, i.rd, fp::from_half<uint64_t>(value, c.s.fpscr));
+    write_d(c.s, i.rd, fp::from_half<uint64_t>(value, Status(c.s)));
   } else {
-    c.s.s[i.rd] = fp::from_half<uint32_t>(value, c.s.fpscr);
+    c.s.s[i.rd] = fp::from_half<uint32_t>(value, Status(c.s));
   }
   return Flow::Next;
 }
 COSTAR_OP(VcvtToHalf) {  // the other half of rd is kept
   if (!fp_ready(c)) return Flow::Fault;
-  const uint32_t value = i.has(Insn::kDouble) ? fp::to_half(read_d(c.s, i.rm & 15), c.s.fpscr)
-                                              : fp::to_half(c.s.s[i.rm], c.s.fpscr);
+  const uint32_t value = i.has(Insn::kDouble) ? fp::to_half(read_d(c.s, i.rm & 15), Status(c.s))
+                                              : fp::to_half(c.s.s[i.rm], Status(c.s));
   const uint32_t old = c.s.s[i.rd];
   c.s.s[i.rd] = i.has(Insn::kVariant) ? value << 16 | (old & 0xFFFF) : (old & 0xFFFF'0000) | value;
   return Flow::Next;
@@ -906,8 +962,8 @@ COSTAR_OP(VcvtToInt) {
   const auto rounding = static_cast<Rounding>(i.amount);
   const bool is_unsigned = i.has(Insn::kUnsigned);
   c.s.s[i.rd] = i.has(Insn::kDouble)
-                    ? fp::to_integer(read_d(c.s, i.rm & 15), 32, 0, is_unsigned, rounding, c.s.fpscr)
-                    : fp::to_integer(c.s.s[i.rm], 32, 0, is_unsigned, rounding, c.s.fpscr);
+                    ? fp::to_integer(read_d(c.s, i.rm & 15), 32, 0, is_unsigned, rounding, Status(c.s))
+                    : fp::to_integer(c.s.s[i.rm], 32, 0, is_unsigned, rounding, Status(c.s));
   return Flow::Next;
 }
 COSTAR_OP(VcvtFromInt) {
@@ -915,9 +971,9 @@ COSTAR_OP(VcvtFromInt) {
   const bool is_unsigned = i.has(Insn::kUnsigned);
   const uint32_t value = c.s.s[i.rm];
   if (i.has(Insn::kDouble)) {
-    write_d(c.s, i.rd, fp::from_integer<uint64_t>(value, 32, 0, is_unsigned, false, c.s.fpscr));
+    write_d(c.s, i.rd, fp::from_integer<uint64_t>(value, 32, 0, is_unsigned, false, Status(c.s)));
   } else {
-    c.s.s[i.rd] = fp::from_integer<uint32_t>(value, 32, 0, is_unsigned, false, c.s.fpscr);
+    c.s.s[i.rd] = fp::from_integer<uint32_t>(value, 32, 0, is_unsigned, false, Status(c.s));
   }
   return Flow::Next;
 }
@@ -926,8 +982,8 @@ COSTAR_OP(VcvtToFixed) {
   if (!fp_ready(c)) return Flow::Fault;
   const bool is_unsigned = i.has(Insn::kUnsigned), dp = i.has(Insn::kDouble);
   const uint32_t value =
-      dp ? fp::to_integer(read_d(c.s, i.rd), i.imm, i.amount, is_unsigned, Rounding::Zero, c.s.fpscr)
-         : fp::to_integer(c.s.s[i.rd], i.imm, i.amount, is_unsigned, Rounding::Zero, c.s.fpscr);
+      dp ? fp::to_integer(read_d(c.s, i.rd), i.imm, i.amount, is_unsigned, Rounding::Zero, Status(c.s))
+         : fp::to_integer(c.s.s[i.rd], i.imm, i.amount, is_unsigned, Rounding::Zero, Status(c.s));
   if (dp) {
     const bool negative = !is_unsigned && (value >> 31) != 0;
     write_d(c.s, i.rd, negative ? 0xFFFF'FFFF'0000'0000 | value : value);
@@ -941,9 +997,9 @@ COSTAR_OP(VcvtFromFixed) {
   const bool is_unsigned = i.has(Insn::kUnsigned);
   if (i.has(Insn::kDouble)) {
     const auto value = static_cast<uint32_t>(read_d(c.s, i.rd));
-    write_d(c.s, i.rd, fp::from_integer<uint64_t>(value, i.imm, i.amount, is_unsigned, true, c.s.fpscr));
+    write_d(c.s, i.rd, fp::from_integer<uint64_t>(value, i.imm, i.amount, is_unsigned, true, Status(c.s)));
   } else {
-    c.s.s[i.rd] = fp::from_integer<uint32_t>(c.s.s[i.rd], i.imm, i.amount, is_unsigned, true, c.s.fpscr);
+    c.s.s[i.rd] = fp::from_integer<uint32_t>(c.s.s[i.rd], i.imm, i.amount, is_unsigned, true, Status(c.s));
   }
   return Flow::Next;
 }
@@ -973,10 +1029,18 @@ COSTAR_OP(Vldm) {  // `amount` registers from rd; the block is `imm` bytes
   if (!fp_ready(c)) return Flow::Fault;
   const Block block = block_of(c.s, i, i.imm / 4);
   if (i.has(Insn::kWriteback) && !within_limit(c, i.rn, block.updated)) return Flow::Fault;
-  for (unsigned n = 0; n < i.amount; ++n) {
+  const auto load = [&](unsigned n) __attribute__((always_inline)) {
     uint32_t value;
-    if (!c.template load<4>(block.start + 4 * n, value, Insn::kAligned)) return Flow::Fault;
+    if (!c.template load<4>(block.start + 4 * n, value, Insn::kAligned)) return false;
     c.s.s[i.rd + n] = value;
+    return true;
+  };
+  if constexpr (KnowsBlock<Cpu>) {
+    if (!each<Cpu::kBlock>(load)) return Flow::Fault;
+  } else {
+    for (unsigned n = 0; n < i.amount; ++n) {
+      if (!load(n)) return Flow::Fault;
+    }
   }
   if (i.has(Insn::kWriteback)) write_base(c.s, i.rn, block.updated);
   return Flow::Next;
@@ -985,8 +1049,15 @@ COSTAR_OP(Vstm) {
   if (!fp_ready(c)) return Flow::Fault;
   const Block block = block_of(c.s, i, i.imm / 4);
   if (i.has(Insn::kWriteback) && !within_limit(c, i.rn, block.updated)) return Flow::Fault;
-  for (unsigned n = 0; n < i.amount; ++n) {
-    if (!c.template store<4>(block.start + 4 * n, c.s.s[i.rd + n], Insn::kAligned)) return Flow::Fault;
+  const auto store = [&](unsigned n) __attribute__((always_inline)) {
+    return c.template store<4>(block.start + 4 * n, c.s.s[i.rd + n], Insn::kAligned);
+  };
+  if constexpr (KnowsBlock<Cpu>) {
+    if (!each<Cpu::kBlock>(store)) return Flow::Fault;
+  } else {
+    for (unsigned n = 0; n < i.amount; ++n) {
+      if (!store(n)) return Flow::Fault;
+    }
   }
   if (i.has(Insn::kWriteback)) write_base(c.s, i.rn, block.updated);
   return Flow::Next;

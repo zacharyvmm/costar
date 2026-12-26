@@ -17,7 +17,8 @@ inline constexpr uint8_t kInstructionOps = static_cast<uint8_t>(Op::CmMva01s) + 
 inline constexpr Op kNotDecoded = static_cast<Op>(kInstructionOps);         // decode it, then execute it
 inline constexpr Op kEndOfPage = static_cast<Op>(kInstructionOps + 1);      // go to the next page
 inline constexpr Op kBreakpointHere = static_cast<Op>(kInstructionOps + 2);
-inline constexpr unsigned kInterpreterOps = kInstructionOps + 3;
+inline constexpr Op kTranslatedHere = static_cast<Op>(kInstructionOps + 3);  // enter translated code
+inline constexpr unsigned kInterpreterOps = kInstructionOps + 4;
 
 // The decoded instructions of one Bus page, one slot per halfword.
 struct CodePage {
@@ -47,6 +48,7 @@ class CodeCache {
   void remapped(uint32_t address, const uint8_t* memory);
   // Decode the instruction at `address` again when it is next executed.
   void forget(uint32_t address);
+  void forget_all();
 
  private:
   void drop(CodePage& page);

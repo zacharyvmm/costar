@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
-#include <iterator>
 #include <stdexcept>
 
 namespace costar::target {
@@ -120,9 +119,12 @@ bool is_target_elf(const std::filesystem::path& file) {
 }
 
 ElfImage load_elf(const std::filesystem::path& file) {
+  std::error_code error;
+  const uintmax_t size = std::filesystem::file_size(file, error);
+  std::vector<uint8_t> bytes(error ? 0 : size);
   std::ifstream in(file, std::ios::binary);
-  if (!in) throw std::runtime_error(file.string() + ": can't be read");
-  const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(in), {}};
+  const bool read = in && in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  if (error || !read) throw std::runtime_error(file.string() + ": can't be read");
   return parse_elf(bytes, file.string());
 }
 

@@ -20,6 +20,7 @@
 #include "costar/target/riscv/ops.hpp"
 #include "costar/target/riscv/pmp.hpp"
 #include "costar/target/riscv/semihosting.hpp"
+#include "costar/target/translate/tier.hpp"
 
 namespace costar::target::riscv {
 
@@ -61,6 +62,9 @@ class Hart final : public Core {
   bool set_watchpoint(uint32_t address, uint32_t size, Watch kind, bool on) override;
   std::optional<uint32_t> watch_hit() const override { return watch_hit_; }
   bool observe(InstructionObserver* observer) override;
+
+  std::shared_ptr<const translate::Frontend> translator() const override;
+  void use(std::shared_ptr<const translate::Library> library) override;
 
   void state(StateIo& io) override;
 
@@ -109,6 +113,11 @@ class Hart final : public Core {
     uint8_t threshold = 0;       // mintthresh
     bool table_fault = false;    // mcause.minhv: mepc is the address of a vector
   };
+  // What translated code may use directly, in one privilege mode.
+  struct DirectMemory {
+    bool known = false;
+    translate::Window ram, rom;
+  };
   struct Env;  // for ops.hpp
 
   // ── Executing (hart.cpp) ────────────────────────────────────────────
@@ -127,6 +136,17 @@ class Hart final : public Core {
   void check_watchpoints(uint32_t address, unsigned width, Watch kind);
   void memory_changed(uint32_t address, uint32_t size);
   void flush_tlbs();
+
+  // ── Translated code (hart.cpp) ──────────────────────────────────────
+  void allow_nothing_yet();
+  bool prepare_tier();
+  static Hart& hart_of(translate::Context& context) { return *static_cast<Hart*>(context.core); }
+  translate::Outcome outcome(Next next);
+  static translate::Loaded load_for_tier(translate::Context& context, uint32_t address, uint32_t how, uint32_t pc,
+                                         uint64_t left);
+  static translate::Outcome store_for_tier(translate::Context& context, uint32_t address, uint32_t how, uint32_t value,
+                                           uint32_t pc, uint64_t left);
+  static translate::Exit execute_for_tier(translate::Context& context, uint32_t pc, uint64_t left);
 
   // ── Traps (hart.cpp) ────────────────────────────────────────────────
   Next raise(Cause cause, uint32_t value);
@@ -220,6 +240,10 @@ class Hart final : public Core {
   Tlb* fetch_tlb_ = &tlbs_[1];
   Tlb* data_tlb_ = &tlbs_[1];  // user mode's too in machine mode with mstatus.MPRV
   Privilege data_privilege_ = Privilege::Machine;
+  std::unique_ptr<translate::Tier> tier_;  // nullptr: there is no translated code
+  std::array<DirectMemory, 2> direct_memory_;        // of user and machine mode
+  std::array<std::optional<bool>, 2> code_allowed_;  // likewise: they may execute all translated code
+  bool tier_stale_ = true;                           // prepare_tier() has something to do
 };
 
 // Adds the RISC-V cores and their peripherals to the catalog.

@@ -52,6 +52,13 @@ void TargetCpu::power_on(Time now) {
   for (const auto& [target, value] : inputs_) system_->input(target.first, target.second, value);
 }
 
+void TargetCpu::translate() {
+  if (translation_ == nullptr) {
+    translation_ = translate::Translation::of(firmware_, firmware_name_, system_->core().translator(), spec_.translate);
+  }
+  system_->use(translation_);
+}
+
 void TargetCpu::power_off() {
   if (!system_) return;
   for (const MemorySpec& memory : spec_.board.memories) {
@@ -61,6 +68,7 @@ void TargetCpu::power_off() {
 }
 
 void TargetCpu::start_system() {
+  translate();
   for (const uint32_t address : breakpoints_) system_->core().set_breakpoint(address, true);
   if (watcher_ != nullptr) watcher_->started(*system_);
 }

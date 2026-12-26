@@ -386,13 +386,14 @@ class Parser {
       if (other.name == spec.name) fail("two machines are named '" + spec.name + "'");
     }
     if (t.contains("qemu")) return qemu_machine(t, std::move(spec), what);
-    allow_keys(t, what, {"name", "image", "board", "devices", "stack_check", "cpu"});
+    allow_keys(t, what, {"name", "image", "board", "devices", "stack_check", "cpu", "translate"});
     if (const auto image = optional_string(t, "image", what)) spec.image = find_image(*image, what);
     if (spec.image && target::is_target_elf(*spec.image)) return target_machine(t, std::move(spec), what);
     if (t.contains("board")) {
       fail(what + ": a board goes with a target binary (an ELF for Arm or RISC-V)" +
            (spec.image ? ", which " + spec.image->string() + " is not" : ""));
     }
+    if (t.contains("translate")) fail(what + ": translate is for target binaries (an ELF for Arm or RISC-V)");
     if (const toml::node* check = t.get("stack_check")) {
       if (!spec.image) fail(what + ": stack_check needs an image (a passive machine has no threads)");
       spec.stack_check = stack_check(*check, scenario_.stack_check.value_or(StackCheck{}), what);
@@ -522,7 +523,10 @@ class Parser {
       fail(what + ": " + spec.image->filename().string() +
            " is a target binary, so it needs a board = \"<name, or a file.toml>\"");
     }
-    target::TargetSpec target{.board = load_board(*board, what), .types = boards_.types};
+    const std::string translate = optional_string(t, "translate", what).value_or("auto");
+    const auto mode = target::translate::parse_mode(translate);
+    if (!mode) fail(what + ": translate is \"off\", \"auto\" or \"wait\", not \"" + translate + "\"");
+    target::TargetSpec target{.board = load_board(*board, what), .types = boards_.types, .translate = *mode};
     for_each_device(t, what, [&](const toml::table& device) {
       const std::string name = required_string(device, "name", what + ": a device");
       const std::string named = what + ", device '" + name + "'";

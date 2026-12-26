@@ -14,6 +14,7 @@
 #include "costar/target/core.hpp"
 #include "costar/target/elf.hpp"
 #include "costar/target/peripheral.hpp"
+#include "costar/target/translate/translation.hpp"
 #include "costar/time.hpp"
 
 namespace costar::target {
@@ -64,6 +65,10 @@ class System final : private Chip {
   // Chip reset: cores and peripherals, not memory contents.
   void reset();
 
+  // Go on with translated code once there is some.  It changes nothing but the
+  // speed.  nullptr: keep to the interpreter.
+  void use(std::shared_ptr<translate::Translation> translation) { translation_ = std::move(translation); }
+
   // ── Parts ───────────────────────────────────────────────────────────
   Core& core() { return *core_; }
   Bus& bus() { return bus_; }
@@ -99,6 +104,7 @@ class System final : private Chip {
   void stop(int status) override;
   void unsupported(std::string message) override;
 
+  void run_core(uint64_t budget);
   void run_deadlines();
   void find_next_deadline();
   Time time_at(uint64_t cycles) const;
@@ -113,6 +119,7 @@ class System final : private Chip {
   Bus bus_;
   std::vector<Part> parts_;  // in board order
   std::unique_ptr<Core> core_;
+  std::shared_ptr<translate::Translation> translation_;  // until the core has it
 
   // Cycle `base_cycles_` starts at `base_time_`, and cycles take 1/hz_ s.
   uint64_t hz_;
