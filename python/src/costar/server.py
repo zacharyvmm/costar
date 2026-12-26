@@ -41,7 +41,8 @@ def shipped_files() -> List[Path]:
 class Server:
     """A costar-grpc process listening on a free local port.  A context
     manager: on exit it is shut down cleanly (SIGTERM), which closes its
-    sessions.
+    sessions.  It also shuts down when this process ends without that, even
+    if it is killed.
 
         with Server("build/costar-grpc") as server, server.client() as client:
             ...
@@ -55,8 +56,10 @@ class Server:
         if path is None:
             raise FileNotFoundError(f"cannot find the costar-grpc server {os.fspath(executable)!r}")
         self.executable = path
-        self._process = subprocess.Popen([path, "--listen", f"{host}:0", *args], stdin=subprocess.DEVNULL,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="backslashreplace")
+        # The system closes its standard input with this process.
+        self._process = subprocess.Popen([path, "--listen", f"{host}:0", "--until-stdin-ends", *args],
+                                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                         text=True, errors="backslashreplace")
         # The server says which port it got: "costar-grpc: listening on HOST:PORT".
         lines: queue.Queue = queue.Queue()
         self._reader = threading.Thread(target=self._read_stderr, args=(lines,), daemon=True)
@@ -108,6 +111,7 @@ class Server:
             except subprocess.TimeoutExpired:
                 self._process.kill()
                 self._process.wait()
+        self._process.stdin.close()
         self._reader.join(timeout)
         return self._process.returncode
 

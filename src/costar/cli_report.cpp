@@ -281,8 +281,7 @@ void HostRecording::add(Time at, const Endpoint& endpoint, const Frame& frame) {
 }
 
 void HostRecording::write(const Run& run) {
-  fs::path golden = file_;
-  golden.replace_extension(".trace");
+  const fs::path golden = golden_of(file_);
   std::string text = "# Recorded by costar run --record: what came from the host, as inputs.\n";
   text += "extends = " + toml_string(fs::relative(scenario_.file, fs::absolute(file_).parent_path()).generic_string()) + '\n';
   if (!overrides_.empty()) {

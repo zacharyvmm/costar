@@ -24,6 +24,8 @@ struct ServeOptions {
   // saved have processes of their own, if this one has no other threads yet:
   // they go back faster, and a crash ends only the session.
   bool in_process = false;
+  // Shut down when standard input ends, as for SIGTERM.
+  bool until_stdin_ends = false;
 };
 
 // Serve the API at `address` (for example "127.0.0.1:9321", or port 0 for

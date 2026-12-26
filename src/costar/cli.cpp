@@ -321,6 +321,16 @@ int run_command(const Options& options, const PlantFactories& plants, const Boar
   if (options.record_file && scenario.bridges.empty() && !options.console) {
     throw std::runtime_error("--record: nothing comes from the host in " + scenario.name + " (no [[bridge]], no --console)");
   }
+  if (options.record_file) {
+    std::error_code error;  // the file may not exist yet
+    if (HostRecording::golden_of(*options.record_file) == *options.record_file) {
+      throw UsageError("--record: " + options.record_file->string() +
+                       " is where the trace would go: name the scenario something else, like session.toml");
+    }
+    if (fs::equivalent(*options.record_file, scenario.file, error)) {
+      throw UsageError("--record: " + options.record_file->string() + " is the scenario that runs: name another file");
+    }
+  }
   std::optional<HostRecording> recording;
   if (options.record_file) recording.emplace(*options.record_file, scenario, options.overrides);
   TraceOutputs outputs(scenario, trace_filter(scenario, options), options.format,

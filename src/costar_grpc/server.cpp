@@ -1,8 +1,10 @@
 #include "costar_grpc/server.hpp"
 
 #include <signal.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -527,6 +529,16 @@ int serve(const std::string& address, PlantFactories plants, const ServeOptions&
   if (listening.ends_with(":0")) listening.replace(listening.size() - 1, 1, std::to_string(port));
   std::cerr << "costar-grpc: listening on " << listening << std::endl;
 
+  if (options.until_stdin_ends) {
+    std::thread([] {  // waits for ever if the server is stopped otherwise
+      char ignored[256];
+      ssize_t size = 0;
+      do {
+        size = read(STDIN_FILENO, ignored, sizeof ignored);
+      } while (size > 0 || (size < 0 && errno == EINTR));
+      kill(getpid(), SIGTERM);
+    }).detach();
+  }
   std::thread stopper([&] {
     int signal = 0;
     sigwait(&signals, &signal);
