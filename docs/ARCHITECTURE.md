@@ -1156,6 +1156,11 @@ src/costar/                         the engine (namespace costar)
               runs `test`'s scenarios in processes of their own, cli_report.*
               writes what they leave (trace outputs, goldens, artifacts, JUnit)
   debug.*     costar_debug_worlds and breaks, for debuggers
+  target/     binaries built for a microcontroller, on a simulated chip (§15)
+    system.*, bus.*, elf.*, board.hpp, core.hpp, peripheral.hpp, catalog.cpp
+    riscv/    the RV32 core, its interrupt controllers, SiFive's peripherals
+    gdb.*, history.*, debug_target.hpp      GDB server, going back in time
+    coverage.*, line_table.*                coverage and traces of a binary
 src/costar_grpc/                    the gRPC service over sessions (optional)
 proto/costar/v1/costar.proto        the remote API
 python/                             the Python client (package costar) and pytest plugin; tests/
@@ -1520,3 +1525,115 @@ Not ported:
   (§7), and `--watchdog` is now stall detection and `--timeout-s` (§2).
   Firmware watchdogs are devices (§6).
 - **Windows and macOS.** costar is built and tested on Linux only.
+
+## 15. Target binaries
+
+`src/costar/target/` runs the ELF file made for the real chip. A `BoardSpec`
+says which core, memories and peripherals there are; `System` builds them and
+owns the clock. One instruction takes one cycle, and a peripheral's deadline
+falls between two instructions, so the result is the same whatever slices the
+system is run in. Models reach the rest of the chip through `Chip` only. What
+firmware uses and a model doesn't have stops it with a message.
+
+### The RISC-V core
+
+`target/riscv/` is an RV32 core for microcontrollers: I or E, M, A, F, D, C,
+Zicsr, Zifencei, Zicntr, Zba, Zbb, Zbc, Zbs, Zcb, machine and user mode, and
+PMP. The core type's name in the board says which of them it has
+(`rv32imac`), or its `isa` parameter does; `hart.hpp` lists the others.
+There is no supervisor mode, no vector unit and no debug triggers: `tselect`
+reads as a core without any.
+
+```
+bytes ─decode.hpp→ Insn ─code_cache→ CodePage ─Hart::interpret()→ ops.hpp on HartState
+```
+
+- `decode.hpp` turns an instruction into a plain struct and executes nothing.
+  `ops.hpp` is the meaning of each one, inline functions over a plain state
+  struct, which generated code could call as well.
+- Code is decoded a page at a time. A page is decoded again when its memory
+  changes: by the firmware's own stores, by DMA, or by a debugger. A store to
+  code that was already decoded is seen at once, not only after `fence.i`.
+- Loads and stores to RAM go through a small table of pages that the PMP and
+  the bus allow, without a call.
+- Floating point is `softfloat.hpp`, on integers. The host's FPU only helps
+  where its result is sure to be the same, flags included.
+- An instruction that traps takes a cycle but doesn't count in `minstret`.
+  Taking an interrupt takes none.
+- Semihosting works in the usual way (`slli`, `ebreak`, `srai`): console,
+  time, exit and command line.
+
+Every interrupt goes through `Chip::set_irq` (`interrupts.hpp`). A board's
+source goes to the peripheral named `plic` or `clic`. Without either, it goes
+to the core's own Hazard3 controller (parameter `xh3irq`), or else to `mip`
+from bit 16. The PLIC and the CLINT drive bits of `mip` by lines above 1024.
+
+| Peripheral type | |
+|---|---|
+| `riscv-clint`, `riscv-plic` | As in QEMU's `virt` and SiFive's chips. |
+| `riscv-clic` | Draft 0.9, machine mode: levels, selective hardware vectoring, `mnxti`, `mscratchcsw`, registers in memory or by `miselect`. |
+| `ns16550`, `sifive-uart` | A costar channel each, with the bit times that their divisors set. |
+| `sifive-prci`, `-gpio`, `-aon`, `-pwm`, `sifive-test` | The FE310's clocks, pins, watchdog, RTC and PWM; QEMU's exit device. |
+
+Boards are functions in `boards.hpp`: `qemu_virt()`, QEMU's `virt` without
+flash, PCI and virtio, and `hifive1()`, without I2C and SPI.
+
+### Debugging
+
+`GdbServer` speaks GDB's remote protocol for a system of any architecture:
+registers with `target.xml`, memory, breakpoints, watchpoints, steps, and
+`monitor` commands for virtual time. Time stands still while the system is
+stopped. Reading a peripheral's registers from GDB has no side effects.
+
+With `History` around the system, `reverse-step` and `reverse-continue` work
+too. It keeps snapshots and whatever arrived from outside, and goes back by
+restoring one and running forward again. Effects that the outside has already
+seen are not repeated.
+
+```
+costar_run_elf --board qemu-virt --gdb 3333 firmware.elf
+riscv-none-elf-gdb firmware.elf -ex 'target remote :3333'
+```
+
+### Coverage and traces
+
+`Core::observe()` takes an `InstructionObserver`, which is told about every
+instruction. The core has a second copy of its loop for this, so it costs
+nothing when there is no observer. `coverage.hpp` has two:
+
+- `Coverage` counts how often each instruction ran and each conditional branch
+  was taken. With the ELF file's DWARF line table (versions 2 to 5) it writes
+  an lcov tracefile for lines, functions and branches. The binary is the one
+  that ships, without instrumentation.
+- `ExecutionTrace` writes a line of text for each run of instructions without
+  a jump: cycle, addresses, function and source line. A loop whose body has no
+  other jump takes one line, with a count. Others make it long: 15 ms of
+  firmware can be megabytes.
+
+```
+costar_run_elf --coverage firmware.info --trace firmware.trace firmware.elf
+genhtml firmware.info -o coverage
+```
+
+`observe()`, `set_watchpoint()` and `watch_hit()` are optional for a core. The
+defaults say that it can't; GDB then falls back to stepping for watchpoints.
+
+### Tests
+
+`costar_target_tests` needs no tools and no firmware. It replays a committed
+program of random instructions with the state that QEMU ended in. The other
+tests are registered in CTest, with the label `riscv`, if CMake finds their
+tools:
+
+| Tests | Compare with | Needs |
+|---|---|---|
+| `riscv_freertos` | the kernel's own demands | `COSTAR_RISCV_GCC` |
+| `riscv_gdb` | what a real GDB shows | and `COSTAR_RISCV_GDB` |
+| `riscv_coverage` | `addr2line` | `COSTAR_RISCV_GCC` |
+| `riscv_random`, `riscv_time` | QEMU: states, and virtual time with `-icount` | `COSTAR_QEMU_RISCV32` |
+| `riscv_tests` | riscv-tests | `COSTAR_RISCV_TESTS`, a checkout |
+| `riscv_arch_test_0` to `_7` | riscv-arch-test, with Sail as the reference | `COSTAR_RISCV_ARCH_TEST`, `COSTAR_SAIL_RISCV` |
+
+QEMU differs from the specification in places, where costar follows the
+specification: a misaligned AMO raises cause 6 (QEMU: 4). A timer interrupt is
+taken as soon as `mtime` reaches `mtimecmp`; QEMU takes it one instruction later.
