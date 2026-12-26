@@ -70,7 +70,6 @@ jobs:
           -DCOSTAR_ZEPHYR_BASE="$RUNNER_TEMP/zephyr"
           -DCOSTAR_ZEPHYR_PYTHON="$RUNNER_TEMP/venv/bin/python"
           -DCOSTAR_BUILD_GRPC=ON
-          -DCOSTAR_QEMU_PLUGIN=OFF
           -DCOSTAR_PYTHON="$RUNNER_TEMP/venv/bin/python"
 
       - name: Build

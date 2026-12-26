@@ -47,7 +47,7 @@ FROM base
 # for projects built in the image.
 COPY . /tmp/costar
 RUN cmake -S /tmp/costar -B /tmp/costar-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCOSTAR_BUILD_GRPC=ON -DCOSTAR_QEMU_PLUGIN=OFF -DCOSTAR_PYTHON=/opt/zephyr-venv/bin/python \
+      -DCOSTAR_BUILD_GRPC=ON -DCOSTAR_PYTHON=/opt/zephyr-venv/bin/python \
     && cmake --build /tmp/costar-build \
     && ctest --test-dir /tmp/costar-build --output-on-failure -j"$(nproc)" \
     && cmake --install /tmp/costar-build \

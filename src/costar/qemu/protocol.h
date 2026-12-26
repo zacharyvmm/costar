@@ -6,6 +6,9 @@
  * are a header followed by `payload` bytes of records, each a
  * costar_qemu_record and its data, padded to 8 bytes.  The two processes run
  * on one host, so numbers are in its byte order.
+ *
+ * Copyright (c) 2026 the costar authors
+ * SPDX-License-Identifier: MIT
  */
 #ifndef COSTAR_QEMU_PROTOCOL_H
 #define COSTAR_QEMU_PROTOCOL_H
