@@ -1,0 +1,6 @@
+mutex tick=5 inherited=4
+delayed until tick=fa
+delayed until tick=1f4
+delayed until tick=2ee
+delayed until tick=3e8
+queue in order=1 interrupts=3e taken=3e timer=64 float=1 sum=3e

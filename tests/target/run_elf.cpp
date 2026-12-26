@@ -5,9 +5,11 @@
 //
 //   --board NAME       qemu-virt (default), hifive1, or bare: 4 MiB of RAM at
 //                      0x80000000 with a CLINT and a PLIC, for test suites;
-//                      qemu-virt-clic: with a CLIC in place of the PLIC
+//                      qemu-virt-clic: with a CLIC in place of the PLIC;
+//                      cortex-m0 to cortex-m33: such a core and the memory of
+//                      arm/boards.hpp; lm3s6965evb
 //   --isa ISA          the core's, on qemu-virt and bare
-//   --hz N             its clock, there too
+//   --hz N             its clock, there too and on cortex-m*
 //   --param KEY=N      a core parameter
 //   --memory NAME=N    the size of one of the board's memories
 //   --start-ns N       virtual time at power-on
@@ -40,6 +42,8 @@
 #include <string>
 #include <vector>
 
+#include "arm/boards.hpp"
+#include "costar/target/arm/stellaris.hpp"
 #include "costar/target/coverage.hpp"
 #include "costar/target/gdb.hpp"
 #include "costar/target/history.hpp"
@@ -130,6 +134,11 @@ BoardSpec board(const Options& options) {
   if (options.hz != 0) virt.hz = options.hz;
   if (options.board == "bare") virt.ram_size = 4 << 20;
   BoardSpec spec = options.board == "hifive1" ? riscv::hifive1() : riscv::qemu_virt(virt);
+  if (options.board == "lm3s6965evb") spec = arm::lm3s6965evb();
+  if (options.board.starts_with("cortex-")) {
+    spec = plain_board(options.board.substr(7));
+    if (options.hz != 0) spec.core.hz = options.hz;
+  }
   if (options.board == "qemu-virt-clic") {
     std::erase_if(spec.peripherals, [](const auto& p) { return p.type == "riscv-plic"; });
     spec.peripherals.push_back({.type = "riscv-clic", .name = "clic", .base = 0x0D00'0000, .size = 0x5000});

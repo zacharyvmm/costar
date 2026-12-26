@@ -2,10 +2,8 @@
 // real GDB: riscv_gdb.py.
 #include <doctest/doctest.h>
 
-#include <deque>
-
-#include "costar/target/gdb.hpp"
 #include "costar/target/history.hpp"
+#include "gdb_script.hpp"
 #include "riscv_program.hpp"
 
 using namespace costar;
@@ -13,43 +11,6 @@ using namespace costar::target;
 using namespace costar::target::riscv::test;
 
 namespace {
-
-// A debugger that sends its packets one by one, without waiting, and hangs up.
-struct Script final : GdbSession::Line {
-  explicit Script(std::vector<std::string> packets) : packets(packets.begin(), packets.end()) {}
-  std::deque<std::string> packets;
-  std::string output;
-
-  void write(std::string_view bytes) override { output += bytes; }
-  std::optional<std::string> read(bool wait) override {
-    if (!wait) return "";
-    if (packets.empty()) return std::nullopt;
-    const std::string packet = packets.front();
-    packets.pop_front();
-    uint8_t sum = 0;
-    for (const char c : packet) sum = static_cast<uint8_t>(sum + static_cast<uint8_t>(c));
-    return std::format("${}#{:02x}", packet, sum);
-  }
-};
-
-// The answers to `packets`.
-std::vector<std::string> talk(DebugTarget& target, std::vector<std::string> packets) {
-  Script script(std::move(packets));
-  GdbSession(target, script).serve();
-  std::vector<std::string> answers;
-  for (size_t at = 0; (at = script.output.find('$', at)) != std::string::npos;) {
-    const size_t end = script.output.find('#', at);
-    answers.push_back(script.output.substr(at + 1, end - at - 1));
-    at = end;
-  }
-  return answers;
-}
-
-std::string hex(std::string_view text) {
-  std::string result;
-  for (const char c : text) result += std::format("{:02x}", static_cast<uint8_t>(c));
-  return result;
-}
 
 // Counts in s0, stores the count, prints its low byte every 256 rounds, and
 // sleeps for 1 ms after 1024.
