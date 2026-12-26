@@ -59,7 +59,10 @@ Hart::Hart(Chip& chip, Bus& bus, const CoreSpec& spec, std::string_view default_
   bus_.on_change([this](uint32_t address, uint32_t size) { memory_changed(address, size); });
 }
 
-void Hart::reset(uint32_t entry) {
+// The other parts are reset first and drive their lines then, so this has to
+// have happened by the time the first line changes.
+void Hart::find_controllers() {
+  controllers_found_ = true;
   timer_ = nullptr;
   controller_ = nullptr;
   clic_ = nullptr;
@@ -69,13 +72,17 @@ void Hart::reset(uint32_t entry) {
     if (timer_ == nullptr) timer_ = dynamic_cast<Timer*>(part);
     if (controller_ == nullptr) controller_ = dynamic_cast<InterruptController*>(part);
   }
+}
 
+void Hart::reset(uint32_t entry) {
+  find_controllers();
   state_ = {};
   state_.pc = entry;
   state_.mstatus = isa_.user ? 0 : mstatus::kMpp;
   asleep_ = false;
   not_retired_ = cycles_ = 0;
-  lines_ = mie_ = mtvec_ = mscratch_ = mepc_ = mcause_ = mtval_ = mcounteren_ = menvcfg_ = 0;
+  // The lines themselves are the other parts' business.
+  mie_ = mtvec_ = mscratch_ = mepc_ = mcause_ = mtval_ = mcounteren_ = menvcfg_ = 0;
   clic_state_ = {};
   if (hazard3_irqs_) hazard3_irqs_->reset();
   mcycle_ = minstret_ = {};
@@ -83,6 +90,7 @@ void Hart::reset(uint32_t entry) {
   semihosting_.reset();
   set_privilege(Privilege::Machine);
   flush_tlbs();
+  interrupts_changed();
   request_stop();
 }
 
@@ -609,6 +617,7 @@ void Hart::select_tlbs() {
 }
 
 void Hart::set_irq(unsigned line, bool level) {
+  if (!controllers_found_) find_controllers();
   if (line == kHartLines + kClicChanged) return interrupts_changed();
   if (line < kHartLines && controller_ != nullptr) return controller_->set_source(line, level);
   if (line < kHartLines && hazard3_irqs_ && line < hazard3_irqs_->size()) {

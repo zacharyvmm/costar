@@ -5,6 +5,7 @@
 #         [-DCONSUMER_ARGS=<cache settings for the consumer, separated by |>]
 #         [-DCONFIG=<configuration, for multi-config generators>] [-DGRPC=<costar built with gRPC>]
 #         -P install_consumer.cmake
+# Runs a target binary on an installed board.
 # Builds an image with each of the other image functions, then checks the
 # grpc component: found if costar has gRPC, an error if not;
 # and as an optional component, found if costar and gRPC both are, and else
@@ -38,6 +39,12 @@ run(${CMAKE_COMMAND} -E env CMAKE_PREFIX_PATH=${prefix_path}
     ${CMAKE_COMMAND} -S ${SOURCE} -B ${DIR}/build -G ${GENERATOR} ${consumer_args})
 run(${CMAKE_COMMAND} --build ${DIR}/build ${config})
 run(${CMAKE_CTEST_COMMAND} --test-dir ${DIR}/build --output-on-failure ${test_config})
+
+# The installed command finds the boards installed with it.  This one is only
+# there, not in the source tree.
+file(COPY_FILE ${DIR}/prefix/share/costar/boards/nucleo_f401re.toml ${DIR}/prefix/share/costar/boards/installed_only.toml)
+file(WRITE ${DIR}/board.toml "duration_ms = 1\n[[machine]]\nname = \"mcu\"\nimage = \"stm32_boots.elf\"\nboard = \"installed_only\"\n")
+run(${DIR}/prefix/bin/costar run ${DIR}/board.toml --images ${SOURCE}/../../tests/target/arm/data)
 
 # The other image functions, from the installed ports and kernels.
 file(WRITE ${DIR}/images/CMakeLists.txt [=[

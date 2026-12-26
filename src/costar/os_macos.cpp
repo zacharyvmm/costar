@@ -1,3 +1,4 @@
+#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -38,6 +39,15 @@ bool debugger_attached() {
   size_t size = sizeof(process);
   if (sysctl(query, 4, &process, &size, nullptr, 0) != 0) return false;
   return (process.kp_proc.p_flag & P_TRACED) != 0;
+}
+
+std::filesystem::path program_file() {
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);  // how long it is
+  std::string path(size, '\0');
+  if (_NSGetExecutablePath(path.data(), &size) != 0) return {};
+  std::error_code error;
+  return std::filesystem::canonical(path.c_str(), error);  // it can be a link, or relative
 }
 
 std::span<const char> thread_stack() {

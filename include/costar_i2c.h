@@ -13,7 +13,7 @@
  *              a 10-bit address
  *   byte 2     a tag, echoed by the reply (match replies to requests)
  *   then each message in order:
- *     byte 0     flags: COSTAR_I2C_MSG_READ, _STOP, _RESTART
+ *     byte 0     flags: COSTAR_I2C_MSG_READ, _STOP, _RESTART, _HOLD
  *     bytes 1-2  length, big-endian
  *     bytes 3-   a write's data (a read has none)
  *
@@ -28,7 +28,11 @@
  * the controller waiting: firmware needs a timeout.  Messages are joined as
  * on the bus: a message with RESTART, or one in the other direction,
  * starts again (a repeated start); one with STOP ends the transaction, and
- * the next one starts a new one.  The end of a transfer is a stop.
+ * the next one starts a new one.  The end of a transfer is a stop, unless
+ * its last message has HOLD: then the bus is kept, and the next request goes
+ * on with the same transaction.  That is how a register-level controller,
+ * which learns of each byte as firmware writes it, sends a transaction in
+ * pieces: a message without bytes is a (repeated) start, or a stop.
  */
 #ifndef COSTAR_I2C_H
 #define COSTAR_I2C_H
@@ -39,6 +43,7 @@
 #define COSTAR_I2C_MSG_READ 0x01u
 #define COSTAR_I2C_MSG_STOP 0x02u
 #define COSTAR_I2C_MSG_RESTART 0x04u
+#define COSTAR_I2C_MSG_HOLD 0x08u /* no stop after the transfer's last message (costar's own) */
 
 /* Reply status. */
 #define COSTAR_I2C_ACK 0u

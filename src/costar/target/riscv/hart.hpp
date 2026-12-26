@@ -65,6 +65,7 @@ class Hart final : public Core {
   void state(StateIo& io) override;
 
  private:
+  void find_controllers();
   // Pages that instructions, loads or stores of one privilege level can use
   // without further checks.
   struct Tlb {
@@ -177,6 +178,7 @@ class Hart final : public Core {
   uint32_t mvendorid_, marchid_, mimpid_;
   Timer* timer_ = nullptr;                    // the board's, if it has one
   InterruptController* controller_ = nullptr;
+  bool controllers_found_ = false;
   Clic* clic_ = nullptr;
 
   // ── State ───────────────────────────────────────────────────────────

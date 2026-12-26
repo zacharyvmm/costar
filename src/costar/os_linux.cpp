@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <system_error>
 
 #include "costar/os.hpp"
 
@@ -18,6 +19,11 @@ bool debugger_attached() {
     if (line.starts_with("TracerPid:")) return std::stol(line.substr(10)) != 0;
   }
   return false;
+}
+
+std::filesystem::path program_file() {
+  std::error_code error;
+  return std::filesystem::read_symlink("/proc/self/exe", error);
 }
 
 std::span<const char> thread_stack() {

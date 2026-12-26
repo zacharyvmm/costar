@@ -34,7 +34,9 @@ class Core {
   virtual ~Core() = default;
 
   // Power-on or chip reset.  Reads the reset vector, if the core has one,
-  // from memory; else starts at `entry` (the ELF's).
+  // from memory; else starts at `entry` (the ELF's).  The peripherals have been
+  // reset before: memory is mapped as it will be, and the levels that set_irq()
+  // was called with then still hold.
   virtual void reset(uint32_t entry) = 0;
 
   // Execute until cycles() has grown by `budget`, or return early because the

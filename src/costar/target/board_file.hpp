@@ -1,0 +1,53 @@
+#pragma once
+
+#include <filesystem>
+#include <span>
+#include <string_view>
+
+#include "costar/target/board.hpp"
+
+namespace costar::target {
+
+// Reads a board file: TOML that says what a BoardSpec holds.
+//
+//   include = "chips/stm32f407xg.toml"  # or a list; relative to this file
+//   name = "stm32f4_disco"              # default: the file's name
+//
+//   [core]
+//   type = "cortex-m4"
+//   hz = 16_000_000
+//   irq_lines = 82
+//   fpu = true                          # what else the core type takes
+//
+//   [memory.sram]
+//   base = 0x20000000
+//   size = 0x20000
+//   writable = true                     # the default; false for flash
+//   persistent = false                  # the default
+//
+//   [alias.boot]                        # shows `size` bytes of `target` at `base`
+//   base = 0x0
+//   target = 0x08000000
+//   size = 0x100000
+//
+//   [peripheral.usart2]
+//   type = "stm32-usart"
+//   base = 0x40004400
+//   size = 0x400
+//   irqs = [38]
+//   clock = "apb1:17"                   # what else the peripheral type takes
+//
+// An included file's entries come first, in the order they are written.  The
+// including file adds to them, and changes the keys it gives: a table with only
+// `hse_hz = 25_000_000` changes just that.  `remove = true` takes an entry away.
+//
+// Anything wrong is a std::runtime_error that begins "file:line: ".
+BoardSpec load_board(const std::filesystem::path& file);
+
+// The file of the board `name`: `name`.toml, or `name` itself if it ends in
+// .toml, in the first of `dirs` that has it, and then among costar's own
+// boards: those installed with this program, or those in the source tree it
+// was built from.  An absolute path is that file.
+std::filesystem::path find_board(std::string_view name, std::span<const std::filesystem::path> dirs);
+
+}  // namespace costar::target

@@ -1,0 +1,727 @@
+# ST's examples for the F4 boards (STM32CubeF4, Projects/), unmodified HAL and LL
+# programs, and how to tell that each works.  run_suites.py cube builds them with
+# the files and options of their STM32CubeIDE projects.
+#
+#   sees      on the board's first LED: "led on" (and it stays on), "led off",
+#             "led toggles"; "says" and "runs": what `run` checks
+#   press     when the user button is pressed, in milliseconds, for 50 ms;
+#             presses is how often, every 100 ms
+#   peer_with, peer_without   an example for two boards: the other board's
+#             program is the same with this #define, or without the one main.c
+#             has; peer_press is its button
+#   run       options of costar_run_board: wires, inputs and what to expect
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/ADC/ADC_RegularConversion_DMA"
+sees = "runs"
+run = ["--at", "0:adc1.8=1650", "--expect", "uhADCxConvertedValue=2045:2050", "--ms", "200"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/DAC/DAC_SignalsGeneration"
+sees = "runs"
+press = [100]
+run = ["--watch", "dac1.0", "--until", "(#20)"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/DMA/DMA_FLASHToRAM"
+sees = "led on"
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/FLASH/FLASH_EraseProgram"
+sees = "led on"
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/GPIO/GPIO_EXTI"
+sees = "led toggles"
+press = [100, 300, 500, 700, 900, 1100, 1300, 1500]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/HAL/HAL_TimeBase_RTC_ALARM"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/HAL/HAL_TimeBase_RTC_WKUP"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/HAL/HAL_TimeBase_TIM"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/RCC/RCC_ClockConfig"
+sees = "led toggles"
+press = [300]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/TIM/TIM_TimeBase"
+sees = "led toggles"
+run = ["--ms", "20000"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/TIM/TIM_PWMInput"
+sees = "runs"
+run = ["--signal", "tim4.1=100000:40000", "--expect", "uwFrequency=9990:10010", "--expect", "uwDutyCycle=39:41", "--ms", "100"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/PWR/PWR_CurrentConsumption"
+sees = "runs"
+press = [1000]
+run = ["--watch", "gpiod.31", "--until", "gpiod.31 = ", "--steady", "2500"]  # it blinks until it sleeps
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/ADC/ADC_RegularConversion_DMA"
+sees = "led on"
+run = ["--at", "0:adc1.10=1650", "--expect", "uhADCxConvertedValue=2045:2050"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/ADC/ADC_RegularConversion_Interrupt"
+sees = "runs"
+run = ["--at", "0:adc1.10=825", "--expect", "uhADCxConvertedValue=1020:1026", "--ms", "100"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/CRC/CRC_Example"
+sees = "led on"
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/Cortex/CORTEXM_MPU"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/Cortex/CORTEXM_SysTick"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/DMA/DMA_FLASHToRAM"
+sees = "led on"
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/FLASH/FLASH_EraseProgram"
+sees = "led on"
+run = ["--ms", "30000"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/GPIO/GPIO_Demo"
+sees = "led toggles"
+press = [500, 1500]  # the second makes LED1 blink
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/GPIO/GPIO_EXTI"
+sees = "led toggles"
+press = [100, 300, 500, 700, 900, 1100, 1300, 1500]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/GPIO/GPIO_IOToggle"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/HAL/HAL_TimeBase_RTC_ALARM"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/HAL/HAL_TimeBase_RTC_WKUP"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/HAL/HAL_TimeBase_TIM"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/IWDG/IWDG_Example"
+sees = "led on"
+press = [2000]  # the watchdog resets it after the button
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/RCC/RCC_ClockConfig"
+sees = "led toggles"
+press = [300]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/RTC/RTC_Calendar"
+sees = "led on"
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/RTC/RTC_Tamper"
+sees = "runs"
+press = [1000]
+run = ["--watch", "gpiob.16", "--until", "gpiob.16 = 1 (#10)", "--ms", "5000"]  # it blinks ten times faster
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_DMA"
+sees = "runs"
+run = ["--watch", "tim3.7", "--until", "(#4)"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_InputCapture"
+sees = "runs"
+run = ["--signal", "tim3.1=20000:5000", "--expect", "uwFrequency=49900:50100", "--ms", "100"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_PWMInput"
+sees = "runs"
+run = ["--signal", "tim3.1=100000:40000", "--expect", "uwFrequency=9990:10010", "--expect", "uwDutyCycle=39:41", "--ms", "100"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_OCActive"
+sees = "runs"
+run = ["--watch", "gpiob.23", "--until", "gpiob.23 = 1 ", "--steady", "2500", "--watch", "gpiob.30", "--fail", "gpiob.30 = 1 "]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_OCToggle"
+sees = "runs"
+run = ["--ms", "1000"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_OnePulse"
+sees = "runs"
+run = ["--ms", "1000"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_PWMOutput"
+sees = "runs"
+run = ["--watch", "tim3.1", "--watch", "tim3.4", "--ms", "100"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/UART/UART_Printf"
+sees = "says"
+run = ["--until", "retarget the C library printf function to the UART"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/UART/UART_ReceptionToIdle_CircularDMA"
+sees = "says"
+run = ["--type", "@1000=hello costar", "--until", "hello costar"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples/WWDG/WWDG_Example"
+sees = "led on"
+press = [2000]  # the watchdog resets it after the button
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples_LL/CORTEX/CORTEX_MPU"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples_LL/DAC/DAC_GenerateConstantSignal_TriggerSW"
+sees = "runs"
+press = [500, 1000, 1500, 2000, 2500]
+run = ["--watch", "dac1.0", "--until", "dac1.0 = 2474"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples_LL/DAC/DAC_GenerateWaveform_TriggerHW"
+sees = "runs"
+press = [500]
+run = ["--watch", "dac1.0", "--until", "(#20)"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples_LL/DAC/DAC_GenerateWaveform_TriggerHW_Init"
+sees = "runs"
+press = [500]
+run = ["--watch", "dac1.0", "--until", "(#20)"]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples_LL/RNG/RNG_GenerateRandomNumbers"
+sees = "led on"
+press = [1000]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples_LL/RNG/RNG_GenerateRandomNumbers_IT"
+sees = "led on"
+press = [1000]
+
+[[suite]]
+example = "STM32F429ZI-Nucleo/Examples_MIX/ADC/ADC_SingleConversion_TriggerSW_IT"
+sees = "led on"
+press = [1000]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_AnalogWatchdog"
+sees = "led on"
+run = ["--at", "0:adc1.4=1650", "--at", "1000:adc1.4=3000"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_ContinuousConversion_TriggerSW"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_ContinuousConversion_TriggerSW_Init"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_GroupsRegularInjected"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_MultiChannelSingleConversion"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_SingleConversion_TriggerSW"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_SingleConversion_TriggerSW_DMA"
+sees = "led on"
+presses = 64  # each converts once, and fills the buffer
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_SingleConversion_TriggerSW_IT"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_SingleConversion_TriggerTimer_DMA"
+sees = "led toggles"
+press = [100]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_TemperatureSensor"
+sees = "led on"
+press = [1000]
+run = ["--expect", "hADCxConvertedData_Temperature_DegreeCelsius=24:26"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/CRC/CRC_CalculateAndCheck"
+sees = "led on"
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/DMA/DMA_CopyFromFlashToMemory"
+sees = "led on"
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/DMA/DMA_CopyFromFlashToMemory_Init"
+sees = "led on"
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/EXTI/EXTI_ToggleLedOnIT"
+sees = "led toggles"
+press = [100, 300, 500, 700, 900, 1100, 1300, 1500]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/EXTI/EXTI_ToggleLedOnIT_Init"
+sees = "led toggles"
+press = [100, 300, 500, 700, 900, 1100, 1300, 1500]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/GPIO/GPIO_InfiniteLedToggling"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/GPIO/GPIO_InfiniteLedToggling_Init"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_OneBoard_AdvCommunication_DMAAndIT"
+sees = "runs"
+press = [1000]
+run = ["--link", "i2c1=i2c3", "--ms", "5000", "--watch", "gpioa.21",
+       "--until", "gpioa.21 = 1 (#10)"]  # after an error it blinks too slowly for that
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_OneBoard_Communication_DMAAndIT"
+sees = "led on"
+press = [1000]
+run = ["--link", "i2c1=i2c2"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_OneBoard_Communication_IT"
+sees = "led on"
+press = [1000]
+run = ["--link", "i2c1=i2c2"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_OneBoard_Communication_IT_Init"
+sees = "led on"
+press = [1000]
+run = ["--link", "i2c1=i2c2"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_OneBoard_Communication_PollingAndIT"
+sees = "led on"
+press = [1000]
+run = ["--link", "i2c1=i2c2"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/IWDG/IWDG_RefreshUntilUserEvent"
+sees = "led on"
+press = [1000]  # the watchdog resets it after the button
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/PWR/PWR_EnterStopMode"
+sees = "led off"
+run = ["--ms", "20000"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/RCC/RCC_OutputSystemClockOnMCO"
+sees = "led toggles"
+press = [100, 300, 500, 700, 900, 1100, 1300]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/RCC/RCC_UseHSEasSystemClock"
+sees = "led on"
+press = [1000]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/RCC/RCC_UseHSI_PLLasSystemClock"
+sees = "led toggles"
+press = [1000]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/RTC/RTC_Alarm"
+sees = "led on"
+run = ["--ms", "40000"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/RTC/RTC_Alarm_Init"
+sees = "led on"
+run = ["--ms", "40000"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/RTC/RTC_Calendar"
+sees = "led on"
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/RTC/RTC_Tamper"
+sees = "led on"
+press = [1500]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/RTC/RTC_TimeStamp"
+sees = "runs"
+press = [1500]
+run = ["--ms", "3000"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/SPI/SPI_OneBoard_HalfDuplex_DMA"
+sees = "led on"
+press = [1000]
+run = ["--set", "spi1.cs=low", "--link", "spi1=spi2"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/SPI/SPI_OneBoard_HalfDuplex_DMA_Init"
+sees = "led on"
+press = [1000]
+run = ["--set", "spi1.cs=low", "--link", "spi1=spi2"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/SPI/SPI_OneBoard_HalfDuplex_IT"
+sees = "led on"
+press = [1000]
+run = ["--set", "spi1.cs=low", "--link", "spi1=spi2"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_BreakAndDeadtime"
+sees = "runs"
+run = ["--watch", "tim1.1", "--ms", "100"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_DMA"
+sees = "runs"
+run = ["--watch", "tim3.7", "--until", "(#4)"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_InputCapture"
+sees = "runs"
+run = ["--pwm", "tim2.0=tim3.0", "--expect", "uwMeasuredFrequency=1990:2010", "--ms", "500"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_OnePulse"
+sees = "runs"
+press = [100]
+run = ["--ms", "500"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_OutputCompare"
+sees = "runs"
+press = [100]
+run = ["--ms", "1000"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_PWMOutput"
+sees = "runs"
+press = [100, 300, 500]
+run = ["--watch", "tim2.1", "--until", "tim2.1 = 3000000 "]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_PWMOutput_Init"
+sees = "runs"
+press = [100, 300, 500]
+run = ["--watch", "tim2.1", "--until", "tim2.1 = 3000000 "]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_TimeBase"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Rx_IT"
+sees = "led on"
+run = ["--console", "usart2", "--type", "@1000=S"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Rx_IT_Init"
+sees = "led on"
+run = ["--console", "usart2", "--type", "@1000=S"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Rx_IT_Continuous"
+sees = "runs"
+run = ["--console", "usart1", "--type", "@1000=costar", "--ms", "2000"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Tx"
+sees = "led on"
+press = [1000]
+run = ["--console", "usart1"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Tx_IT"
+sees = "led on"
+press = [1000]
+run = ["--console", "usart1"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_TxRx_DMA"
+sees = "led on"
+press = [1000]
+run = ["--console", "usart2", "--type", "string ...=END"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_HardwareFlowControl"
+sees = "led on"
+press = [1000]
+run = ["--console", "usart1", "--type", "will end program=S"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/UTILS/UTILS_ConfigureSystemClock"
+sees = "led toggles"
+press = [1000]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/UTILS/UTILS_ReadDeviceInfo"
+sees = "runs"
+run = ["--ms", "100"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/WWDG/WWDG_RefreshUntilUserEvent"
+sees = "led on"
+press = [1000]  # the watchdog resets it after the button
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_MIX/CRC/CRC_CalculateAndCheck"
+sees = "led on"
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_MIX/DMA/DMA_FLASHToRAM"
+sees = "led on"
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_MIX/I2C/I2C_OneBoard_ComSlave7_10bits_IT"
+sees = "led off"
+press = [500, 2000]
+run = ["--link", "i2c1=i2c2"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_MIX/PWR/PWR_STOP"
+sees = "led toggles"
+press = [7000]
+run = ["--ms", "30000"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_MIX/TIM/TIM_6Steps"
+sees = "runs"
+run = ["--watch", "tim1.0", "--until", "(#4)"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_MIX/TIM/TIM_PWMInput"
+sees = "runs"
+run = ["--pwm", "tim2.0=tim3.1", "--ms", "100"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_MIX/UART/UART_HyperTerminal_IT"
+sees = "says"
+run = ["--type", "message=0123456789"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_MIX/UART/UART_HyperTerminal_TxPolling_RxIT"
+sees = "says"
+run = ["--type", "message=0123456789"]
+
+[[suite]]
+example = "STM32F401RE-Nucleo/Examples/GPIO/GPIO_Demo"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F401RE-Nucleo/Examples/GPIO/GPIO_IOToggle"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F401RE-Nucleo/Examples/HAL/HAL_TimeBase_RTC_ALARM"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F401RE-Nucleo/Examples/HAL/HAL_TimeBase_RTC_WKUP"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F401RE-Nucleo/Examples/HAL/HAL_TimeBase_TIM"
+sees = "led toggles"
+
+[[suite]]
+example = "STM32F401RE-Nucleo/Examples/TIM/TIM_PWMInput"
+sees = "runs"
+run = ["--signal", "tim4.1=100000:40000", "--expect", "uwFrequency=9990:10010", "--expect", "uwDutyCycle=39:41", "--ms", "100"]
+
+[[suite]]
+example = "STM32F401RE-Nucleo/Examples/UART/UART_Printf"
+sees = "says"
+run = ["--until", "retarget the C library printf function to the UART"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/UART/UART_TwoBoards_ComDMA"
+sees = "led on"
+press = [1000]
+peer_without = "TRANSMITTER_BOARD"
+run = ["--link", "usart2=peer:usart2", "--watch", "peer:gpiod.28", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/UART/UART_TwoBoards_ComIT"
+sees = "led on"
+press = [1000]
+peer_without = "TRANSMITTER_BOARD"
+run = ["--link", "usart2=peer:usart2", "--watch", "peer:gpiod.28", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/UART/UART_TwoBoards_ComPolling"
+sees = "led on"
+press = [1000]
+peer_without = "TRANSMITTER_BOARD"
+run = ["--link", "usart2=peer:usart2", "--watch", "peer:gpiod.28", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_AdvComIT"
+sees = "led toggles"
+press = [1000, 2000]
+peer_without = "MASTER_BOARD"
+run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_ComDMA"
+sees = "led on"
+press = [1000, 2000]
+peer_without = "MASTER_BOARD"
+run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_ComIT"
+sees = "led on"
+press = [1000, 2000]
+peer_without = "MASTER_BOARD"
+run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_ComPolling"
+sees = "led on"
+press = [1000, 2000]
+peer_without = "MASTER_BOARD"
+run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_RestartAdvComIT"
+sees = "led toggles"  # once for each command
+press = [1000, 3000, 5000, 7000]
+peer_without = "MASTER_BOARD"
+run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_RestartComIT"
+sees = "led on"
+press = [1000, 2000]
+peer_without = "MASTER_BOARD"
+run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/SPI/SPI_FullDuplex_ComDMA"
+sees = "led on"
+press = [1000]
+peer_without = "MASTER_BOARD"
+run = ["--set", "spi2.cs=low", "--link", "spi2=peer:spi2", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/SPI/SPI_FullDuplex_ComIT"
+sees = "led on"
+press = [1000]
+peer_without = "MASTER_BOARD"
+run = ["--set", "spi2.cs=low", "--link", "spi2=peer:spi2", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F4-Discovery/Examples/SPI/SPI_FullDuplex_ComPolling"
+sees = "led on"
+press = [1000]
+peer_without = "MASTER_BOARD"
+run = ["--set", "spi2.cs=low", "--link", "spi2=peer:spi2", "--watch", "gpiod.30", "--fail", "gpiod.30 = 1"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_TwoBoards_MasterRx_SlaveTx_IT"
+sees = "led on"
+press = [2000]
+peer_with = "SLAVE_BOARD"
+peer_press = [1000]
+run = ["--link", "i2c1=peer:i2c1"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_TwoBoards_MasterTx_SlaveRx"
+sees = "led on"
+press = [2000]
+peer_with = "SLAVE_BOARD"
+peer_press = [1000]
+run = ["--link", "i2c1=peer:i2c1"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_TwoBoards_MasterTx_SlaveRx_DMA"
+sees = "led on"
+press = [2000]
+peer_with = "SLAVE_BOARD"
+peer_press = [1000]
+run = ["--link", "i2c1=peer:i2c1"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/SPI/SPI_TwoBoards_FullDuplex_DMA"
+sees = "led on"
+press = [1000]
+peer_without = "MASTER_BOARD"
+peer_press = [500]
+run = ["--set", "spi1.cs=low", "--link", "spi1=peer:spi1"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_LL/SPI/SPI_TwoBoards_FullDuplex_IT"
+sees = "led on"
+press = [1000]
+peer_without = "MASTER_BOARD"
+peer_press = [500]
+run = ["--set", "spi1.cs=low", "--link", "spi1=peer:spi1"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_MIX/SPI/SPI_FullDuplex_ComPolling"
+sees = "led on"
+press = [1000]
+peer_without = "MASTER_BOARD"
+run = ["--set", "spi3.cs=low", "--link", "spi3=peer:spi3"]
+
+[[suite]]
+example = "STM32F411RE-Nucleo/Examples_MIX/SPI/SPI_HalfDuplex_ComPollingIT"
+sees = "runs"
+press = [1000]
+peer_without = "MASTER_BOARD"
+run = ["--set", "spi3.cs=low", "--link", "spi3=peer:spi3", "--watch", "peer:gpioa.21", "--until", "peer:gpioa.21 = 1 ", "--steady", "2500"]
+

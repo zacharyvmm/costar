@@ -586,16 +586,45 @@ void CortexM::deactivate(unsigned number, bool secure) {
     set_active(kHardFault, true, false);
   } else {
     set_active(number, secure, false);
-    // An interrupt whose line is still high is pending again.
-    if (number >= kFirstIrq) {
-      const unsigned line = number - kFirstIrq;
-      irq_pending_[line / 32] |= irq_level_[line / 32] & 1u << (line % 32);
-    }
   }
   // FAULTMASK ends with any handler but NMI's (and, in Armv8-M, HardFault's).
   if (isa_.v8 ? priority >= 0 : number != kNmi) bank_[secure].faultmask = 0;
   if (number == kSysTick) ticks_changed();
   pending_changed();
+  if (!is_active(number, secure)) pend_again(number);
+}
+
+// An interrupt whose line is still high when its handler returns is pending
+// again, but one of the same priority that was already waiting goes first,
+// whatever their numbers.
+//
+// Of interrupts that are pending, the lowest number goes first.  Whether this
+// one is pending in time to take part is left open: its line is sampled during
+// the exception return (Armv7-M ARM, DDI 0403E.e, B3.4.1), and the architecture
+// "does not specify the point" of the return at which such an arrival is
+// recognized (B1.5.12, and I_MBNG in B3.25 of the Armv8-M ARM, DDI 0553A.m).
+// Once another is being tail-chained, only a higher priority can replace it.
+// So here the choice comes first and the sample second.  QEMU 10.2 samples
+// first, and with two such lines runs the lower number's handler for ever.
+// ST's and Zephyr's I2C slave drivers don't get on with that when both ends of
+// the bus are on one chip: they leave the slave's line high until the master's
+// interrupt has run.
+void CortexM::pend_again(unsigned number) {
+  if (number < kFirstIrq) return;
+  const unsigned line = number - kFirstIrq;
+  const uint32_t high = irq_level_[line / 32] & 1u << (line % 32);
+  if (high == 0) return;
+  const bool one_waits = can_take_;
+  const unsigned waiting = next_;
+  const bool waiting_secure = next_secure_;
+  irq_pending_[line / 32] |= high;
+  pending_changed();
+  const bool same_priority = one_waits && next_ == number &&
+                             priority_of(waiting, waiting_secure, false) == priority_of(number, next_secure_, false);
+  if (same_priority) {
+    next_ = waiting;
+    next_secure_ = waiting_secure;
+  }
 }
 
 // ValidateExceptionReturn(): deactivates the exception, and says if returning

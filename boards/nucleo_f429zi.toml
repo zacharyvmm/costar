@@ -1,0 +1,17 @@
+# ST's NUCLEO-F429ZI.
+#
+# LEDs: PB0 green, PB7 blue, PB14 red.  Button: PC13, high when pressed.
+# Console: usart3 (PD8, PD9).  Ethernet: a LAN8742A on RMII.  The Arduino
+# header's SPI is spi1 with its chip select on PD14 (D10), its I2C is i2c1 (PB8, PB9).
+include = "chips/stm32f429xi.toml"
+
+[peripheral.rcc]
+hse_hz = 8_000_000  # from the ST-LINK
+lse_hz = 32_768
+
+[peripheral.spi1]
+cs = "gpiod.14"
+
+[peripheral.eth]
+phy = "lan8742"
+phy_address = 0

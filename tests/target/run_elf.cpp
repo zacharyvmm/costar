@@ -7,7 +7,8 @@
 //                      0x80000000 with a CLINT and a PLIC, for test suites;
 //                      qemu-virt-clic: with a CLIC in place of the PLIC;
 //                      cortex-m0 to cortex-m33: such a core and the memory of
-//                      arm/boards.hpp; lm3s6965evb
+//                      arm/boards.hpp; lm3s6965evb; or the path of a board
+//                      file, as in boards/
 //   --isa ISA          the core's, on qemu-virt and bare
 //   --hz N             its clock, there too and on cortex-m*
 //   --param KEY=N      a core parameter
@@ -44,6 +45,7 @@
 
 #include "arm/boards.hpp"
 #include "costar/target/arm/stellaris.hpp"
+#include "costar/target/board_file.hpp"
 #include "costar/target/coverage.hpp"
 #include "costar/target/gdb.hpp"
 #include "costar/target/history.hpp"
@@ -135,6 +137,7 @@ BoardSpec board(const Options& options) {
   if (options.board == "bare") virt.ram_size = 4 << 20;
   BoardSpec spec = options.board == "hifive1" ? riscv::hifive1() : riscv::qemu_virt(virt);
   if (options.board == "lm3s6965evb") spec = arm::lm3s6965evb();
+  if (options.board.ends_with(".toml")) spec = load_board(options.board);
   if (options.board.starts_with("cortex-")) {
     spec = plain_board(options.board.substr(7));
     if (options.hz != 0) spec.core.hz = options.hz;

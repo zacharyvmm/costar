@@ -87,6 +87,8 @@ class System final : private Chip {
   void schedule(Peripheral& peripheral, Time at) override;
   bool dma_read(uint32_t address, std::span<uint8_t> to) override;
   bool dma_write(uint32_t address, std::span<const uint8_t> from) override;
+  bool program(uint32_t address, std::span<const uint8_t> bytes) override { return bus_.load(address, bytes); }
+  void map_alias(uint32_t base, uint32_t target, uint32_t size) override { bus_.map_alias(base, target, size); }
   void set_core_clock(uint64_t hz) override;
   void request_reset() override;
   void send(std::string_view device, Frame frame) override;

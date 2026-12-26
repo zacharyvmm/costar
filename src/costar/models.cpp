@@ -202,7 +202,7 @@ std::optional<std::vector<I2cMessage>> parse_i2c_messages(std::span<const uint8_
     if (bytes.size() < COSTAR_I2C_MESSAGE_HEADER) return std::nullopt;
     I2cMessage m{bytes[0], static_cast<uint16_t>(bytes[1] << 8 | bytes[2]), {}};
     bytes = bytes.subspan(COSTAR_I2C_MESSAGE_HEADER);
-    if ((m.flags & ~(COSTAR_I2C_MSG_READ | COSTAR_I2C_MSG_STOP | COSTAR_I2C_MSG_RESTART)) != 0) return std::nullopt;
+    if ((m.flags & ~(COSTAR_I2C_MSG_READ | COSTAR_I2C_MSG_STOP | COSTAR_I2C_MSG_RESTART | COSTAR_I2C_MSG_HOLD)) != 0) return std::nullopt;
     if ((m.flags & COSTAR_I2C_MSG_READ) == 0) {
       if (bytes.size() < m.length) return std::nullopt;
       m.data = bytes.first(m.length);
@@ -249,6 +249,7 @@ class I2cBus final : public Model {
   bool can_save() const override { return true; }
   void state(target::StateIo& io) override {
     for (Target& target : targets_) target.part->state(io);
+    io(held_);
   }
 
  private:
@@ -267,10 +268,16 @@ class I2cBus final : public Model {
   // Run the messages on the bus; the status for the reply.
   uint8_t transfer(uint16_t address, const std::vector<I2cMessage>& messages, Frame& data, World& world) {
     Target* target = (address & COSTAR_I2C_ADDR_10_BITS) != 0 ? nullptr : find(address);
-    if (target == nullptr || in_window(target->nacks, world.now())) return COSTAR_I2C_NACK_ADDRESS;
+    const bool continues = held_ && held_->address == address;
+    if (held_ && !continues) {  // the controller went on to another part, or gave up
+      find(held_->address)->part->stop(world);
+      held_.reset();
+    }
+    if (target == nullptr || (!continues && in_window(target->nacks, world.now()))) return COSTAR_I2C_NACK_ADDRESS;
     I2cTarget& part = *target->part;
-    bool open = false;  // within a transaction: after a start, before its stop
-    bool reading = false;
+    bool open = continues;  // within a transaction: after a start, before its stop
+    bool reading = continues && held_->reading != 0;
+    held_.reset();
     for (const I2cMessage& m : messages) {
       const bool read = (m.flags & COSTAR_I2C_MSG_READ) != 0;
       if (!open || (m.flags & COSTAR_I2C_MSG_RESTART) != 0 || read != reading) {
@@ -296,12 +303,24 @@ class I2cBus final : public Model {
         open = false;
       }
     }
-    if (open) part.stop(world);
+    if (open && (messages.back().flags & COSTAR_I2C_MSG_HOLD) != 0) {
+      held_ = Held{address, uint16_t{reading}};
+    } else if (open) {
+      part.stop(world);
+    }
     return COSTAR_I2C_ACK;
   }
 
+  // A transaction that a request left open (COSTAR_I2C_MSG_HOLD).
+  struct Held {
+    uint16_t address;
+    uint16_t reading;  // 0 or 1: no padding, so that it can be saved as it is
+  };
+  static_assert(std::has_unique_object_representations_v<Held>);
+
   Endpoint endpoint_;
   std::vector<Target> targets_;
+  std::optional<Held> held_;
 };
 
 // ── SPI ───────────────────────────────────────────────────────────────

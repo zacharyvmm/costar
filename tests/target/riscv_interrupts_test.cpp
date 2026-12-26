@@ -279,6 +279,36 @@ TEST_CASE("Hazard3: windows, forced interrupts and priorities") {
   CHECK(machine.x(a7) == 1 << 15);
 }
 
+TEST_CASE("a line that a part raises while the chip is reset is still up when the core starts") {
+  struct Held final : Peripheral {
+    using Peripheral::Peripheral;
+    uint32_t read(uint32_t, unsigned) override { return 0; }
+    void write(uint32_t, uint32_t, unsigned) override {}
+    void reset() override { chip_.set_irq(3, true); }
+    void state(StateIo&) override {}
+  };
+  Catalog types = catalog();
+  types.peripherals["held"] = [](Chip& chip, const PeripheralSpec& spec) { return std::make_unique<Held>(chip, spec.name); };
+  const Program program = Program()({kSelf});
+  for (const bool has_plic : {true, false}) {
+    CAPTURE(has_plic);
+    BoardSpec spec = board();
+    if (!has_plic) std::erase_if(spec.peripherals, [](const PeripheralSpec& part) { return part.type == "riscv-plic" || part.type == "ns16550"; });
+    spec.peripherals.push_back({.type = "held", .name = "held", .base = 0x7000'0000, .size = 4});
+    Recorder out;
+    System system(spec, program.image(), out, 0, types);
+    for (int resets = 0; resets < 2; ++resets) {
+      const auto& registers = system.core().registers();
+      const auto mip = std::ranges::find(registers, "mip", &Core::Register::name) - registers.begin();
+      const bool up = has_plic ? (system.bus().peek(kPlic + 0x1000, 4).value() >> 3 & 1) != 0
+                               : (system.core().read_register(static_cast<size_t>(mip)) >> 19 & 1) != 0;
+      CHECK(up);
+      CHECK(!system.stopped());
+      system.reset();
+    }
+  }
+}
+
 TEST_CASE("Both: the slices a run is cut into, and snapshots, change nothing") {
   Program clic = clic_program();
   enable(clic, 7, 0x80, kLevel);

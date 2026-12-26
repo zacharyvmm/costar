@@ -27,7 +27,7 @@ Hazard3Irqs::Hazard3Irqs(uint32_t interrupts, uint32_t priority_bits)
 }
 
 void Hazard3Irqs::reset() {
-  std::ranges::fill(interrupts_, Interrupt{});
+  for (Interrupt& one : interrupts_) one = {0, false, false, one.line};
   preempt_ = previous_preempt_ = third_preempt_ = 0;
   idle_ = true;
   current_ = 0;

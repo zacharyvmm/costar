@@ -20,7 +20,7 @@ one.
 | Bare-metal images | implemented |
 | Devices, wires, plants | implemented |
 | Device models (parts on a bus, answered on the host) | implemented (I2C registers, I2C EEPROM, SPI NOR flash) |
-| Target binaries (Arm, RISC-V ELF files) beside images built for the host | the engine's side: scheduling, scenarios, snapshots, symbols (cores, peripherals and boards: `src/costar/target/`) |
+| Target binaries (Arm, RISC-V ELF files) beside images built for the host | implemented: RISC-V and Cortex-M cores (§15), STM32F4 boards (§16) |
 | Scenarios, CLI, trace output (filters, JSON lines, Perfetto), overrides and sweeps | implemented |
 | Sessions, gRPC server | implemented |
 | Python client, pytest plugin | implemented |
@@ -32,6 +32,7 @@ one.
 | CPU time for instrumented code, at a per-machine speed | implemented (opt-in) |
 | Busy loops on volatile and atomic memory (`YIELD_ON_VOLATILE`) | implemented (opt-in; a compiler plugin) |
 | Watchdog devices that reboot unfed firmware | implemented |
+| STM32F4 boards at register level, for target binaries (§16) | implemented (F401, F405/F407, F411, F429, F446) |
 | 32-bit (ILP32) builds of engine and images | implemented |
 | Hosts other than Linux: macOS and Windows | the engine, the command, and FreeRTOS, ThreadX and bare-metal images build; tested only as §13 says |
 | Releases: install tarball, container image, GitHub Action, dev container | implemented (Ubuntu 24.04; x86_64, and arm64 except the container image) |
@@ -935,8 +936,9 @@ Notes on the format:
 - Images are looked up next to the scenario, then in `--images` directories.
   A pty bridge's `link` is relative to the scenario too.
 - Inputs at time 0 run before machines boot.
-- A target binary needs a `board`, and nothing else can have one. Boards are
-  looked up as images are.
+- A target binary needs a `board`, and nothing else can have one: a board's name,
+  or its file (§16). Boards are looked up as images are, and then among those
+  costar ships.
 - Models on one bus must be of one kind (I2C or SPI) and answer different
   addresses or chip selects.
 
@@ -1334,8 +1336,6 @@ src/costar/                         the engine (namespace costar)
   fiber_cpu.* images built for the host: threads, IRQ lines, timers, interrupt delivery
   irq.hpp     sets of IRQ lines, and their timers
   image_symbols.*  the variables of a loaded image, by name
-  target/     target binaries: the ELF loader, bus, cores, peripherals, boards
-              (System), and target_cpu.*, a System as a Cpu
   devices.*   Channel, Registers, Memory
   wires.*     links and buses: latency, speed, shared medium, faults
   models.*    device models: parts on a bus that answer (I2C registers and
@@ -1344,7 +1344,8 @@ src/costar/                         the engine (namespace costar)
   plant.hpp   the Plant interface
   host.*      host links (UDP, TCP, streams) for bridges and consoles
   host_os.hpp, host_<os>.cpp   sockets and streams on each system, and the pty and TAP links
-  os.hpp, os_<os>.cpp          loading libraries, temporary files, finding a debugger, host stacks
+  os.hpp, os_<os>.cpp          loading libraries, temporary files, finding a debugger, host stacks,
+                               this program's file
   terminal.hpp, terminal_<os>.cpp   raw terminals and stop signals for `costar run`
   scenario.*  TOML scenario → Scenario → World
   session.*   an interactive simulation on its own thread (actor)
@@ -1356,14 +1357,21 @@ src/costar/                         the engine (namespace costar)
   debug.*     costar_debug_worlds and breaks, for debuggers
   target/     binaries built for a microcontroller, on a simulated chip (§15)
     system.*, bus.*, elf.*, board.hpp, core.hpp, peripheral.hpp, catalog.cpp
+    target_cpu.*   a System as a Cpu
+    board_file.*   TOML board file → BoardSpec (§16)
     arm/      the Cortex-M cores, and the Stellaris UART
     riscv/    the RV32 core, its interrupt controllers, SiFive's peripherals
+    stm32/    the STM32 peripherals, one file each, on model.* (registers, clock
+              gate, warnings); rcc.* hands out clocks, resets and shared interrupts
     gdb.*, history.*, debug_target.hpp      GDB server, going back in time
     coverage.*, line_table.*                coverage and traces of a binary
 src/costar_grpc/                    the gRPC service over sessions (optional)
 proto/costar/v1/costar.proto        the remote API
 python/                             the Python client (package costar) and pytest plugin; tests/
 tools/gdb/costar.py                 GDB commands: costar machines, threads, bt (docs/DEBUGGING.md)
+tools/boards/                       board files from a Zephyr devicetree; ST's SVD files to name
+                                    registers in traces and to check the models (§16)
+boards/, boards/chips/              the boards costar ships, and their chips (§16)
 apps/costar/                        the costar executable, with the example thermal plant
 apps/costar-grpc/                   the costar-grpc server
   image.*     load a private copy of a firmware image
@@ -1386,6 +1394,7 @@ action.yml                          the GitHub Action: install a release, run sc
 tools/release/                      package.sh (the tarball), install.sh (the action's install),
                                     check-version.sh (the release workflow; docs/RELEASING.md)
 firmware/                           test firmware (plain RTOS apps, and bare metal)
+tests/target/drivers/               runs Zephyr's driver tests and ST's examples on the boards
 tests/                              doctest tests; scenarios/ with golden traces
 third_party/FreeRTOS-Kernel         submodule (pinned)
 ```
@@ -1596,6 +1605,16 @@ In costar_legacy:
 
   No Zephyr SDK is needed: native_sim uses the host compiler. Without a Zephyr
   tree, Zephyr images and tests are skipped.
+
+- **STM32 checks** (optional, §16), each left out without what it needs:
+  - `COSTAR_SVD_DIR`: ST's SVD files, to compare register names, offsets and
+    reset values with the models.
+  - `COSTAR_ZEPHYR_BASE` (and `COSTAR_HAL_STM32`, if Zephyr's `hal_stm32` module
+    is elsewhere) also compares the shipped boards with Zephyr's
+    devicetrees.
+  - `COSTAR_STM32_DRIVER_TESTS=ON` runs Zephyr's driver tests, and with
+    `COSTAR_CUBE_F4` (a clone of STM32CubeF4 with its submodules) ST's examples.
+    They need `arm-none-eabi-gcc`, and about half an hour.
 
 - **Sanitizers and coverage** (`COSTAR_SANITIZE=address,undefined`,
   `COSTAR_COVERAGE=ON`) apply to costar's targets, to every image built by
@@ -1875,6 +1894,13 @@ and IDAU, priority bits, interrupt lines, bit-banding.
 - **Exceptions** follow the Armv8-M pseudocode with v6-M's and v7-M's
   differences: escalation, derived faults, late arrival, tail-chaining, lazy
   floating-point stacking and the Security Extension.
+- **Level lines.** An interrupt whose line is still high when its handler returns
+  is pending again. If another of the same priority was already waiting, that one
+  runs first, whatever their numbers. Arm leaves this open: the line is sampled
+  during the exception return (Armv7-M ARM, B3.4.1), and at which point of it the
+  processor notices isn't specified (B1.5.12; Armv8-M ARM, I_MBNG). Drivers that
+  run on real chips need it, such as ST's and Zephyr's I2C with both ends on one
+  chip.
 - **What isn't there says so.** A lockup, an unpredictable instruction, or a
   register that would need something not modelled stops the machine with a
   message: single-stepping by DebugMonitor, AIRCR's `VECTRESET`, the Cortex-M7's
@@ -1967,9 +1993,12 @@ For the Cortex-M cores, [`tests/target/arm/`](../tests/target/arm/) compares wit
   duration with QEMU's `-icount`. `-DCOSTAR_ARM_ZEPHYR_TESTS=ON` adds it to
   ctest.
 
-Where QEMU 10.2 differs from the architecture, the cores follow the latter, and
-the generator avoids it:
+QEMU 10.2 differs from the cores in these places. Except for the first, they
+follow the architecture where it doesn't, and the generator avoids them:
 
+- An interrupt whose line is still high when its handler returns competes at once,
+  so of two such lines with the same priority only the lower number ever runs. The
+  architecture allows that too.
 - STREX also compares address, size and value with the LDREX; one with the
   monitor clear doesn't fault if unaligned.
 - A trapping SDIV or UDIV undoes an earlier write to its destination.
@@ -1979,3 +2008,160 @@ the generator avoids it:
   set SFAR.
 - MSR CONTROL_NS doesn't write FPCA; FPCCR has v8-M's UFRDY on v7-M; ICSR has
   RETTOBASE on v6-M.
+
+## 16. STM32 boards
+
+A target binary, the ELF that would be flashed, runs on a board: a core, memories
+and peripherals at the chip's addresses. costar ships the STM32F4 Discovery
+(`stm32f4_disco`) and the Nucleo boards F401RE, F411RE, F429ZI and F446RE
+(`nucleo_f401re`, ...). Firmware needs no changes and no knowledge of costar: ST's
+HAL and Zephyr's drivers run as they are.
+
+### Board files
+
+A board is a TOML file ([`boards/`](../boards)), read by `load_board()`
+([`board_file.hpp`](../src/costar/target/board_file.hpp) has the format). A board
+includes its chip's file, and a chip can include a relative's:
+
+```toml
+include = "chips/stm32f407xg.toml"
+
+[peripheral.rcc]
+hse_hz = 8_000_000          # the crystal
+
+[peripheral.spi1]
+cs = "gpioe.3"              # the chip select pins on this bus
+
+[peripheral.eth]
+remove = true               # a part this board doesn't have
+```
+
+- Tables with the same name are merged, key by key; the including file wins.
+- Errors name the file and line. So do overlapping addresses and unknown keys; a
+  parameter that a peripheral type doesn't have is refused when the board is
+  built.
+- A scenario says `board = "nucleo_f401re"`, or `board = "mine.toml"`. It is looked
+  for beside the scenario, in the `--images` directories, and among costar's own
+  boards (`find_board()`): `share/costar/boards` beside the installed program, or
+  the source tree of the build. A program of your own that links costar isn't
+  installed beside those, so pass it `--images <prefix>/share/costar/boards`.
+
+[`stm32_and_freertos.toml`](../tests/target/scenarios/stm32_and_freertos.toml) has
+the ELF file of a Nucleo F401RE beside a FreeRTOS image built for the host, joined
+by a UART.
+
+[`tools/boards/from_devicetree.py`](../tools/boards/from_devicetree.py) writes a
+board file from a Zephyr build's devicetree, or compares one with it
+(`--check`). The devicetree doesn't say how DMA requests are mapped or what a
+timer can do, so that comes from the chip files.
+[`tools/boards/svd.py`](../tools/boards/svd.py) reads ST's SVD files, which costar
+doesn't ship: it names the registers in a trace (`--names`), and compares names,
+offsets and reset values with the models (`--check`). It lists the errors it
+knows in the SVD files, with the reason for each.
+
+### What the models do with a mistake
+
+| Access | Result |
+|---|---|
+| A peripheral whose clock is off | Reads 0, writes nothing, as on the chip, and traces a `warning`: once per register until the clock starts or the part is reset |
+| An offset without a register | The same |
+| An address where there is nothing | A bus fault, from the core |
+| A mode the model doesn't have | `unsupported`: the machine stops and says what was asked for |
+| A part the model doesn't have (`stm32-not-modelled`: USB OTG, FMC, LTDC, DCMI, SAI, ...) | The first access stops the machine |
+
+### The outside
+
+Each peripheral is a device with costar's usual conventions, so wires, device
+models, plants and inputs work as they do for Zephyr's costar drivers (§5).
+
+| Part | Device |
+|---|---|
+| USART | Channel; one frame per byte, sent when its start bit goes out. Bytes that arrive in one frame are received at the bit rate. |
+| CAN | Channel; the frames of the Zephyr driver |
+| I2C, SPI | Channel; the requests of `costar_i2c.h` and `costar_spi.h`. The I2C controller sends each byte as a request that holds the bus (`COSTAR_I2C_MSG_HOLD`), and stretches the clock until it is answered. A SPI answer must arrive before the data frame ends, so with a fast clock give the wire a small latency (`latency_ns = 10`). |
+| Ethernet | Channel; frames without FCS. `<name>-phy` register 0 pulls the cable out. |
+| GPIO | Registers: 0 the inputs, 1 the outputs, 16 to 31 one pin each (2: released) |
+| ADC, DAC | Registers: a channel each, in millivolts |
+| Timers | Registers: PWM outputs as period and pulse in nanoseconds, capture inputs, an encoder's position |
+| SDIO | None: the card is part of the board (`card_mb`) |
+
+### Time
+
+Bit times, conversions, DMA, flash programming and erasing, and oscillators
+starting take the time the registers and the datasheet say, in virtual time. The
+clock tree is whole: a timer, a UART or the RTC runs at the rate that RCC's
+registers give it.
+
+### What isn't modelled
+
+- Which alternate function a pin has: a peripheral works whether or not firmware
+  routed it to pins.
+- Low power: stop mode only sleeps, with its clocks running, and standby mode is
+  a `warning` and sleeps.
+- Code runs on while the flash it runs from is erased, where a chip stalls. `BSY`
+  and the interrupts have the right times.
+- CAN bus errors and arbitration between controllers that start at the same
+  instant; Ethernet half duplex and pause frames; dual and triple ADC modes; I2S,
+  smartcard, IrDA and synchronous serial modes.
+
+### Real drivers
+
+[`tests/target/drivers/run_suites.py`](../tests/target/drivers/run_suites.py)
+builds and runs other people's firmware for these boards, unmodified: Zephyr's
+driver tests with its own STM32 drivers, and the examples of ST's STM32CubeF4 with
+the HAL and LL drivers. The wires a test asks for are in
+[`zephyr.toml`](../tests/target/drivers/zephyr.toml) and
+[`cube.toml`](../tests/target/drivers/cube.toml).
+
+**ST's examples** (STM32CubeF4, HAL and LL): all 133 of those listed pass, 68 on
+the Nucleo F411RE, 34 on the F429ZI, 24 on the Discovery and 7 on the F401RE.
+They cover ADC, CRC, DAC, DMA, EXTI, flash, GPIO, I2C, the watchdogs, power, RCC,
+RNG, RTC, SPI, timers and UARTs. An example passes when its LED, output or pins say
+what its readme promises, so this checks what the example checks. Left out are
+standby mode (3), synchronous USART (2) and DMA2D (2), which aren't modelled, two SPI
+examples made of a project for each board, one for an add-on board, and 12 that are
+listed for another of these boards.
+
+**Zephyr's driver tests** (v4.5.0) all pass but for one case:
+
+| Driver | Suites, with the boards | Passed |
+|---|---|---|
+| UART | `uart_basic_api`, `uart_async_api`, `uart_elementary` (Discovery), `uart_async_api` (F429ZI) | 30 |
+| GPIO, EXTI | `gpio_basic_api`, `gpio_api_1pin` (Discovery) | 28 |
+| DMA | `chan_blen_transfer` (Discovery, F429ZI), `loop_transfer` (Discovery) | 10 |
+| SPI | `spi_loopback` (Discovery, F411RE; F429ZI with interrupts), `spi_controller_peripheral` (F429ZI) | 87 |
+| I2C | `i2c_target_api`, both ends on one chip (F429ZI, F401RE) | 2 |
+| Counters | `counter_basic_api` (Discovery, F429ZI) | 24 |
+| CAN | `can/api` (Discovery, F446RE), `can/timing` (Discovery) | 107 |
+| ADC, DAC | `adc_api` (Discovery; F401RE with DMA), `adc_stm32_vref`, `dac_api`, `dac_loopback` (F429ZI) | 19 |
+| Flash | `flash/common` (Discovery), write protection (F429ZI) | 9 |
+| Watchdogs | independent (Discovery), window (F401RE) | 2 |
+| RTC, RNG, others | `rtc_api` (F429ZI, F401RE), entropy (Discovery, F429ZI), `hwinfo`, `pwm_loopback` capture (Discovery) | 19 |
+| SD card | `disk_access` (Discovery) | 2 of 3 |
+
+- `disk_access`'s erase test must fail: the driver gives `HAL_SD_Erase()` the block
+  after the last one to erase, which a card refuses at its end. The runner fails if
+  it does anything else.
+- `gpio_get_direction` isn't listed, as it skips every case: the driver can't tell.
+- The boards' overlays in Zephyr's `adc_api` need two corrections, which
+  `zephyr.toml` explains.
+
+**Renode 1.17.1** ran the same Discovery images on its `stm32f4_discovery-kit`
+platform. The runner gives it no wires, loopbacks or typed text, so the UART,
+`spi_loopback`, `gpio_basic_api` and `pwm_loopback` suites can't be compared. Of the
+other 13 suites it passes 4:
+
+| Suite | costar | Renode |
+|---|---|---|
+| `hello_world`, `chan_blen_transfer`, `loop_transfer`, entropy | pass | pass |
+| `gpio_api_1pin` | 21 of 21 | 16 of 21 |
+| `counter_basic_api` | 12 of 12 | 0 of 12: no alarm |
+| `can/api` | 53 of 53 | 3 of 56: the controller doesn't enter init mode |
+| `can/timing` | pass | fail, for the same reason |
+| `adc_api` | 7 of 7 | no end: `ADC_CR2` isn't implemented |
+| `flash/common` | 7 of 7 | 6 of 7 |
+| `hwinfo` | 4 of 4 | 3 of 4: reset causes aren't cleared |
+| Independent watchdog | pass | no end: the CPU runs from address 0 after the reset |
+| `disk_access` | 2 of 3 | no end: `SDIO_STA` isn't implemented |
+
+These are Renode's models as they come.

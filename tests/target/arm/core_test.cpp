@@ -169,6 +169,23 @@ TEST_CASE("arm: a line that stays high interrupts again, a pulse once") {
   CHECK(m.values() == Values{22, 21, 21, 21});
 }
 
+TEST_CASE("arm: a line that stays high lets one of the same priority run, not a less urgent one") {
+  for (const auto& [core, other] : {std::pair{"m3", 0x40u}, {"m3", 0x60u}, {"m33", 0x40u}, {"m33", 0x60u}}) {
+    CAPTURE(std::string(core));
+    CAPTURE(other);
+    Machine m(core);
+    m.at(1, Code().disable_interrupts().poke(kIser, 3).poke(kIpr, other << 8 | 0x40).poke(Probe::kRaise, 0)
+                .poke(Probe::kRaise, 1).enable_interrupts().stay());
+    m.at(16, Machine::report_number());
+    m.at(17, Machine::report_number());
+    m.start();
+    m.run(100);
+    REQUIRE(m.values().size() > 4);
+    const bool equal = other == 0x40;
+    for (size_t i = 0; i < 4; ++i) CHECK(m.values()[i] == (equal && i % 2 == 1 ? 17 : 16));
+  }
+}
+
 TEST_CASE("arm: a pulse while its handler runs makes it run once more") {
   Machine m("m3");
   m.at(1, Code().poke(kIser, 1).poke(Probe::kPulse, 0).stay());

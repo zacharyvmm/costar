@@ -310,6 +310,7 @@ class CortexM final : public Core {
   void arrive_derived(Raised derived, unsigned original, bool original_secure);
   void activate(unsigned number, bool secure);
   void deactivate(unsigned number, bool secure);
+  void pend_again(unsigned number);
   void exception_return(uint32_t exc_return);
   Raised end_exception(uint32_t& exc_return);
   Raised pop_frame(uint32_t exc_return);

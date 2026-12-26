@@ -1,0 +1,229 @@
+# STM32F405xG (RM0090)
+include = "stm32f401xe.toml"
+name = "stm32f405xg"
+
+[core]
+irq_lines = 82
+
+[memory.flash]
+size = 0x100000
+
+[memory.sram]
+size = 0x20000
+
+[memory.ccm]
+base = 0x10000000
+size = 0x10000
+
+[memory.backup_sram]
+base = 0x40024000
+size = 0x1000
+persistent = true
+
+[alias.boot]
+size = 0x100000
+
+[peripheral.spi4]
+remove = true
+
+[peripheral.rcc]
+max_hclk_mhz = 168
+reset_AHB1LPENR = 0x7E6791FF
+reset_AHB2LPENR = 0x000000F1
+reset_APB1LPENR = 0x36FEC9FF
+reset_APB2LPENR = 0x00075F33
+dckcfgr = false
+ahb3 = true
+
+[peripheral.pwr]
+reset_CR = 0x00004000
+
+[peripheral.flash]
+size_kb = 1024
+
+[peripheral.flash_array]
+size = 0x100000
+
+[peripheral.gpiof]
+type = "stm32-gpio"
+base = 0x40021400
+size = 0x400
+clock = "ahb1:5"
+
+[peripheral.gpiog]
+type = "stm32-gpio"
+base = 0x40021800
+size = 0x400
+clock = "ahb1:6"
+
+[peripheral.gpioi]
+type = "stm32-gpio"
+base = 0x40022000
+size = 0x400
+clock = "ahb1:8"
+
+[peripheral.dma1]
+stream0 = "spi3_rx i2c1_rx tim4_ch1 - uart5_rx - tim5_ch3+tim5_up -"
+stream1 = "- - - tim2_up+tim2_ch3 usart3_rx - tim5_ch4+tim5_trig tim6_up"
+stream2 = "spi3_rx tim7_up - i2c3_rx uart4_rx tim3_ch4+tim3_up tim5_ch1 i2c2_rx"
+stream3 = "spi2_rx - tim4_ch2 - usart3_tx - tim5_ch4+tim5_trig i2c2_rx"
+stream4 = "spi2_tx tim7_up - i2c3_tx uart4_tx tim3_ch1+tim3_trig tim5_ch2 usart3_tx"
+stream5 = "spi3_tx i2c1_rx - tim2_ch1 usart2_rx tim3_ch2 - dac1_ch1"
+stream6 = "- i2c1_tx tim4_up tim2_ch2+tim2_ch4 usart2_tx - tim5_up dac1_ch2"
+stream7 = "spi3_tx i2c1_tx tim4_ch3 tim2_up+tim2_ch4 uart5_tx tim3_ch3 - i2c2_tx"
+
+[peripheral.dma2]
+stream0 = "adc1 - adc3 spi1_rx - - tim1_trig -"
+stream1 = "- - adc3 - - usart6_rx tim1_ch1 tim8_up"
+stream2 = "tim8_ch1+tim8_ch2+tim8_ch3 adc2 - spi1_rx usart1_rx usart6_rx tim1_ch2 tim8_ch1"
+stream3 = "- adc2 - spi1_tx sdio - tim1_ch1 tim8_ch2"
+stream4 = "adc1 - - - - - tim1_ch4+tim1_trig+tim1_com tim8_ch3"
+stream7 = "- - - - usart1_tx usart6_tx - tim8_ch4+tim8_trig+tim8_com"
+
+[peripheral.tim6]
+type = "stm32-timer"
+base = 0x40001000
+size = 0x400
+irqs = [54]
+clock = "apb1:4"
+channels = 0
+
+[peripheral.tim7]
+type = "stm32-timer"
+base = 0x40001400
+size = 0x400
+irqs = [55]
+clock = "apb1:5"
+channels = 0
+
+[peripheral.tim8]
+type = "stm32-timer"
+base = 0x40010400
+size = 0x400
+irqs = [43, 44, 45, 46]
+clock = "apb2:1"
+advanced = true
+triggers = "tim1 tim2 tim4 tim5"
+
+[peripheral.tim12]
+type = "stm32-timer"
+base = 0x40001800
+size = 0x400
+irqs = [43]
+clock = "apb1:6"
+channels = 2
+triggers = "tim4 tim5 tim13 tim14"
+
+[peripheral.tim13]
+type = "stm32-timer"
+base = 0x40001C00
+size = 0x400
+irqs = [44]
+clock = "apb1:7"
+channels = 1
+
+[peripheral.tim14]
+type = "stm32-timer"
+base = 0x40002000
+size = 0x400
+irqs = [45]
+clock = "apb1:8"
+channels = 1
+
+[peripheral.usart3]
+type = "stm32-usart"
+base = 0x40004800
+size = 0x400
+irqs = [39]
+clock = "apb1:18"
+
+[peripheral.uart4]
+type = "stm32-usart"
+base = 0x40004C00
+size = 0x400
+irqs = [52]
+clock = "apb1:19"
+
+[peripheral.uart5]
+type = "stm32-usart"
+base = 0x40005000
+size = 0x400
+irqs = [53]
+clock = "apb1:20"
+
+[peripheral.i2c1]
+fltr = false
+
+[peripheral.i2c2]
+fltr = false
+
+[peripheral.i2c3]
+fltr = false
+
+[peripheral.adc_common]
+single = false
+
+[peripheral.adc1]
+temperature_channel = 16
+vbat_divider = 2
+
+[peripheral.adc2]
+type = "stm32-adc"
+base = 0x40012100
+size = 0x100
+irqs = [18]
+clock = "apb2:9"
+reset = "apb2:8"
+
+[peripheral.adc3]
+type = "stm32-adc"
+base = 0x40012200
+size = 0x100
+irqs = [18]
+clock = "apb2:10"
+reset = "apb2:8"
+
+[peripheral.dac1]
+type = "stm32-dac"
+base = 0x40007400
+size = 0x400
+irqs = [54]
+clock = "apb1:29"
+
+[peripheral.can1]
+type = "stm32-can"
+base = 0x40006400
+size = 0x400
+irqs = [19, 20, 21, 22]
+clock = "apb1:25"
+
+[peripheral.can2]
+type = "stm32-can"
+base = 0x40006800
+size = 0x400
+irqs = [63, 64, 65, 66]
+clock = "apb1:26"
+master = "can1"
+
+[peripheral.rng]
+type = "stm32-rng"
+base = 0x50060800
+size = 0x400
+irqs = [80]
+clock = "ahb2:6"
+
+[peripheral.dbgmcu]
+idcode = 0x10076413
+
+[peripheral.device_info]
+flash_kb = 1024
+
+[peripheral.usb_otg_hs]
+type = "stm32-not-modelled"
+base = 0x40040000
+size = 0x40000
+
+[peripheral.fmc]
+type = "stm32-not-modelled"
+base = 0xA0000000
+size = 0x1000
