@@ -1,4 +1,4 @@
-"""Run other people's firmware for STM32F4 boards on costar: Zephyr's driver
+"""Run other people's firmware for STM32F4 and nRF52 boards on costar: Zephyr's driver
 tests, or the examples of ST's STM32CubeF4, all unmodified.
 
     run_suites.py zephyr ZEPHYR   RUN_BOARD WORK [NAME...] [options]
@@ -46,7 +46,8 @@ def check(command, log, **options):
 
 class ZephyrTest:
     def __init__(self, suite, args):
-        self.suite, self.args, self.board = suite, args, suite["board"]
+        # Zephyr may want the SoC too: "nrf52840dk/nrf52840".
+        self.suite, self.args, self.board = suite, args, suite["board"].split("/")[0]
         self.name = f"{suite['name']}@{self.board}"
         self.work = args.work / f"{suite['name']}-{self.board}"
         self.elf = self.work / "build/zephyr/zephyr.elf"
@@ -56,7 +57,7 @@ class ZephyrTest:
         suite, args, work = self.suite, self.args, self.work
         test = suite["test"]
         source = args.source / test[1:] if test.startswith("/") else args.source / "tests/drivers" / test
-        options = [f"-DBOARD={self.board}", *args.cmake]
+        options = [f"-DBOARD={suite['board']}", *args.cmake]
         if "overlay" in suite:
             (work / "costar.overlay").write_text(suite["overlay"])
             options.append(f"-DEXTRA_DTC_OVERLAY_FILE={work / 'costar.overlay'}")
@@ -64,6 +65,8 @@ class ZephyrTest:
             options.append(f"-DEXTRA_DTC_OVERLAY_FILE={suite['test_overlay']}")
         if "overlay_file" in suite:
             options.append(f"-DDTC_OVERLAY_FILE={suite['overlay_file']}")
+        if "config_file" in suite:
+            options.append(f"-DEXTRA_CONF_FILE={suite['config_file']}")
         if "config" in suite:
             (work / "costar.conf").write_text("\n".join(suite["config"]) + "\n")
             options.append(f"-DEXTRA_CONF_FILE={work / 'costar.conf'}")

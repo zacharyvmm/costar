@@ -43,16 +43,17 @@ costar_instrument(costar_target_tests)
 costar_optimize_by_default(costar_target_tests)  # its copies of inline functions may be the engine's too
 # The four longest cases, which take minutes in a coverage or sanitizer build, are tests of their own that run beside
 # the rest.  costar_target_tests has every other case.
+# The limit is long, as coverage's atomic counters are several times slower on some of CI's machines.
 set(long_cases)
 foreach(case IN ITEMS "freertos=arm: FreeRTOS keeps*" "instructions=arm: random instructions*"
                       "snapshots=arm: a snapshot at any time*" "worlds=random worlds run*")
   string(REGEX MATCH "^([a-z]+)=(.*)$" matched "${case}")
   add_test(NAME costar_target_tests_${CMAKE_MATCH_1} COMMAND costar_target_tests "-tc=${CMAKE_MATCH_2}")
-  set_tests_properties(costar_target_tests_${CMAKE_MATCH_1} PROPERTIES TIMEOUT 300)
+  set_tests_properties(costar_target_tests_${CMAKE_MATCH_1} PROPERTIES TIMEOUT 900)
   string(APPEND long_cases "${CMAKE_MATCH_2},")
 endforeach()
 add_test(NAME costar_target_tests COMMAND costar_target_tests "-tce=${long_cases}")
-set_tests_properties(costar_target_tests PROPERTIES TIMEOUT 300)
+set_tests_properties(costar_target_tests PROPERTIES TIMEOUT 900)
 # Boards in scenarios, through the costar command.
 costar_add_scenario_tests(target SCENARIOS scenarios
                           IMAGES ${CMAKE_CURRENT_SOURCE_DIR}/arm/data $<TARGET_FILE_DIR:freertos_echo>
@@ -62,7 +63,7 @@ costar_add_scenario_tests(target SCENARIOS scenarios
 add_executable(costar_run_elf run_elf.cpp)
 target_link_libraries(costar_run_elf PRIVATE costar)
 target_include_directories(costar_run_elf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(costar_run_elf PRIVATE ARM_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/arm/data")
+target_compile_definitions(costar_run_elf PRIVATE ARM_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/arm/data" COSTAR_BOARDS_DIR="${PROJECT_SOURCE_DIR}/boards")
 costar_instrument(costar_run_elf)
 
 # The costar command, with RISC-V boards built in.

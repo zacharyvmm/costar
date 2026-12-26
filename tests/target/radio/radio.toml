@@ -1,0 +1,119 @@
+# Radio firmware of other people's, unmodified, and the scenarios it runs in.
+# run_radio.py builds and runs them; docs/ARCHITECTURE.md has the results.
+#
+#   [image.<name>]   a Zephyr application: `app` under the Zephyr tree, `board`,
+#                    and options (`config`) and a devicetree overlay to add
+#                    (or `recipe`: tests/target/os/systems.toml says how to make it)
+#   [[run]]          a scenario here, with these changes (`set`), and what the
+#                    consoles must have said, in this order, by "machine.device"
+
+[image.peripheral_hr]
+app = "samples/bluetooth/peripheral_hr"
+board = "nrf52840dk/nrf52840"
+
+[image.central_hr]
+app = "samples/bluetooth/central_hr"
+board = "nrf52840dk/nrf52840"
+
+[image.bt_shell]
+app = "tests/bluetooth/shell"
+board = "nrf52840dk/nrf52840"
+
+# A Bluetooth controller behind a UART (HCI, H:4), for a host elsewhere, which it
+# tells when it is ready: it takes a quarter of a second to start.
+[image.hci_uart]
+app = "samples/bluetooth/hci_uart"
+board = "nrf52840dk/nrf52840"
+config = ["CONFIG_BT_WAIT_NOP=y"]
+
+# The heart rate sensor again, built for the host by costar's board: Zephyr's
+# Bluetooth host alone, with its controller at the other end of a UART.
+[image.host_hr]
+app = "samples/bluetooth/peripheral_hr"
+board = "native_sim/native/64/costar"
+config = ["CONFIG_BT_WAIT_NOP=y"]
+overlay = """
+/ {
+  chosen { zephyr,bt-hci = &bt_hci_uart; };
+  hci: hci-uart {
+    compatible = "costar,uart";
+    costar-device = "hci";
+    irq = <3>;
+    current-speed = <1000000>;
+    bt_hci_uart: bt_hci_uart { compatible = "zephyr,bt-hci-uart"; status = "okay"; };
+  };
+};
+"""
+
+[image.echo_server]
+app = "samples/net/sockets/echo_server"
+board = "nrf52840dk/nrf52840"
+config_file = "overlay-802154.conf"
+
+[image.echo_client]
+app = "samples/net/sockets/echo_client"
+board = "nrf52840dk/nrf52840"
+config_file = "overlay-802154.conf"
+
+# RIOT's networking example, with RIOT's own radio driver.
+[image.riot-nrf52840dk]
+recipe = "riot-nrf52840dk"
+
+# ── The runs ──────────────────────────────────────────────────────────
+
+[[run]]
+name = "ble_heart_rate"
+scenario = "ble_heart_rate.toml"
+[run.says]
+"sensor.uart0" = ["Advertising successfully started", "Connected"]
+"watch.uart0" = ["Scanning successfully started", "Connected:", "[ATTRIBUTE]", "[SUBSCRIBED]", "[NOTIFICATION]",
+                 "[NOTIFICATION]", "[NOTIFICATION]"]
+
+[[run]]  # the link layer sends again what is lost or broken
+name = "ble_heart_rate, 20 % lost"
+scenario = "ble_heart_rate.toml"
+set = ["radio.1.loss=0.1", "radio.1.corrupt=0.1", "radio.1.seed=3", "duration_ms=10000"]
+[run.says]
+"watch.uart0" = ["Connected:", "[SUBSCRIBED]", "[NOTIFICATION]", "[NOTIFICATION]", "[NOTIFICATION]"]
+
+[[run]]  # out of reach after 3 s: the supervision timeout ends the connection
+name = "ble_heart_rate, out of reach"
+scenario = "ble_heart_rate.toml"
+set = ['radio.1.faults=[{ kind = "drop", from_ms = 3000 }]', "duration_ms=9000"]
+[run.says]
+"sensor.uart0" = ["Connected", "Disconnected"]
+"watch.uart0" = ["[NOTIFICATION]", "Disconnected:"]
+
+[[run]]
+name = "ble_gatt_read"
+scenario = "ble_gatt_read.toml"
+[run.says]
+"shell.uart0" = ["Bluetooth initialized", "Connected:", "Read complete: err 0x00 length 1",
+                 "Descriptor 2a37 found: handle 1c", "Subscribed", "Notification:", "Notification:"]
+
+[[run]]
+name = "ble_host_over_hci"
+scenario = "ble_host_over_hci.toml"
+[run.says]
+"watch.uart0" = ["Connected:", "[SUBSCRIBED]", "[NOTIFICATION]", "[NOTIFICATION]", "[NOTIFICATION]"]
+
+[[run]]
+name = "ieee802154_echo"
+scenario = "ieee802154_echo.toml"
+[run.says]
+"server.uart0" = ["Received and replied", "Received and replied"]
+"client.uart0" = ["Run echo client", "bytes from 2001:db8::1", "bytes from 2001:db8::1", "bytes from 2001:db8::1"]
+
+[[run]]  # Zephyr's stack doesn't send again: what is lost stays lost
+name = "ieee802154_echo, 20 % lost"
+scenario = "ieee802154_echo.toml"
+set = ["radio.1.loss=0.2", "radio.1.seed=1"]
+[run.says]
+"client.uart0" = ["bytes from 2001:db8::1", "Ping timeout", "5 packets transmitted, 4 received"]
+
+[[run]]
+name = "riot_ping"
+scenario = "riot_ping.toml"
+[run.says]
+"a.uart0" = ["RIOT network stack example application", "icmp_seq=0", "icmp_seq=4",
+             "5 packets transmitted, 5 packets received, 0% packet loss"]

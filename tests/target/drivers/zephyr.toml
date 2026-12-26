@@ -1,4 +1,4 @@
-# Zephyr's driver tests for the STM32F4 boards, unmodified, and what each needs
+# Zephyr's driver tests for the STM32F4 and nRF52 boards, unmodified, and what each needs
 # around it: a devicetree overlay and options (as the test's README asks of a
 # real board), and the wires between pins (options of costar_run_board).
 # run_suites.py builds and runs them; docs/ARCHITECTURE.md lists the results.
@@ -346,3 +346,219 @@ overlay = """
 """
 run = ["--set", "sdio.card_mb=64", "--ms", "120000"]
 fails = { test_erase = "the driver gives HAL_SD_Erase the block after the last one, which a card refuses at its end" }
+
+# ── Nordic's nRF52 ────────────────────────────────────────────────────
+#
+# On these, Zephyr's k_busy_wait() is a loop that counts 3 cycles for its 2
+# instructions.  costar's take one cycle each, so the wait is too short; the suites
+# that measure time by it run at two thirds of the 64 MHz (core.hz).
+
+[[suite]]
+name = "hello"
+board = "nrf52840dk/nrf52840"
+test = "/samples/hello_world"
+until = "Hello World! nrf52840dk"
+
+[[suite]]
+name = "hello"
+board = "nrf52dk/nrf52832"
+test = "/samples/hello_world"
+until = "Hello World! nrf52dk"
+
+[[suite]]
+name = "uart_basic"
+board = "nrf52840dk/nrf52840"
+test = "uart/uart_basic_api"
+run = ["--type", "Please send characters to serial console=hello\r",
+       "--type", "Please send characters to serial console=hello\r",
+       "--type", "Please send characters to serial console=hello\r"]
+
+[[suite]]
+name = "uart_async"
+board = "nrf52840dk/nrf52840"
+test = "uart/uart_async_api"
+run = ["--console", "uart1", "--set", "uart0.loopback=true"]
+
+[[suite]]
+name = "uart_mix_fifo_poll"
+board = "nrf52840dk/nrf52840"
+test = "uart/uart_mix_fifo_poll"
+run = ["--console", "uart1", "--set", "uart0.loopback=true"]
+
+[[suite]]
+name = "uart_pm"
+board = "nrf52840dk/nrf52840"
+test = "uart/uart_pm"
+run = ["--console", "uart1", "--set", "uart0.loopback=true"]
+
+[[suite]]
+name = "gpio_basic"
+board = "nrf52840dk/nrf52840"
+test = "gpio/gpio_basic_api"
+run = ["--set", "gpio1.jumpers=1:gpio1.2"]
+
+[[suite]]
+name = "gpio_basic_sense"
+board = "nrf52840dk/nrf52840"
+test = "gpio/gpio_basic_api"
+overlay_file = "boards/nrf52840dk_nrf52840.overlay;boards/nrf52840dk_nrf52840_sense_edge.overlay"
+run = ["--set", "gpio1.jumpers=1:gpio1.2"]
+
+[[suite]]
+name = "gpio_1pin"
+board = "nrf52840dk/nrf52840"
+test = "gpio/gpio_api_1pin"
+
+[[suite]]
+name = "gpio_hogs"
+board = "nrf52840dk/nrf52840"
+test = "gpio/gpio_hogs"
+
+[[suite]]
+name = "spi_loopback"
+board = "nrf52840dk/nrf52840"
+test = "spi/spi_loopback"
+run = ["--set", "serial3.loopback=true"]
+
+[[suite]]
+name = "spi_peripheral"
+board = "nrf52840dk/nrf52840"
+test = "spi/spi_controller_peripheral"
+run = ["--set", "serial3.cs=gpio1.11", "--link", "spi3=spi1"]
+
+[[suite]]
+name = "spi_errors"
+board = "nrf52840dk/nrf52840"
+test = "spi/spi_error_cases"
+run = ["--set", "serial3.cs=gpio1.11", "--link", "spi3=spi1"]
+
+[[suite]]
+name = "i2c_target"
+board = "nrf52840dk/nrf52840"
+test = "i2c/i2c_target_api"
+config = ["CONFIG_I2C_VIRTUAL=n", "CONFIG_I2C_TARGET_BUFFER_MODE=y", "CONFIG_I2C_NRFX_TWIS_BUF_SIZE=256"]
+# As the test's own for the nRF5340.
+overlay = """
+&i2c0 {
+  compatible = "nordic,nrf-twim";
+  zephyr,concat-buf-size = <256>;
+  eeprom1: eeprom@56 { compatible = "zephyr,i2c-target-eeprom"; reg = <0x56>; address-width = <8>; size = <256>; };
+};
+&pinctrl {
+  twis_default: twis_default {
+    group1 { psels = <NRF_PSEL(TWIS_SDA, 1, 4)>, <NRF_PSEL(TWIS_SCL, 1, 6)>; bias-pull-up; };
+  };
+};
+&spi1 { status = "disabled"; };
+&i2c1 {
+  compatible = "nordic,nrf-twis";
+  pinctrl-0 = <&twis_default>;
+  pinctrl-1 = <&twis_default>;
+  pinctrl-names = "default", "sleep";
+  status = "okay";
+  eeprom0: eeprom@54 { compatible = "zephyr,i2c-target-eeprom"; reg = <0x54>; address-width = <8>; size = <256>; };
+};
+"""
+run = ["--link", "i2c0=i2c1"]
+
+[[suite]]
+name = "counter"
+board = "nrf52840dk/nrf52840"
+test = "counter/counter_basic_api"
+run = ["--set", "core.hz=42666667", "--ms", "120000"]
+
+[[suite]]
+name = "counter_rtc_top"
+board = "nrf52840dk/nrf52840"
+test = "counter/counter_nrf_rtc/fixed_top"
+
+[[suite]]
+name = "rtc_timer"
+board = "nrf52840dk/nrf52840"
+test = "timer/nrf_rtc_timer"
+config = ["CONFIG_ZERO_LATENCY_IRQS=y"]
+run = ["--set", "core.hz=42666667"]
+
+[[suite]]
+name = "adc"
+board = "nrf52840dk/nrf52840"
+test = "adc/adc_api"
+
+[[suite]]
+name = "adc_errors"
+board = "nrf52840dk/nrf52840"
+test = "adc/adc_error_cases"
+
+[[suite]]
+name = "pwm"
+board = "nrf52840dk/nrf52840"
+test = "pwm/pwm_api"
+
+[[suite]]
+name = "pwm_gpio"
+board = "nrf52840dk/nrf52840"
+test = "pwm/pwm_gpio_loopback"
+config = ["CONFIG_SKIP_EDGE_NUM=4", "CONFIG_NEWLIB_LIBC=y"]
+# As the test's own for the nRF5340, on free pins.
+overlay = """
+/ {
+  zephyr,user {
+    pwms = <&pwm0 0 16000000 PWM_POLARITY_NORMAL>, <&pwm0 1 16000000 PWM_POLARITY_NORMAL>;
+    gpios = <&gpio1 5 GPIO_ACTIVE_HIGH>, <&gpio1 7 GPIO_ACTIVE_HIGH>;
+  };
+};
+&pinctrl {
+  pwm0_alt: pwm0_alt { group1 { psels = <NRF_PSEL(PWM_OUT0, 1, 4)>, <NRF_PSEL(PWM_OUT1, 1, 6)>; }; };
+  pwm0_alt_sleep: pwm0_alt_sleep {
+    group1 { psels = <NRF_PSEL(PWM_OUT0, 1, 4)>, <NRF_PSEL(PWM_OUT1, 1, 6)>; low-power-enable; };
+  };
+};
+&pwm0 {
+  pinctrl-0 = <&pwm0_alt>;
+  pinctrl-1 = <&pwm0_alt_sleep>;
+  pinctrl-names = "default", "sleep";
+  status = "okay";
+};
+"""
+run = ["--pwm", "pwm0.0/gpio1.4=gpio1.5", "--pwm", "pwm0.1/gpio1.6=gpio1.7"]
+
+[[suite]]
+name = "flash_soc"
+board = "nrf52840dk/nrf52840"
+test = "flash/common"
+config = ["CONFIG_MPU_ALLOW_FLASH_WRITE=y", "CONFIG_NORDIC_QSPI_NOR=n"]
+
+[[suite]]
+name = "flash_qspi"
+board = "nrf52840dk/nrf52840"
+test = "flash/common"
+config = ["CONFIG_NORDIC_QSPI_NOR_FLASH_LAYOUT_PAGE_SIZE=4096", "CONFIG_SOC_FLASH_NRF=n"]
+
+[[suite]]
+name = "watchdog"
+board = "nrf52840dk/nrf52840"
+test = "watchdog/wdt_basic_api"
+
+[[suite]]
+name = "watchdog_counter"
+board = "nrf52840dk/nrf52840"
+test = "watchdog/wdt_basic_api"
+overlay_file = "boards/nrf52840dk_nrf52840_counter.overlay"
+config_file = "boards/nrf52840dk_nrf52840_counter.conf"
+
+[[suite]]
+name = "entropy"
+board = "nrf52840dk/nrf52840"
+test = "entropy/api"
+
+[[suite]]
+name = "crypto_ecb"
+board = "nrf52840dk/nrf52840"
+test = "/samples/drivers/crypto"
+overlay = "&ecb { status = \"okay\"; };"
+until = "ECB mode ENCRYPT - Match"
+
+[[suite]]
+name = "hwinfo"
+board = "nrf52840dk/nrf52840"
+test = "hwinfo/api"

@@ -13,12 +13,8 @@ struct VirtOptions {
   uint32_t ram_size = 16 << 20;
 };
 
-// QEMU's `virt` machine for riscv32 with one hart, without its flash, PCI and
-// virtio devices.
+// boards/qemu_virt_riscv32.toml with another ISA, clock or size: for test suites,
+// which bring their own.
 BoardSpec qemu_virt(const VirtOptions& options = {});
-
-// SiFive's HiFive1 with an FE310-G002, flash at 0x2000'0000.  I2C and SPI are
-// missing: using them is a bus fault.
-BoardSpec hifive1();
 
 }  // namespace costar::target::riscv

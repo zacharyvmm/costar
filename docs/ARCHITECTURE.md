@@ -20,7 +20,7 @@ one.
 | Bare-metal images | implemented |
 | Devices, wires, plants | implemented |
 | Device models (parts on a bus, answered on the host) | implemented (I2C registers, I2C EEPROM, SPI NOR flash) |
-| Target binaries (Arm, RISC-V ELF files) beside images built for the host | implemented: RISC-V and Cortex-M cores (§15), STM32F4 boards (§16) |
+| Target binaries (Arm, RISC-V ELF files) beside images built for the host | implemented: RISC-V and Cortex-M cores (§15), STM32F4 (§16) and nRF52 boards (§18). Eight systems other than Zephyr run on them unmodified (§19) |
 | Scenarios, CLI, trace output (filters, JSON lines, Perfetto), overrides and sweeps | implemented |
 | Sessions, gRPC server | implemented |
 | Python client, pytest plugin | implemented |
@@ -33,6 +33,7 @@ one.
 | Busy loops on volatile and atomic memory (`YIELD_ON_VOLATILE`) | implemented (opt-in; a compiler plugin) |
 | Watchdog devices that reboot unfed firmware | implemented |
 | STM32F4 boards at register level, for target binaries (§16) | implemented (F401, F405/F407, F411, F429, F446) |
+| nRF52 boards at register level (§18), and radio between machines (§6) | implemented (nRF52840, nRF52832; Bluetooth LE, IEEE 802.15.4) |
 | 32-bit (ILP32) builds of engine and images | implemented |
 | Hosts other than Linux: macOS and Windows | the engine, the command, and FreeRTOS, ThreadX and bare-metal images build; tested only as §13 says |
 | Releases: install tarball, container image, GitHub Action, dev container | implemented (Ubuntu 24.04; x86_64, and arm64 except the container image) |
@@ -699,6 +700,28 @@ Nothing in Zephyr or in twister is patched. Upstream suites pass:
   transmission time delivers at the next multiple of the **quantum** (1 µs;
   `World::set_quantum`, `quantum_us` in a scenario) after the frame was sent,
   not at once. Every other machine still gets it at once.
+- **Radio** (`src/costar/radio.*`, a scenario's `[[radio]]`) is a wire that is the
+  air between channel devices. A frame ([`costar_radio.h`](../include/costar_radio.h))
+  is one transmission, sent when its preamble starts: the PHY, the frequency, the
+  power, the address and the bits. The medium passes it to every other radio, less
+  the path loss between the two, and can lose or corrupt it there with a
+  probability. The receiver decides the rest, since only it knows its frequency,
+  mode and addresses, and whether it was listening:
+  - It hears packets of its own PHY, frequency and address that are strong enough
+    for it when they start.
+  - Two transmissions at once spoil the one that isn't strong enough, which can be
+    both: a packet needs 7 dB over another on its channel, while one on the next
+    channel may be 4 dB stronger, and further away 30 dB or more. These are the
+    figures of a real receiver.
+  - Bluetooth LE at 1 and 2 Mbit/s and coded, IEEE 802.15.4, and Nordic's own
+    modes have their own air times, down to the preamble and the coding.
+
+  A receiver first learns of a transmission after the medium's latency (16 µs), and
+  acts on it when its address has passed, at least 24 µs after it started. So the
+  latency doesn't change what firmware sees, and gives machines that run ahead
+  (§8) time to do so. Loss is a hash of the medium's seed, the sender's count of
+  transmissions and the two ends, so a run is repeatable, and a change to one pair
+  of radios leaves the luck of the others as it was.
 - **Plants** (`src/costar/plant.hpp`) model the physical world. The world steps
   each plant periodically, and the plant reads actuators and writes sensors
   through the machines' devices (`Machine::set_register`, `Machine::deliver`).
@@ -878,6 +901,17 @@ byte_stream = true                    # byte_stream and shared_medium
 protocol = "uart"                     # optional, for captures: ethernet, can, uart, i2c, spi, other
 faults = [{ kind = "drop", from_ms = 5, until_ms = 15 },
           { kind = "delay", delay_ms = 5, match_hex = "52 03" }]  # drop | corrupt | delay
+
+[[radio]]                             # the air between radios (§6)
+endpoints = ["sensor.radio", "watch.radio"]
+latency_us = 16                       # optional: at most 24
+path_loss_db = 50                     # optional, between any two; with loss (0 to 1), the
+loss = 0.1                            #   probability that a transmission isn't heard, and
+seed = 1                              #   corrupt, that its CRC is wrong; the seed is of both
+links = [{ from = "sensor.radio", to = "watch.radio", path_loss_db = 90, one_way = true }]
+                                      # optional: pairs that differ
+faults = [{ kind = "drop", from_ms = 5, until_ms = 15 }]   # drop | corrupt, as a wire's; match
+                                      #   compares the packet, from its header on
 
 [[input]]                             # host actions at virtual times; exactly one of
 at_ms = 0                             #   deliver / send / write (text, or *_hex)
@@ -1095,6 +1129,7 @@ is a path:
 | `wire.<n>.<key>` | the n-th wire, from 1, as messages number them |
 | `wire.<machine>.<device>.<key>` | the one wire with that endpoint |
 | `wire.<n>.faults.<m>.<key>` | a fault's field |
+| `radio.<n>.<key>` | the n-th `[[radio]]` |
 | `model.<n>.<key>`, `input.<n>.<key>`, `plant.<n>.<key>`, `bridge.<n>.<key>`, `sweep.<n>.<key>` | by position |
 | `expect.<key>`, `expect.event.<n>.<key>`, `expect.no.<n>.<key>` | expectations |
 
@@ -1207,7 +1242,10 @@ times in nanoseconds, for Wireshark. Each wire is an interface, and so is a
 bridged channel that is on no wire. A wire's `protocol` says what it carries;
 without one, device names do (`eth0`, `can1`). Ethernet and CAN (as SocketCAN)
 are decoded by Wireshark, and other frames are `USER0`, as they are. A frame is
-there once per wire, when it was sent, also if a fault dropped it then.
+there once per wire, when it was sent, also if a fault dropped it then. The air
+between radios is two interfaces, one with its Bluetooth LE packets
+(`LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR`) and one with its IEEE 802.15.4 frames, each
+at the time its preamble began.
 
 **`--record FILE`** turns a live session into a test. It writes what arrived over
 bridges and `--console` as the inputs of a scenario that `extends` the one that
@@ -1514,6 +1552,7 @@ src/costar/                         the engine (namespace costar)
   image_symbols.*  the variables of a loaded image, by name
   devices.*   Channel, Registers, Memory
   wires.*     links and buses: latency, speed, shared medium, faults
+  radio.*     the air between radios: transmissions, collisions, loss
   models.*    device models: parts on a bus that answer (I2C registers and
               EEPROM, SPI NOR flash)
   part_*.*    parts described by a file (§7): part_file.* reads one, part_script.* has its
@@ -1545,6 +1584,8 @@ src/costar/                         the engine (namespace costar)
     board_file.*   TOML board file → BoardSpec (§16)
     arm/      the Cortex-M cores, and the Stellaris UART
     riscv/    the RV32 core, its interrupt controllers, SiFive's peripherals
+    nrf/      the nRF52 peripherals, on model.* (tasks, events, shortcuts); ppi.*
+              joins them, radio.cpp is on the air (§18)
     stm32/    the STM32 peripherals, one file each, on model.* (registers, clock
               gate, warnings); rcc.* hands out clocks, resets and shared interrupts
     gdb.*, history.*, debug_target.hpp      GDB server, going back in time
@@ -1555,7 +1596,7 @@ src/costar_grpc/                    the gRPC service over sessions (optional)
 proto/costar/v1/costar.proto        the remote API
 python/                             the Python client (package costar) and pytest plugin; tests/
 tools/gdb/costar.py                 GDB commands: costar machines, threads, bt (docs/DEBUGGING.md)
-tools/boards/                       board files from a Zephyr devicetree; ST's SVD files to name
+tools/boards/                       board files from a Zephyr devicetree; vendors' SVD files to name
                                     registers in traces and to check the models (§16)
 boards/, boards/chips/              the boards costar ships, and their chips (§16)
 parts/                              the parts costar ships, described by data (§7)
@@ -1582,6 +1623,8 @@ tools/release/                      package.sh (the tarball), install.sh (the ac
                                     check-version.sh (the release workflow; docs/RELEASING.md)
 firmware/                           test firmware (plain RTOS apps, and bare metal)
 tests/target/drivers/               runs Zephyr's driver tests and ST's examples on the boards
+tests/target/radio/                 Zephyr's and RIOT's radio firmware between boards (§18)
+tests/target/os/                    recipes of other operating systems for the boards (§19)
 tests/                              doctest tests; scenarios/ with golden traces
 third_party/FreeRTOS-Kernel         submodule (pinned)
 ```
@@ -1854,8 +1897,8 @@ In costar_legacy:
   No Zephyr SDK is needed: native_sim uses the host compiler. Without a Zephyr
   tree, Zephyr images and tests are skipped.
 
-- **STM32 checks** (optional, §16), each left out without what it needs:
-  - `COSTAR_SVD_DIR`: ST's SVD files, to compare register names, offsets and
+- **Board checks** (optional, §16, §18), each left out without what it needs:
+  - `COSTAR_SVD_DIR`: ST's and Nordic's SVD files, to compare register names, offsets and
     reset values with the models.
   - `COSTAR_ZEPHYR_BASE` (and `COSTAR_HAL_STM32`, if Zephyr's `hal_stm32` module
     is elsewhere) also compares the shipped boards with Zephyr's
@@ -2114,8 +2157,12 @@ from bit 16. The PLIC and the CLINT drive bits of `mip` by lines above 1024.
 | `ns16550`, `sifive-uart` | A costar channel each, with the bit times that their divisors set. |
 | `sifive-prci`, `-gpio`, `-aon`, `-pwm`, `sifive-test` | The FE310's clocks, pins, watchdog, RTC and PWM; QEMU's exit device. |
 
-Boards are functions in `boards.hpp`: `qemu_virt()`, QEMU's `virt` without
-flash, PCI and virtio, and `hifive1()`, without I2C and SPI.
+| `sifive-spi`, `opencores-i2c` | A costar channel each, with the requests of `costar_spi.h` and `costar_i2c.h`. The SPI flash that the FE310 runs from is memory, not a part on its bus. |
+
+The boards are [`qemu_virt_riscv32`](../boards/qemu_virt_riscv32.toml), QEMU's `virt`
+without flash, PCI and virtio, and [`hifive1`](../boards/hifive1.toml), SiFive's
+HiFive1 Rev B with an FE310-G002. Tests that need another core or more memory make
+the former with `riscv::qemu_virt()`; one compares the two.
 
 ### The Cortex-M cores
 
@@ -2312,7 +2359,7 @@ by a UART.
 board file from a Zephyr build's devicetree, or compares one with it
 (`--check`). The devicetree doesn't say how DMA requests are mapped or what a
 timer can do, so that comes from the chip files.
-[`tools/boards/svd.py`](../tools/boards/svd.py) reads ST's SVD files, which costar
+[`tools/boards/svd.py`](../tools/boards/svd.py) reads the vendors' SVD files, which costar
 doesn't ship: it names the registers in a trace (`--names`), and compares names,
 offsets and reset values with the models (`--check`). It lists the errors it
 knows in the SVD files, with the reason for each.
@@ -2619,3 +2666,149 @@ Measured with QEMU 10.2.1 on a quiet laptop (Core i7-1065G7):
 - Without QEMU, or with one older than 9.0, they are all skipped, and say so. CI
   has a job with a newer one.
 - **No QNX image has been run.** [QNX.md](QNX.md) says what to expect.
+
+## 18. Nordic boards
+
+`nrf52840dk` and `nrf52dk` are Nordic's nRF52840 and nRF52832 development kits. The
+models are in `src/costar/target/nrf/`, from the chips' product specifications.
+What §16 says about board files, mistakes, time and the outside holds here too.
+
+- **Tasks, events and shortcuts** are common to all of these peripherals, so
+  `Model` has them: a model says what a task does, and calls `event()`. An event
+  first starts the tasks that its shortcuts and PPI name, at the same instant and in
+  the order of the board file, then raises the interrupt.
+- **Peripherals that share an address** (SPIM0, SPIS0, TWIM0, TWIS0, SPI0 and TWI0)
+  are one model whose ENABLE register says which it is. So one part drives each
+  interrupt line, as on the chip.
+- **The radio** sends and receives the packets of §6 with the times of the product
+  specification: ramp-up, `TIFS`, the delay between the air and each event, coding
+  and its tails. Whitening, the CRC, address and device address matching, the bit
+  counter, RSSI, energy detection and clear channel assessment are what the
+  registers ask for. What isn't there stops the machine: direction finding and
+  the 802.15.4 header match.
+
+| Part | Device |
+|---|---|
+| UART, UARTE | Channel, as for the STM32 |
+| SPI, SPIM, SPIS; TWI, TWIM, TWIS | A channel for each bus, `spi<n>` and `i2c<n>`. A chip select is a GPIO pin, which the board file names (`cs`). |
+| RADIO | Channel `radio` (§6) |
+| GPIO | Registers: 0 the inputs, 1 the outputs, 16 to 47 one pin each |
+| SAADC, COMP | Registers: an input each, in millivolts |
+| PWM | Registers: period, pulse and polarity of each output |
+| TEMP | Register 0: a quarter of a degree each |
+| QSPI | None: its flash chip is part of it |
+
+USB, NFC, I2S, PDM, QDEC, MWU and the CryptoCell aren't modelled: the first access stops the
+machine. The debugger's `APPROTECT` has no effect. The low frequency clock is exact
+whatever its source, so nothing drifts between two boards.
+
+**Loops that count cycles** end early. costar runs an instruction per cycle, and the
+delay loop of Nordic's nrfx, which is also Zephyr's `k_busy_wait()` here, takes 3
+cycles for its 2 instructions on the chip. So such a wait is two thirds as long as
+it should be. Timers aren't affected. Firmware that compares the two needs a slower
+core, in its board file:
+
+```toml
+[core]
+hz = 42_666_667
+```
+
+### Checks
+
+`boards_devicetree_test.py` compares both boards with Zephyr's devicetrees, and
+`svd.py` the nRF52840's registers with Nordic's SVD file. The nRF52832 has no SVD
+check. `costar_target_tests` tests each model with small programs, and the radio
+between two boards: loss, corruption, collisions, and transmissions cut short.
+
+**Zephyr's driver tests** (v4.5.0), with its nRF drivers and Nordic's nrfx, are in the
+same [`zephyr.toml`](../tests/target/drivers/zephyr.toml) as the STM32's. All of these
+pass, on the nRF52840 DK:
+
+| Driver | Suites | Passed |
+|---|---|---|
+| UART | `uart_basic_api`, `uart_async_api`, `uart_mix_fifo_poll`, `uart_pm` | 21 |
+| GPIO, GPIOTE | `gpio_basic_api` (also with edges found by SENSE), `gpio_api_1pin`, `gpio_hogs` | 48 |
+| SPI | `spi_loopback`, `spi_controller_peripheral`, `spi_error_cases` | 42 |
+| I2C | `i2c_target_api`, both ends on one chip | 1 |
+| TIMER, RTC | `counter_basic_api`, its top value test, the system timer's `nrf_rtc_timer` | 25 |
+| ADC | `adc_api`, `adc_error_cases` | 14 |
+| PWM | `pwm_api`, `pwm_gpio_loopback` | 5 |
+| Flash | `flash/common`, on the chip and on QSPI | 12 |
+| Watchdog | `wdt_basic_api`, and with a counter | 2 |
+| RNG, ECB, FICR and reset causes | entropy, `crypto_ecb`, `hwinfo` | 6 |
+
+`counter_basic_api` and `nrf_rtc_timer` compare `k_busy_wait()` with a timer, so they
+run with the slower core above.
+
+**Radio.** [`tests/target/radio/run_radio.py`](../tests/target/radio/run_radio.py)
+builds firmware of Zephyr's, with its own Bluetooth controller and host or its
+802.15.4 stack, and runs it on two boards. Every run is done five times, and the
+traces must be the same.
+
+| Run | Shows | Packets |
+|---|---|---|
+| `ble_heart_rate` | `peripheral_hr` advertises; `central_hr` scans, connects, finds the service, subscribes and is notified | 204 in 5 s |
+| the same, 10 % lost and 10 % corrupted | the link layer sends again: no notification after the subscription is missing | 452 in 10 s |
+| the same, out of reach after 3 s | both ends time out and disconnect | 357 in 9 s |
+| `ble_gatt_read` | Zephyr's Bluetooth shell connects by typed commands, reads a characteristic, subscribes and is notified | 415 |
+| `ieee802154_echo` | echo client and server over IPv6 and 6LoWPAN, and 5 of 5 pings answered | 267 in 5 s |
+| the same, 20 % lost | what is lost stays lost, as that driver doesn't send again: 4 of 5 pings | 52 in 5 s |
+| `riot_ping` | RIOT's stack and radio driver (§19): 5 of 5 pings answered | 21 |
+
+OpenThread hasn't been tried.
+
+**A Zephyr image built for the host** can join too. The radio driver needs the chip, so
+the image has only Zephyr's Bluetooth host, and talks HCI over a UART
+(`zephyr,bt-hci-uart` on a `costar,uart`) to a board that runs Zephyr's `hci_uart`
+sample, the controller. That is how such products are built, and costar has no
+code for it. In `ble_host_over_hci`, `peripheral_hr` runs so and a third board's
+`central_hr` subscribes to it: 242 packets, the same in five runs. Both sides need
+`CONFIG_BT_WAIT_NOP=y`, so that the host waits until the controller has started.
+
+**Renode 1.17.1** ran the same images on its `nrf52840` platform. It connects the
+heart rate pair too, with as many notifications. Its radio has no clear channel
+assessment, so the 802.15.4 pair says nothing after its banner. Of the driver
+tests that need no wires:
+
+| Suite | costar | Renode |
+|---|---|---|
+| `hello_world`, `gpio_hogs`, `spi_error_cases`, `adc_error_cases`, entropy | pass | pass |
+| `gpio_api_1pin` | 28 of 28 | 16 of 28, 1 skipped |
+| `counter_basic_api` | 12 of 12 | 1 of 12 |
+| `counter_basic_api`, top value | 2 of 2 | 1 of 2 |
+| `nrf_rtc_timer` | 11 of 11 | 7 of 11 |
+| `adc_api` | 7 of 7 | 0 of 7 |
+| `flash/common` on the chip | 6 of 9, 3 skipped | stops at a fatal error |
+| `flash/common` on QSPI | 6 of 9, 3 skipped | 0 of 9 |
+| `crypto_ecb` | pass | fails: "only supports 128-bit AES ECB" |
+| `hwinfo` | 4 of 4 | 3 of 4 |
+| Watchdog | pass | no reset within 100 s of real time |
+| `pwm_api` | 3 of 3 | no end within 100 s of real time |
+
+## 19. Other operating systems
+
+A target binary is only a processor and its devices to costar, so any system that
+has a port for a board runs on it. To check that,
+[`tests/target/os/run_systems.py`](../tests/target/os/run_systems.py) fetches the
+sources of these at the commits that
+[`systems.toml`](../tests/target/os/systems.toml) pins, builds them unmodified, and
+runs each image several times. It must say what the recipe expects, and the same
+at the same instruction every time.
+
+```
+run_systems.py build/tests/target/costar_run_board WORK [NAME...]
+```
+
+| System | Board | Built from | Checked over the UART |
+|---|---|---|---|
+| NuttX 13.1.1 | STM32F4 Discovery | its `nsh` configuration | shell: `uname`, `hello`, `sleep` |
+| NuttX 13.1.1 | nRF52840 DK | its `nsh` configuration | shell: `uname`, `sleep` |
+| RT-Thread 5.3.0 | STM32F4 Discovery | its board support package | shell: `version`, `ps`, `free` |
+| RIOT 2026.10 | nRF52840 DK | its `gnrc_networking` example | shell: `ps`, `ifconfig` with the radio, `ping ::1`; two boards ping each other (§18) |
+| ThreadX 6.5.2 | STM32F4 Discovery | its Cortex-M4 port, and [an application](../tests/target/os/threadx_stm32f407.c) of ours | threads, a queue, an inherited mutex, time slices, a timer |
+| CMSIS-RTX 5.9.1 | nRF52840 DK | its Cortex-M4F port, nrfx, and [an application](../tests/target/os/rtx5_nrf52840.c) of ours | threads, a message queue, an inherited mutex, a timer, event flags |
+| none (libopencm3 0.8.0) | STM32F4 Discovery | its USART example with interrupts | sends back what is typed, and an LED toggles |
+| Embassy (Rust) | nRF52840 DK | its `uart` example | sends back what is typed |
+
+Mynewt, Arduino and RTIC haven't been tried. None of these systems has a RISC-V
+image here: the RISC-V boards are tested with FreeRTOS (§15).

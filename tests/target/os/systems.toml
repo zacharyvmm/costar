@@ -1,0 +1,244 @@
+# Operating systems whose own, unmodified sources run on costar's boards, and how
+# to build each.  run_systems.py fetches, builds, runs and checks them;
+# docs/ARCHITECTURE.md has the results.
+#
+# A source is fetched at `commit`; `version` says which release that is.  `paths`
+# are the ones needed of a large repository.
+#
+#   sources   the ones it is built from, in $SOURCES/<name>
+#   tools     what it needs besides arm-none-eabi-gcc, make and git
+#   build     a shell script that makes $ELF, with $OUT for its other files and
+#             $HERE for this directory; compilers run under $WRAPPER
+#   until     what the console says at the end
+#   says      what else it must have said
+#   run       more options of costar_run_board
+
+[source.nuttx]
+url = "https://github.com/apache/nuttx"
+version = "13.1.1"
+commit = "4268617f28ad0ed7e900a081ea1b33c9347458b3"
+
+[source.apps]
+url = "https://github.com/apache/nuttx-apps"
+version = "13.1.1"
+commit = "3c772ea35b9245972e18999828f7b533e6fc57cc"
+
+[source.riot]
+url = "https://github.com/RIOT-OS/RIOT"
+version = "2026.10"
+commit = "78acd33c53c0148496dfc0112c00404f838c4ef7"
+
+[source.threadx]
+url = "https://github.com/eclipse-threadx/threadx"
+version = "6.5.2.202603"
+commit = "93387b0a60382a29579bbad5045c68328e3751df"
+
+[source.cmsis-rtx]
+url = "https://github.com/ARM-software/CMSIS-RTX"
+version = "5.9.1"
+commit = "b566de42a5bf77d8b080f521cefc38ec7c45a3cc"
+
+[source.cmsis]
+url = "https://github.com/ARM-software/CMSIS_6"
+version = "6.4.0"
+commit = "af1b110e46a1720349f6f125e386e126767699bd"
+paths = ["/CMSIS/Core/Include/*", "/CMSIS/RTOS2/*"]
+
+[source.cmsis-device-f4]
+url = "https://github.com/STMicroelectronics/cmsis-device-f4"
+version = "2.6.12"
+commit = "8c79dcf2f1d866d139a5d66240083ae6194b6dd1"
+paths = ["/Include/*", "/Source/Templates/system_stm32f4xx.c", "/Source/Templates/gcc/*"]
+
+[source.nrfx]
+url = "https://github.com/NordicSemiconductor/nrfx"
+version = "4.7.1"
+commit = "5822caf07442042310103c391dd91cbcaaaa1beb"
+paths = ["/bsp/stable/mdk/*.h", "/bsp/stable/mdk/common/*", "/bsp/stable/mdk/nrf52/*.h", "/bsp/stable/mdk/nrf52/nrf52840/*"]
+
+[source.libopencm3]
+url = "https://github.com/libopencm3/libopencm3"
+version = "0.8.0"
+commit = "d60d7802fd20821a766675545b6ef7a2207207a3"
+
+[source.libopencm3-examples]
+url = "https://github.com/libopencm3/libopencm3-examples"
+version = "of 2026-12"
+commit = "15637e291b8ca228e35d5f657ed15f3b8958fa0c"
+paths = ["/examples/rules.mk", "/examples/stm32/f4/*"]
+
+[source.embassy]
+url = "https://github.com/embassy-rs/embassy"
+version = "embassy-stm32 0.6.0"
+commit = "84444a19eb57d978e3c09fcdc8e60cdd7278eb03"
+
+[source.rt-thread]
+url = "https://github.com/RT-Thread/rt-thread"
+version = "5.3.0"
+commit = "99428a1e7f7447955aa860f7c969273a12095b8f"
+paths = ["/include/*", "/src/*", "/libcpu/*", "!/libcpu/*/", "/libcpu/arm/*", "/components/*", "/tools/*", "/Kconfig",
+         "/bsp/stm32/libraries/*", "/bsp/stm32/stm32f407-st-discovery/*"]
+
+# What RT-Thread's package manager fetches for that board.
+[source.rtt-CMSIS-Core]
+url = "https://github.com/RT-Thread-packages/CMSIS-Core"
+version = "of 2026-12"
+commit = "39d8e01f0be84b83a8f11d33756e82ce1ef07a84"
+
+[source.rtt-stm32f4_cmsis_driver]
+url = "https://github.com/RT-Thread-packages/stm32f4_cmsis_driver"
+version = "of 2026-12"
+commit = "b5e50c7163d0e51c2001441e418aa3362c118266"
+
+[source.rtt-stm32f4_hal_driver]
+url = "https://github.com/RT-Thread-packages/stm32f4_hal_driver"
+version = "of 2026-12"
+commit = "9145878a887ec8a8eae69c32eded28fd87e6dd94"
+
+# ── The systems ───────────────────────────────────────────────────────
+
+# NuttX's shell, as its own configurations for these boards have it.
+# olddefconfig is of Python's kconfiglib.  configure.sh wants kconfig-tweak too,
+# of the kconfig-frontends, to say which host this is.
+[[system]]
+name = "nuttx-stm32f4discovery"
+board = "stm32f4_disco"
+sources = ["nuttx", "apps"]
+tools = ["olddefconfig"]
+build = '''
+printf '%s\n' '#!/bin/sh' '# --file FILE --enable|--disable SYMBOL' 'sed -i "/^$4=/d" "$2"' \
+  '[ "$3" != --enable ] || echo "$4=y" >> "$2"' > $OUT/kconfig-tweak
+chmod +x $OUT/kconfig-tweak
+command -v kconfig-tweak || PATH=$PATH:$OUT
+cd $SOURCES/nuttx
+make distclean || true
+./tools/configure.sh -l stm32f4discovery:nsh
+$WRAPPER make -j$JOBS
+cp nuttx $ELF
+'''
+run = ["--type", "nsh> =uname -a\n", "--type", "nsh> =hello\n", "--type", "nsh> =sleep 2\n", "--type", "nsh> =echo done $?\n"]
+until = "done 0"
+says = ["NuttX", "Hello, World!!"]
+
+[[system]]
+name = "nuttx-nrf52840dk"
+board = "nrf52840dk"
+sources = ["nuttx", "apps"]
+tools = ["olddefconfig"]
+build = '''
+printf '%s\n' '#!/bin/sh' '# --file FILE --enable|--disable SYMBOL' 'sed -i "/^$4=/d" "$2"' \
+  '[ "$3" != --enable ] || echo "$4=y" >> "$2"' > $OUT/kconfig-tweak
+chmod +x $OUT/kconfig-tweak
+command -v kconfig-tweak || PATH=$PATH:$OUT
+cd $SOURCES/nuttx
+make distclean || true
+./tools/configure.sh -l nrf52840-dk:nsh
+$WRAPPER make -j$JOBS
+cp nuttx $ELF
+'''
+run = ["--type", "nsh> =uname -a\n", "--type", "nsh> =sleep 2\n", "--type", "nsh> =echo done $?\n"]
+until = "done 0"
+says = ["NuttX"]
+
+# RT-Thread's own project for the Discovery, with its shell.
+[[system]]
+name = "rt-thread-stm32f407"
+board = "stm32f4_disco"
+sources = ["rt-thread", "rtt-CMSIS-Core", "rtt-stm32f4_cmsis_driver", "rtt-stm32f4_hal_driver"]
+tools = ["scons"]
+build = '''
+cd $SOURCES/rt-thread/bsp/stm32/stm32f407-st-discovery
+mkdir -p packages
+cat > packages/SConscript <<'EOF'
+from building import *
+import glob
+objs = [SConscript(script) for script in sorted(glob.glob('*/SConscript'))]
+Return('objs')
+EOF
+for package in CMSIS-Core stm32f4_cmsis_driver stm32f4_hal_driver; do ln -sfn $SOURCES/rtt-$package packages/$package-latest; done
+export RTT_EXEC_PATH=$(dirname $(command -v arm-none-eabi-gcc))
+$WRAPPER scons -j$JOBS
+cp rt-thread.elf $ELF
+'''
+run = ["--console", "usart1", "--type", "msh >=version\r", "--type", "msh >=ps\r", "--type", "msh >=free\r",
+       "--type", "msh >=goodbye\r", "--watch", "gpiod.30"]
+until = "goodbye: command not found"
+says = ["RT -     Thread Operating System", "tshell", "tidle0"]
+
+# RIOT's networking example.
+[[system]]
+name = "riot-nrf52840dk"
+board = "nrf52840dk"
+sources = ["riot"]
+build = '''
+cd $SOURCES/riot/examples/networking/gnrc/networking
+export WERROR=0 BUILD_DIR=$OUT/packages
+$WRAPPER make BOARD=nrf52840dk BINDIRBASE=$OUT/bin -j$JOBS all
+cp $OUT/bin/nrf52840dk/gnrc_networking.elf $ELF
+'''
+run = ["--type", "@500=ps\n", "--type", "@1500=ifconfig\n", "--type", "@2500=ping -c 3 ::1\n"]
+until = "3 packets transmitted, 3 packets received"
+says = ["RIOT network stack example application", "nrf802154", "Long HWaddr:"]
+
+# Applications of ours, on the kernels as they are.
+[[system]]
+name = "threadx-stm32f407"
+board = "stm32f4_disco"
+sources = ["threadx", "cmsis", "cmsis-device-f4"]
+build = '''
+KERNEL=$SOURCES/threadx PORT=$SOURCES/threadx/ports/cortex_m4/gnu DEVICE=$SOURCES/cmsis-device-f4
+$WRAPPER arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -O2 -g -ffunction-sections -fdata-sections \
+  --specs=nano.specs --specs=nosys.specs -Wl,--gc-sections,--no-warnings -DSTM32F407xx \
+  -I$KERNEL/common/inc -I$PORT/inc -I$DEVICE/Include -I$SOURCES/cmsis/CMSIS/Core/Include \
+  $HERE/threadx_stm32f407.c $KERNEL/common/src/*.c $PORT/src/*.S $PORT/example_build/tx_initialize_low_level.S \
+  $DEVICE/Source/Templates/system_stm32f4xx.c $DEVICE/Source/Templates/gcc/startup_stm32f407xx.s \
+  -Wl,--defsym=__RAM_segment_used_end__=end -T $HERE/stm32f407.ld -o $ELF
+'''
+until = "ThreadX PASSED"
+
+[[system]]
+name = "rtx5-nrf52840"
+board = "nrf52840dk"
+sources = ["cmsis-rtx", "cmsis", "nrfx"]
+build = '''
+KERNEL=$SOURCES/cmsis-rtx RTOS2=$SOURCES/cmsis/CMSIS/RTOS2 MDK=$SOURCES/nrfx/bsp/stable/mdk
+echo '#define CMSIS_device_header "nrf.h"' > $OUT/RTE_Components.h
+$WRAPPER arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -O2 -g -ffunction-sections -fdata-sections \
+  --specs=nano.specs --specs=nosys.specs -Wl,--gc-sections,--no-warnings -D_RTE_ -DNRF52840_XXAA \
+  -I$OUT -I$KERNEL/Config -I$KERNEL/Include -I$KERNEL/Source -I$RTOS2/Include -I$SOURCES/cmsis/CMSIS/Core/Include \
+  -I$MDK -I$MDK/common -I$MDK/nrf52 -I$MDK/nrf52/nrf52840 \
+  $HERE/rtx5_nrf52840.c $KERNEL/Source/*.c $KERNEL/Source/GCC/irq_armv7m.S $KERNEL/Config/RTX_Config.c \
+  $RTOS2/Source/os_systick.c $MDK/nrf52/nrf52840/system_nrf52840.c $MDK/nrf52/nrf52840/gcc_startup_nrf52840.S \
+  -L$MDK/common -T $MDK/nrf52/nrf52840/nrf52840_xxaa.ld -o $ELF
+'''
+until = "RTX5 PASSED"
+
+# No operating system: libopencm3's example that sends back what it receives.
+[[system]]
+name = "libopencm3-stm32f4"
+board = "stm32f4_disco"
+sources = ["libopencm3", "libopencm3-examples"]
+tools = ["python3"]
+build = '''
+$WRAPPER make -C $SOURCES/libopencm3 -j$JOBS TARGETS=stm32/f4
+$WRAPPER make -C $SOURCES/libopencm3-examples/examples/stm32/f4/stm32f4-discovery/usart_irq OPENCM3_DIR=$SOURCES/libopencm3 V=1 usart_irq.elf
+cp $SOURCES/libopencm3-examples/examples/stm32/f4/stm32f4-discovery/usart_irq/usart_irq.elf $ELF
+'''
+run = ["--type", "@10=bare metal", "--watch", "gpiod.28"]
+until = "l"
+says = ["gpiod.28 = 1 (#5)"]
+
+# Rust: Embassy's example that sends back what it receives, eight bytes at a time.
+# rustup fetches the toolchain that Embassy names.
+[[system]]
+name = "embassy-nrf52840"
+board = "nrf52840dk"
+sources = ["embassy"]
+tools = ["cargo"]
+build = '''
+cd $SOURCES/embassy/examples/nrf52840
+$WRAPPER cargo build --release --bin uart --target-dir $OUT -j$JOBS
+cp $OUT/thumbv7em-none-eabi/release/uart $ELF
+'''
+run = ["--type", "Hello!=embassy!", "--type", "embassy!=is async"]
+until = "is async"

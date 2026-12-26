@@ -178,7 +178,9 @@ class TestBoard : private Outside {
   static const Catalog& types() {
     static const Catalog all = [] {
       Catalog types = catalog();
-      types.cores["cortex-m4"] = [](Chip&, Bus&, const CoreSpec&) { return std::make_unique<SleepingCore>(); };
+      for (const char* core : {"cortex-m4", "rv32", "rv32imac"}) {
+        types.cores[core] = [](Chip&, Bus&, const CoreSpec&) { return std::make_unique<SleepingCore>(); };
+      }
       return types;
     }();
     return all;

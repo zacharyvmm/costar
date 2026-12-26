@@ -1,0 +1,23 @@
+# IPv6 over IEEE 802.15.4 between two emulated nRF52840 boards: Zephyr's echo
+# client and server, with its stack and Nordic's radio driver.  When the two have
+# exchanged datagrams for a while, the client's shell pings the server.
+name = "ieee802154-echo"
+duration_ms = 5000
+
+[[machine]]
+name = "server"
+image = "echo_server.elf"
+board = "nrf52840dk"
+
+[[machine]]
+name = "client"
+image = "echo_client.elf"
+board = "nrf52840dk"
+
+[[radio]]
+endpoints = ["server.radio", "client.radio"]
+
+[[input]]
+at_ms = 2500
+target = "client.uart0"
+deliver = "net ping -c 5 -i 100 2001:db8::1\r"

@@ -1,0 +1,22 @@
+# Two boards with RIOT: one pings every neighbour it has on the air, with IPv6 over
+# IEEE 802.15.4.  The unique ID of the second board's chip makes it another node.
+name = "riot-ping"
+duration_ms = 9000
+
+[[machine]]
+name = "a"
+image = "riot-nrf52840dk.elf"
+board = "nrf52840dk"
+
+[[machine]]
+name = "b"
+image = "riot-nrf52840dk.elf"
+board = "nrf52840dk"
+
+[[radio]]
+endpoints = ["a.radio", "b.radio"]
+
+[[input]]
+at_ms = 3000
+target = "a.uart0"
+deliver = "ping -c 5 ff02::1\n"
