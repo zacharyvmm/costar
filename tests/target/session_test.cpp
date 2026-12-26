@@ -264,6 +264,81 @@ TEST_CASE("a session runs to a symbol, and past it") {
   CHECK_THROWS_AS(session.run_to(9, "add"), std::invalid_argument);
 }
 
+TEST_CASE("a run counts how often a machine came to a symbol") {
+  Session session(world_scenario(), {});
+  const auto run_to = [&](uint64_t hits, Time until) {
+    session.run({.until = until, .stop_at = SymbolStop{.machine = 1, .symbol = "add", .hits = hits}});
+    return session.stopped().get();
+  };
+  const SessionStatus fifth = run_to(5, kNever);
+  CHECK(fifth.at_symbol);
+  CHECK(fifth.symbol_hits == 5);
+  CHECK(session.read_variable(1, "count") == Frame{4, 0, 0, 0});
+  // From there it isn't counted again.
+  const SessionStatus rest = run_to(1'000'000, fifth.now + 1700);  // 500 ns each
+  CHECK_FALSE(rest.at_symbol);
+  CHECK(rest.symbol_hits == 3);
+}
+
+TEST_CASE("save points of worlds that can be saved are exact, wherever they are") {
+  Session session(world_scenario(), {});
+  session.run_to(1, "add", kNever);
+  session.stopped().get();
+  session.input(deliver(0, 0, "console", 7));  // queued at that point
+  const uint64_t early = session.save_point();
+  run(session, milliseconds(30));
+  const uint64_t late = session.save_point();
+  const std::vector<TraceRecord> whole = whole_trace(session);
+  session.input(deliver(milliseconds(31), 0, "console", 8));
+  run(session, milliseconds(35));
+
+  Session other(world_scenario(), {});
+  other.run_to(1, "add", kNever);
+  other.stopped().get();
+  other.input(deliver(0, 0, "console", 7));
+  session.restore_point(early);
+  CHECK(session.status().at_symbol);
+  check_same(session, other);
+  run(session, milliseconds(30));
+  run(other, milliseconds(30));
+  check_same(session, other);
+  session.restore_point(late);
+  CHECK(whole_trace(session) == whole);
+  check_same(session, other);
+  CHECK_THROWS_WITH_AS(session.restore_point(99), doctest::Contains("no save point 99"), std::invalid_argument);
+}
+
+TEST_CASE("the registers of a target machine's CPU are read, and changed by inputs") {
+  Session session(world_scenario(), {});
+  session.run_to(1, "add", kNever);
+  session.stopped().get();
+  const std::vector<CpuRegister> all = session.read_registers(1);  // the toy has one
+  REQUIRE(all.size() == 1);
+  CHECK(all[0].name == "pc");
+  CHECK(all[0].bits == 32);
+  const auto write = [&](const char* name) {
+    session.input({.kind = Input::Kind::WriteCpuRegister, .at = 0, .target = {1, ""},
+                   .data = {static_cast<uint8_t>(all[0].value), static_cast<uint8_t>(all[0].value >> 8)}, .symbol = name});
+  };
+  CHECK_THROWS_WITH_AS(write("r99"), doctest::Contains("no register r99"), std::invalid_argument);
+  // Two instructions on, "add" has added; it starts again there.
+  const Time then = session.status().now;
+  run(session, then + 200);
+  CHECK(session.read_registers(1)[0].value != all[0].value);
+  write("pc");
+  const std::unique_ptr<Session> copy = session.clone();
+  run(session, milliseconds(1));
+  run(*copy, milliseconds(1));
+  std::vector<std::string> writes;
+  for (const TraceRecord& record : whole_trace(session)) {
+    if (record.label == "mem") writes.push_back(*record.text);
+  }
+  REQUIRE(writes.size() == 1);
+  CHECK(writes[0].starts_with("cpu.pc+0 "));
+  check_same(session, *copy);
+  CHECK_THROWS_AS(session.read_registers(2), std::invalid_argument);  // it has no firmware
+}
+
 TEST_CASE("a run stops at the end of the quantum that has a matching record") {
   Session session(world_scenario(), {});
   session.run(milliseconds(50), false, TraceMatch{.machine = 0, .label = "tx", .value = std::nullopt});

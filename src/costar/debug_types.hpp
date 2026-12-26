@@ -34,6 +34,27 @@ struct DataType {
   const DataType& real() const { return kind == Kind::Alias && element != nullptr ? element->real() : *this; }
 };
 
+// A type and those it is made of, each once, for others to read: the type
+// itself first.  Aliases are gone, but for their names; what a pointer points to
+// is left out.
+struct FlatType {
+  struct Field {
+    std::string name;
+    uint64_t offset = 0;
+    uint32_t type = 0;  // its place in the list
+    uint32_t bit_offset = 0, bit_size = 0;
+  };
+  DataType::Kind kind = DataType::Kind::Unknown;
+  std::string name = {};
+  uint64_t size = 0;
+  bool is_signed = false;
+  std::vector<Field> fields = {};
+  std::vector<std::pair<std::string, int64_t>> values = {};
+  uint32_t element = 0;  // Array
+  uint64_t count = 0;    // Array
+};
+std::vector<FlatType> flatten(const DataType& type);
+
 // The types of a firmware's variables, from its ELF file's debug information
 // (DWARF 2 to 5, as compilers write it with -g): for target binaries and for
 // images built for the host, on Linux.

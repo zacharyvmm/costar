@@ -66,6 +66,8 @@ class TargetCpu final : public Cpu, private Outside, private CpuMemory {
   void restore(std::span<const uint8_t> snapshot) override;
 
   CpuMemory* memory() override { return system_ ? this : nullptr; }
+  std::vector<CpuRegister> registers() override;
+  void write_register(std::string_view name, uint64_t value) override;
   void set_breakpoint(uint64_t address, bool on) override;
   bool at_breakpoint() const override { return at_breakpoint_; }
 

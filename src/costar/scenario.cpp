@@ -1307,6 +1307,12 @@ void apply(Machine& machine, const Input& input) {
     case Input::Kind::SetRegister: machine.set_register(device, input.reg, input.value); break;
     case Input::Kind::WriteMemory: machine.write_memory(device, input.offset, input.data); break;
     case Input::Kind::WriteVariable: machine.write_variable(input.symbol, input.offset, input.data); break;
+    case Input::Kind::WriteCpuRegister: {
+      uint64_t value = 0;
+      for (size_t i = input.data.size(); i-- > 0;) value = value << 8 | input.data[i];
+      machine.write_register(input.symbol, value);
+      break;
+    }
     case Input::Kind::Power:
       if (input.power != Input::Power::On) machine.power_off();
       if (input.power != Input::Power::Off) machine.power_on();
