@@ -45,6 +45,7 @@ struct Run {
   Trace trace;
   std::vector<Stall> stalls;
   std::vector<StackOverrun> overruns;
+  std::vector<CpuFailure> cpu_failures = {};
   std::vector<std::pair<uint32_t, ThreadStack>> stacks = {};  // each machine's live threads at the end
   Time end = 0;                                                // virtual time when the run ended
 };

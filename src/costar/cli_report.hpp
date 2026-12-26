@@ -22,7 +22,8 @@ namespace costar::cli {
 
 // ── Why a run failed ──────────────────────────────────────────────────
 
-// One message per stall, stack overrun and failed expectation.
+// One message per stall, stack overrun, failed machine and failed
+// expectation.
 std::vector<std::string> run_failures(const Scenario& scenario, const Run& run);
 
 std::string timeout_message(std::chrono::seconds budget);

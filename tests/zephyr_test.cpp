@@ -195,7 +195,7 @@ TEST_CASE("costar learns Zephyr threads' stack sizes, and stops a thread that ov
     World world;
     costar::Machine& machine = world.add_machine(ZEPHYR_PING_PONG);
     world.run_until(milliseconds(10));
-    const std::vector<costar::ThreadStack> stacks = machine.cpu().stacks();
+    const std::vector<costar::ThreadStack> stacks = machine.fibers()->stacks();
     CHECK(std::ranges::any_of(stacks, [](const auto& t) { return t.declared == 1024 && t.limit == 10 * 1024; }));
   }
   SUBCASE("Zephyr's stack sentinel, at the base of the host stack, isn't stack use") {
@@ -207,7 +207,7 @@ TEST_CASE("costar learns Zephyr threads' stack sizes, and stops a thread that ov
     costar::Machine& machine = live.add_machine(ZEPHYR_PING_PONG);
     live.run_until(milliseconds(10));
     live.check_stacks();
-    for (const costar::ThreadStack& thread : machine.cpu().stacks()) {
+    for (const costar::ThreadStack& thread : machine.fibers()->stacks()) {
       CAPTURE(thread.name);
       CHECK(thread.used < 8 * 1024);
     }

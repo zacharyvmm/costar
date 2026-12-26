@@ -26,6 +26,9 @@ service Costar {
   rpc Seek(SeekRequest) returns (SessionStatus);
 
   rpc Inspect(SessionRef) returns (Snapshot);
+  // A variable of a machine's firmware, as it is now.  InputRequest's
+  // write_variable changes one.
+  rpc ReadVariable(ReadVariableRequest) returns (ReadVariableReply);
   // Trace records from `from_index`, then live ones as they happen.  Ends
   // with ABORTED if a seek rewinds the trace (watch again from 0).
   rpc Watch(WatchRequest) returns (stream TraceRecord);
@@ -53,6 +56,7 @@ message SessionStatus {
   uint64 trace_length = 6;
   string error = 7;
   bool realtime = 8;
+  bool at_symbol = 9;  // stopped where RunRequest.run_to asked, and still there
 }
 
 message SessionList {
@@ -68,7 +72,17 @@ message RunRequest {
   // happen, failed, or at `stop_on`) rather than at once.
   bool wait = 4;
   // Also stop at the end of the instant that records a matching record.
+  // With target binaries: at the end of the quantum (see the scenario's
+  // quantum_us) that has the record.
   TraceMatch stop_on = 5;
+  // Also stop before a machine executes a symbol; not with stop_on or
+  // realtime.  Only for a machine that runs a target binary.
+  CodeLocation run_to = 6;
+}
+
+message CodeLocation {
+  string machine = 1;
+  string symbol = 2;  // a function or label, or an address ("0x8000100")
 }
 
 // Trace records to stop at: each field that is set must match.
@@ -81,13 +95,14 @@ message TraceMatch {
 message InputRequest {
   uint64 session = 1;
   uint64 at_ns = 2;
-  string target = 3;  // "machine.device", or "machine" for power
+  string target = 3;  // "machine.device", or "machine" for power and write_variable
   oneof action {
     bytes deliver = 4;           // a frame arrives at the channel
     bytes send = 5;              // the channel transmits a frame
     RegisterWrite set_register = 6;
     MemoryWrite write_memory = 7;
     Power power = 8;             // switch the machine off or on, or reset it
+    VariableWrite write_variable = 9;
   }
 }
 
@@ -107,6 +122,24 @@ message MemoryWrite {
   bytes data = 2;
 }
 
+message VariableWrite {
+  string name = 1;  // a symbol of the firmware's, or an address ("0x20000000")
+  uint32 offset = 2;
+  bytes data = 3;
+}
+
+message ReadVariableRequest {
+  uint64 session = 1;
+  string machine = 2;
+  string name = 3;  // a symbol of the firmware's, or an address ("0x20000000")
+  uint64 offset = 4;
+  uint64 size = 5;  // 0: the rest of the symbol
+}
+
+message ReadVariableReply {
+  bytes data = 1;
+}
+
 message SeekRequest {
   uint64 session = 1;
   uint64 time_ns = 2;
@@ -123,6 +156,7 @@ message MachineState {
   string cpu_state = 3;  // "awake", "halted", "busy", "stopped" (by firmware) or "off" (powered off)
   repeated DeviceState devices = 4;
   repeated ThreadState threads = 5;  // live threads, in creation order
+  string failure = 6;                // why costar couldn't go on with its firmware (empty: it can)
 }
 
 // A thread and its use of its stack.

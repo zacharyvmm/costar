@@ -115,7 +115,9 @@ class Machine:
         self.world_index = world_index
         self.world = world
         self.value = value
-        self.cpu = value["cpu_"]
+        # Its FiberCpu; none for a machine that runs a target binary, whose
+        # firmware is debugged with the target's own GDB.
+        self.cpu = value["fibers_"].dereference() if int(value["fibers_"]) else None
         self.id = int(value["id_"])
         self.name = _string(value["name_"]) or f"m{self.id}"
 
@@ -123,6 +125,8 @@ class Machine:
         return f"w{self.world_index}.{self.name}" if worlds > 1 else self.name
 
     def threads(self):
+        if self.cpu is None:
+            return []
         return [Thread(self, i, _pointee(t)) for i, t in enumerate(_vector(self.cpu["threads_"]))]
 
     def has_image(self):
@@ -130,9 +134,11 @@ class Machine:
 
     def cpu_state(self):
         """As Inspect shows it: awake, halted, busy, stopped (by its
-        firmware), off, or passive (no firmware)."""
+        firmware), off, passive (no firmware), or target (a target binary)."""
         if not self.has_image():
             return "passive"
+        if self.cpu is None:
+            return "target" if bool(self.value["powered_"]) else "off"
         state = str(self.cpu["state_"]).rsplit("::", 1)[-1].lower()
         if state == "exited":
             return "stopped" if bool(self.value["powered_"]) else "off"

@@ -1,16 +1,13 @@
 #include "costar/machine.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <format>
 #include <stdexcept>
-
-#include "costar/abi.hpp"
 
 namespace costar {
 
 namespace {
-
-void run_reset_vector(void* reset) { reinterpret_cast<costar_image_reset_fn>(reset)(); }
 
 std::string frame_text(std::string_view device, const Frame& frame) {
   static constexpr char kDigits[] = "0123456789abcdef";
@@ -27,38 +24,51 @@ std::string frame_text(std::string_view device, const Frame& frame) {
 }  // namespace
 
 Machine::Machine(uint32_t id, const std::optional<std::filesystem::path>& image,
-                 const std::vector<DeviceSpec>& devices, const Time& now, Trace& trace)
-    : id_(id), now_(now), trace_(trace), devices_(devices), image_file_(image), cpu_(now) {
+                 const std::vector<DeviceSpec>& devices, std::optional<target::TargetSpec> target, const Time& now,
+                 Trace& trace, Touched& touched)
+    : id_(id), now_(now), trace_(trace), touched_(touched), image_file_(image) {
+  const bool target_binary = image && target::is_target_elf(*image);
+  if (target_binary) {
+    if (!target) throw std::invalid_argument(image->string() + " is a target binary: it needs a board");
+    if (!devices.empty()) throw std::invalid_argument(image->string() + " gets its devices from its board");
+    cpu_ = std::make_unique<target::TargetCpu>(*image, std::move(*target), effects_);
+    devices_ = Devices(cpu_->devices());
+  } else {
+    if (target) {
+      throw std::invalid_argument("a board needs a target binary (an ELF for Arm or RISC-V)" +
+                                  (image ? ", which " + image->string() + " is not" : std::string()));
+    }
+    auto fibers = std::make_unique<FiberCpu>(image, this, now);
+    fibers_ = fibers.get();
+    cpu_ = std::move(fibers);
+    devices_ = Devices(devices);
+  }
   boot();
 }
 
 // The image's destructors may still call costar.h: unload it while the
 // machine and its CPU exist.
-Machine::~Machine() {
-  cpu_.power_off();
-  image_.reset();
-}
+Machine::~Machine() { cpu_->power_off(); }
 
 void Machine::boot() {
-  if (image_file_) {
-    image_.emplace(*image_file_);
-    image_->attach(host_table(), this);
-    cpu_.boot(run_reset_vector, reinterpret_cast<void*>(image_->reset()));
-  }
+  cpu_->power_on(now_);
   powered_ = true;
+  failure_noted_ = false;
+  touched_.add(id_);
 }
 
 // ── Power ─────────────────────────────────────────────────────────────
 
 void Machine::power_off() {
   if (!powered_) return;
+  catch_up();
   shut_down({now_, id_, "power", 0});
 }
 
 void Machine::shut_down(TraceRecord why) {
   check_stacks();
-  cpu_.power_off();  // threads first: they run the image's code
-  image_.reset();
+  cpu_->power_off();
+  touched_.add(id_);
   powered_ = false;
   work_ps_ = 0;
   for (const auto& [dev, deadline] : watchdogs_) devices_.get<Registers>(dev)->values[COSTAR_WDT_CTRL] = 0;
@@ -67,7 +77,7 @@ void Machine::shut_down(TraceRecord why) {
   const auto drop = [this](int dev, const Frame& frame) {
     trace_.record({now_, id_, "drop", static_cast<uint32_t>(frame.size()), devices_.at(dev)->name});
   };
-  for (const auto& [dev, frame] : outbox_) drop(dev, frame);  // never sent
+  for (const Waiting& sent : outbox_) drop(sent.dev, sent.frame);  // never left
   outbox_.clear();
   for (int dev = 0; dev < static_cast<int>(devices_.size()); ++dev) {
     Channel* channel = devices_.get<Channel>(dev);
@@ -86,9 +96,14 @@ void Machine::power_on() {
 // ── Running ───────────────────────────────────────────────────────────
 
 Time Machine::next_event() const {
-  Time next = cpu_.next_event();
+  Time next = fibers_ != nullptr ? fibers_->next_event() : cpu_->next_event();
   for (const auto& [dev, deadline] : watchdogs_) next = std::min(next, deadline);
   return next;
+}
+
+void Machine::advance_to(Time now) {
+  if (!watchdogs_.empty()) expire_watchdogs();
+  fibers_ != nullptr ? fibers_->advance_to(now) : cpu_->advance_to(now);
 }
 
 void Machine::expire_watchdogs() {
@@ -100,14 +115,40 @@ void Machine::expire_watchdogs() {
   boot();
 }
 
-Cpu::State Machine::run() {
-  const Cpu::State state = cpu_.run();
-  if (const std::optional<ThreadStack> overrun = cpu_.take_overrun()) record_overrun(*overrun);
+Cpu::State Machine::run(Time horizon) {
+  if (fibers_ != nullptr) {
+    const Cpu::State state = fibers_->run(horizon);
+    if (fibers_->has_overrun()) record_overrun(*fibers_->take_overrun());
+    return state;
+  }
+  const Cpu::State state = cpu_->run(horizon);
+  if (state == Cpu::State::Exited) note_failure();
   return state;
 }
 
+void Machine::note_failure() {
+  if (failure_noted_) return;
+  const std::optional<std::string> why = cpu_->failure();
+  if (!why) return;
+  failure_noted_ = true;
+  failures_.push_back({cpu_->clock(), id_, *why});
+}
+
+void Machine::catch_up() {
+  if (!cpu_->runs_ahead()) return;
+  cpu_->advance_to(now_);
+  note_failure();
+  touched_.add(id_);
+}
+
+void Machine::set_stack_check(const StackCheck& check) {
+  if (fibers_ == nullptr) throw std::invalid_argument("a stack check needs an image built for the host");
+  fibers_->set_stack_check(check);
+}
+
 void Machine::check_stacks() {
-  for (const ThreadStack& thread : cpu_.scan_overruns()) record_overrun(thread);
+  if (fibers_ == nullptr) return;
+  for (const ThreadStack& thread : fibers_->scan_overruns()) record_overrun(thread);
 }
 
 void Machine::record_overrun(const ThreadStack& thread) {
@@ -124,14 +165,22 @@ void Machine::deliver(std::string_view device, Frame frame) {
     trace_.record({now_, id_, "drop", static_cast<uint32_t>(frame.size()), std::string(device)});
     return;
   }
+  Channel& channel = devices_.get<Channel>(device);
+  catch_up();
   trace_.record({now_, id_, "rx", static_cast<uint32_t>(frame.size()), frame_text(device, frame)});
-  devices_.get<Channel>(device).received.push_back(std::move(frame));
-  raise_irq_of(devices_.find(device));
+  if (fibers_ == nullptr) {
+    cpu_->receive(device, std::move(frame));
+  } else {
+    channel.received.push_back(std::move(frame));
+    raise_irq_of(devices_.find(device));
+  }
+  touched_.add(id_);
 }
 
 std::optional<Frame> Machine::receive(std::string_view device) {
   std::deque<Frame>& received = devices_.get<Channel>(device).received;
   if (received.empty()) return std::nullopt;
+  touched_.add(id_);
   Frame frame = std::move(received.front());
   received.pop_front();
   return frame;
@@ -149,7 +198,11 @@ void Machine::send(std::string_view device, Frame frame) {
     trace_.record({now_, id_, "drop", static_cast<uint32_t>(frame.size()), std::string(device)});
     return;
   }
-  outbox_.emplace_back(dev, std::move(frame));
+  catch_up();
+  // A CPU that runs ahead may have sent a frame a moment later already.
+  const auto later = std::ranges::upper_bound(outbox_, now_, {}, &Waiting::at);
+  outbox_.insert(later, {now_, dev, std::move(frame)});
+  touched_.add(id_);
 }
 
 void Machine::write_memory(std::string_view device, uint32_t offset, std::span<const uint8_t> data) {
@@ -169,58 +222,188 @@ void Machine::erase_memory(std::string_view device, uint32_t offset, size_t leng
 }
 
 void Machine::set_register(std::string_view device, uint32_t reg, uint32_t value) {
+  catch_up();
   uint32_t& current = devices_.get<Registers>(device).values[reg];
   if (current == value) return;
   current = value;
   trace_.record_write(now_, id_, "set", device, reg, value);
-  raise_irq_of(devices_.find(device));
+  if (fibers_ == nullptr) {
+    cpu_->input(device, reg, value);
+  } else {
+    raise_irq_of(devices_.find(device));
+  }
+  touched_.add(id_);
 }
 
-std::vector<std::pair<std::string, Frame>> Machine::take_outbox() {
-  std::vector<std::pair<std::string, Frame>> out;
-  for (auto& [dev, frame] : outbox_) {
-    const std::string& name = devices_.at(dev)->name;
-    trace_.record({now_, id_, "tx", static_cast<uint32_t>(frame.size()), frame_text(name, frame)});
-    out.emplace_back(name, std::move(frame));
+std::vector<Outgoing> Machine::take_outbox() {
+  std::vector<Outgoing> out;
+  const auto later = std::ranges::upper_bound(outbox_, now_, {}, &Waiting::at);
+  for (auto sent = outbox_.begin(); sent != later; ++sent) {
+    const std::string& name = devices_.at(sent->dev)->name;
+    trace_.record({sent->at, id_, "tx", static_cast<uint32_t>(sent->frame.size()), frame_text(name, sent->frame)});
+    out.push_back({sent->at, name, std::move(sent->frame)});
   }
-  outbox_.clear();
+  outbox_.erase(outbox_.begin(), later);
   return out;
+}
+
+// ── The firmware's variables ──────────────────────────────────────────
+
+CpuMemory& Machine::cpu_memory() {
+  catch_up();
+  CpuMemory* memory = cpu_->memory();
+  if (memory != nullptr) return *memory;
+  throw std::invalid_argument(powered_ && has_image() ? "this firmware's memory can't be reached"
+                                                      : "the machine is off or has no firmware");
+}
+
+Symbol Machine::find_variable(const std::string& name) {
+  const CpuMemory& memory = cpu_memory();
+  if (!name.starts_with("0x")) return memory.symbol(name);
+  uint64_t address = 0;
+  const auto [end, error] = std::from_chars(name.data() + 2, name.data() + name.size(), address, 16);
+  if (error != std::errc() || end != name.data() + name.size()) throw std::invalid_argument("bad address " + name);
+  if (!memory.fixed_addresses()) {
+    throw std::invalid_argument("addresses in an image built for the host differ from run to run: name a symbol, not " + name);
+  }
+  return {address, 0};
+}
+
+Frame Machine::read_variable(const std::string& name, uint64_t offset, size_t size) {
+  constexpr size_t kPiece = 64 * 1024;  // so that a nonsense size fails before its buffer does
+  const uint64_t from = find_variable(name).address + offset;
+  const CpuMemory& memory = cpu_memory();
+  Frame data;
+  while (data.size() < size) {
+    const size_t done = data.size();
+    data.resize(std::min(size, done + kPiece));
+    if (!memory.read(from + done, std::span(data).subspan(done))) {
+      throw std::out_of_range(std::format("{} bytes at {}+{} are not all in memory", size, name, offset));
+    }
+  }
+  return data;
+}
+
+void Machine::check_variable(const std::string& name, uint64_t offset, size_t size) {
+  const Symbol symbol = find_variable(name);
+  if (!cpu_memory().can_write(symbol.address + offset, size)) {
+    throw std::out_of_range(std::format("{} bytes at {}+{} are not all in writable memory", size, name, offset));
+  }
+}
+
+void Machine::write_variable(const std::string& name, uint64_t offset, std::span<const uint8_t> data) {
+  if (!powered_) {
+    trace_.record({now_, id_, "drop", static_cast<uint32_t>(data.size()), name});
+    return;
+  }
+  check_variable(name, offset, data.size());
+  cpu_memory().write(find_variable(name).address + offset, data);
+  const Frame bytes(data.begin(), data.end());
+  trace_.record({now_, id_, "mem", static_cast<uint32_t>(data.size()),
+                 frame_text(std::format("{}+{}", name, offset), bytes)});
+  touched_.add(id_);
+}
+
+// ── Snapshots ─────────────────────────────────────────────────────────
+
+// The CPU's part comes first: its memories are most of a snapshot, and stay
+// at the same place in it.
+std::vector<uint8_t> Machine::save() {
+  std::vector<uint8_t> cpu = cpu_->save();
+  target::StateIo io;
+  io(cpu);
+  state(io);
+  return io.take();
+}
+
+void Machine::restore(std::span<const uint8_t> saved) {
+  std::vector<uint8_t> cpu;
+  target::StateIo io(saved);
+  io(cpu);
+  cpu_->restore(cpu);
+  state(io);
+  touched_.add(id_);
+}
+
+// Everything but the CPU.  Only machines without fibers are saved, so the
+// stack check's findings and the firmware's calls are not part of it.
+void Machine::state(target::StateIo& io) {
+  io(powered_, stalls_, failure_noted_, watchdogs_);
+  for (int dev = 0; dev < static_cast<int>(devices_.size()); ++dev) {
+    Device& device = *devices_.at(dev);
+    if (auto* channel = std::get_if<Channel>(&device.state)) io(channel->received);
+    if (auto* registers = std::get_if<Registers>(&device.state)) io(registers->values);
+    if (auto* memory = std::get_if<Memory>(&device.state)) io(memory->bytes);
+  }
+  uint64_t waiting = outbox_.size();
+  uint64_t failures = failures_.size();
+  io(waiting, failures);
+  if (io.restoring()) {
+    outbox_.resize(waiting);
+    failures_.resize(failures);
+  }
+  for (Waiting& sent : outbox_) io(sent.at, sent.dev, sent.frame);
+  for (CpuFailure& failure : failures_) io(failure.at, failure.machine, failure.why);
+}
+
+// ── A CPU that runs ahead ─────────────────────────────────────────────
+
+void Machine::Effects::send(Time at, std::string_view device, Frame frame) {
+  const int dev = machine.devices_.find(device);
+  machine.devices_.get<Channel>(device);  // throws if `device` is not a channel
+  machine.outbox_.push_back({at, dev, std::move(frame)});
+}
+
+void Machine::Effects::set_output(Time at, std::string_view device, uint32_t reg, uint32_t value) {
+  machine.devices_.get<Registers>(device).values[reg] = value;
+  machine.trace_.record_write(at, machine.id_, "reg", device, reg, value);
+}
+
+void Machine::Effects::trace(Time at, std::string_view label, uint32_t value, std::string text) {
+  machine.trace_.record({at, machine.id_, std::string(label), value,
+                         text.empty() ? TraceText() : TraceText(std::move(text))});
+}
+
+void Machine::Effects::log(Time at, std::string_view text) {
+  if (text.ends_with('\n')) text.remove_suffix(1);
+  machine.trace_.record({at, machine.id_, "log", 0, std::string(text)});
 }
 
 void Machine::raise_irq_of(int dev) {
   const unsigned irq = devices_.at(dev)->irq;
-  if (irq != kNoIrq && powered_) cpu_.raise_irq(irq);
+  if (irq != kNoIrq && powered_) fibers_->raise_irq(irq);
 }
 
 // ── Firmware side ─────────────────────────────────────────────────────
 
 void Machine::count_call() {
-  if (!cpu_.running()) return;  // the host thread: a constructor or destructor
+  if (!fibers_->running()) return;  // the host thread: a constructor or destructor
   if (now_ != calls_at_) {
     calls_at_ = now_;
     calls_ = 0;
   }
   if (++calls_ <= stall_limit_ || stall_limit_ == 0) return;
   stalls_.push_back(now_);
-  cpu_.on_host_stack([&] { trace_.record({now_, id_, "stall", 0}); });
-  cpu_.stop();
+  fibers_->on_host_stack([&] { trace_.record({now_, id_, "stall", 0}); });
+  fibers_->stop();
 }
 
 void Machine::trace(const char* label, uint32_t value) {
-  cpu_.on_host_stack([&] { trace_.record({now_, id_, label, value}); });
+  fibers_->on_host_stack([&] { trace_.record({now_, id_, label, value}); });
 }
 
 void Machine::log(std::string_view text) {
   if (text.ends_with('\n')) text.remove_suffix(1);
-  cpu_.on_host_stack([&] { trace_.record({now_, id_, "log", 0, std::string(text)}); });
+  fibers_->on_host_stack([&] { trace_.record({now_, id_, "log", 0, std::string(text)}); });
 }
 
 void Machine::stop(int status) {
-  cpu_.on_host_stack([&] { trace_.record({now_, id_, "stop", static_cast<uint32_t>(status)}); });
-  cpu_.stop();
+  fibers_->on_host_stack([&] { trace_.record({now_, id_, "stop", static_cast<uint32_t>(status)}); });
+  fibers_->stop();
 }
 
 void Machine::set_block_ps(uint64_t picoseconds) {
+  if (fibers_ == nullptr) throw std::invalid_argument("a basic block's cost needs an image built for the host");
   if (picoseconds == 0) throw std::invalid_argument("a basic block must take some time");
   block_ps_ = picoseconds;
 }
@@ -229,7 +412,7 @@ void Machine::cpu_work(uint32_t blocks) {
   work_ps_ += blocks * block_ps_;
   const Time cost = work_ps_ / 1000;
   work_ps_ %= 1000;
-  cpu_.poll(cost);
+  fibers_->poll(cost);
 }
 
 int Machine::dev_irq(int dev) {
@@ -239,7 +422,7 @@ int Machine::dev_irq(int dev) {
 
 int Machine::chan_send(int dev, std::span<const uint8_t> frame) {
   if (devices_.get<Channel>(dev) == nullptr) return -1;
-  cpu_.on_host_stack([&] { outbox_.emplace_back(dev, Frame(frame.begin(), frame.end())); });
+  fibers_->on_host_stack([&] { outbox_.push_back({now_, dev, Frame(frame.begin(), frame.end())}); });
   return 0;
 }
 
@@ -247,7 +430,7 @@ int Machine::chan_recv(int dev, std::span<uint8_t> buffer) {
   Channel* channel = devices_.get<Channel>(dev);
   if (channel == nullptr || channel->received.empty()) return -1;
   int length = 0;
-  cpu_.on_host_stack([&] {
+  fibers_->on_host_stack([&] {
     const Frame frame = std::move(channel->received.front());
     channel->received.pop_front();
     std::copy_n(frame.begin(), std::min(frame.size(), buffer.size()), buffer.begin());
@@ -267,7 +450,7 @@ void Machine::reg_write(int dev, uint32_t reg, uint32_t value) {
   Registers* registers = devices_.get<Registers>(dev);
   if (registers == nullptr) return;
   const Device& device = *devices_.at(dev);
-  cpu_.on_host_stack([&] {
+  fibers_->on_host_stack([&] {
     registers->values[reg] = value;
     trace_.record_write(now_, id_, "reg", device.name, reg, value);
     if (device.watchdog) watchdog_write(dev, reg, value);

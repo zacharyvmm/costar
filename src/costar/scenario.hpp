@@ -11,11 +11,12 @@
 #include <variant>
 #include <vector>
 
-#include "costar/cpu.hpp"
 #include "costar/devices.hpp"
+#include "costar/fiber_cpu.hpp"
 #include "costar/models.hpp"
 #include "costar/host.hpp"
 #include "costar/plant.hpp"
+#include "costar/target/target_cpu.hpp"
 #include "costar/time.hpp"
 #include "costar/trace.hpp"
 #include "costar/wires.hpp"
@@ -30,20 +31,24 @@ struct MachineSpec {
   std::vector<DeviceSpec> devices = {};
   std::optional<StackCheck> stack_check = {};       // none: the scenario's
   std::optional<uint64_t> block_ps = {};            // cpu.ns_per_block, in picoseconds; none: kDefaultBlockPs
+  // The image is a target binary, and this its board: `devices` are the board's.
+  std::optional<target::TargetSpec> target = {};
 };
 
-// A host action at a virtual time, on one device or (Power) one machine.
+// A host action at a virtual time, on one device or (WriteVariable, Power)
+// one machine.
 struct Input {
-  enum class Kind { Deliver, Send, SetRegister, WriteMemory, Power };
+  enum class Kind { Deliver, Send, SetRegister, WriteMemory, Power, WriteVariable };
   enum class Power { Off, On, Reset };  // Reset: off, then on at once
   Kind kind;
   Time at;
-  Endpoint target;      // Power: the device is empty
-  Frame data = {};      // Deliver, Send, WriteMemory
+  Endpoint target;      // Power, WriteVariable: the device is empty
+  Frame data = {};      // Deliver, Send, WriteMemory, WriteVariable
   uint32_t reg = 0;     // SetRegister
   uint32_t value = 0;   // SetRegister
-  uint32_t offset = 0;  // WriteMemory
+  uint32_t offset = 0;  // WriteMemory, WriteVariable
   Power power = Power::Reset;
+  std::string symbol = {};  // WriteVariable: a symbol of the firmware's, or an address ("0x20000000")
 };
 
 // A trace record that must ([[expect.event]]) or must not ([[expect.no]])
@@ -123,6 +128,7 @@ struct Scenario {
   std::filesystem::path file;  // where it was read from (its source)
   std::optional<Time> duration;
   std::optional<uint64_t> stall_limit;  // none: kDefaultStallLimit
+  std::optional<Time> quantum;          // none: kDefaultQuantum
   std::optional<StackCheck> stack_check;  // none: StackCheck's defaults
   std::vector<MachineSpec> machines;
   std::vector<Wire> wires;
@@ -145,13 +151,24 @@ struct Scenario {
 using PlantFactory = std::function<std::unique_ptr<Plant>(const PlantParams&, const Scenario&)>;
 using PlantFactories = std::map<std::string, PlantFactory, std::less<>>;
 
+// Where the boards that a scenario names come from, and what they can be
+// built of.
+struct BoardSource {
+  // The board `name` (or a file), looked for in `dirs`.  Throws
+  // std::runtime_error if there is none, or it is wrong.
+  std::function<target::BoardSpec(const std::string& name, const std::vector<std::filesystem::path>& dirs)> load;
+  const target::Catalog* types;
+};
+// Board files (target/board_file.hpp), built of every type costar has.
+const BoardSource& board_files();
+
 // Parse a scenario, with `overrides` set in it first, in order.  Relative
-// paths are resolved against the directory of `source`; images are also
-// looked for in `image_dirs`.  Every sweep value is checked too.  Throws
+// paths are resolved against the directory of `source`; images and boards are
+// also looked for in `image_dirs`.  Every sweep value is checked too.  Throws
 // std::runtime_error with the source name on errors.
 Scenario parse_scenario(std::string_view text, const std::filesystem::path& source,
                         const std::vector<std::filesystem::path>& image_dirs = {},
-                        const std::vector<Override>& overrides = {});
+                        const std::vector<Override>& overrides = {}, const BoardSource& boards = board_files());
 Scenario load_scenario(const std::filesystem::path& file, const std::vector<std::filesystem::path>& image_dirs = {},
                        const std::vector<Override>& overrides = {});
 

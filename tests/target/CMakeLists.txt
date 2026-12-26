@@ -1,18 +1,23 @@
-# Target binaries on costar: cores, buses, peripherals and boards.  Needs no
-# firmware image built for the host.
+# Target binaries on costar: cores, buses, peripherals and boards; and beside
+# an image built for the host.
 add_executable(costar_target_tests ../main.cpp
   bus_test.cpp
   coverage_test.cpp
   elf_test.cpp
   gdb_test.cpp
+  lookahead_test.cpp
   riscv_arithmetic_test.cpp
   riscv_core_test.cpp
   riscv_interrupts_test.cpp
   riscv_peripherals_test.cpp
   riscv_replay_test.cpp
-  system_test.cpp)
+  session_test.cpp
+  system_test.cpp
+  world_test.cpp)
 target_link_libraries(costar_target_tests PRIVATE costar doctest::doctest)
-target_compile_definitions(costar_target_tests PRIVATE COSTAR_TARGET_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(costar_target_tests PRIVATE ECHO_IMAGE="$<TARGET_FILE:freertos_echo>"
+                                                       COSTAR_TARGET_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}")
+add_dependencies(costar_target_tests freertos_echo)
 set_source_files_properties(riscv_arithmetic_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-frounding-math")
 costar_instrument(costar_target_tests)
 costar_optimize_by_default(costar_target_tests)  # its copies of inline functions may be the engine's too

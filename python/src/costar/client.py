@@ -65,6 +65,10 @@ def _bytes(data: Data) -> bytes:
     return data.encode() if isinstance(data, str) else bytes(data)
 
 
+def _symbol(name: Union[str, int]) -> str:
+    return hex(name) if isinstance(name, int) else name
+
+
 # ── What the server returns ───────────────────────────────────────────
 
 
@@ -100,11 +104,12 @@ class Status:
     trace_length: int
     error: str
     realtime: bool
+    at_symbol: bool = False  # stopped where run_to() asked, and still there
 
     @staticmethod
     def _of(status: pb.SessionStatus) -> "Status":
         return Status(status.session, status.name, status.now_ns, status.running, status.run_until_ns,
-                      status.trace_length, status.error, status.realtime)
+                      status.trace_length, status.error, status.realtime, status.at_symbol)
 
 
 @dataclass(frozen=True)
@@ -134,6 +139,7 @@ class Machine:
     cpu_state: str  # "awake", "halted", "busy", "stopped" (by firmware) or "off"
     devices: dict  # name -> Device
     threads: list = field(default_factory=list)  # Thread, in creation order
+    failure: str = ""  # why costar couldn't go on with its firmware, if it couldn't
 
 
 @dataclass(frozen=True)
@@ -161,7 +167,7 @@ class Snapshot:
             devices = {d.name: Device(d.name, kinds[d.kind], None if d.irq < 0 else d.irq, d.queued_frames,
                                       dict(d.registers), bytes(d.memory)) for d in m.devices}
             threads = [Thread(t.name, t.declared_bytes, t.limit_bytes, t.used_bytes) for t in m.threads]
-            machines[m.name] = Machine(m.id, m.name, m.cpu_state, devices, threads)
+            machines[m.name] = Machine(m.id, m.name, m.cpu_state, devices, threads, m.failure)
         return Snapshot(snapshot.now_ns, machines)
 
 
@@ -270,6 +276,21 @@ class Session:
         """Run for ``duration`` more of virtual time."""
         return self.run_until(self.now + duration)
 
+    def run_to(self, machine: str, symbol: Union[str, int], *, timeout: int = DEFAULT_WAIT) -> Status:
+        """Run until ``machine`` is about to execute ``symbol`` (a function's
+        name, or an address), and return there.  Called again, it goes on to
+        the next time.  Only for a machine that runs a target binary.  Raises
+        WaitTimeout if that doesn't happen within ``timeout`` of virtual time
+        (the session is then at the deadline)."""
+        deadline = self.now + timeout
+        request = pb.RunRequest(session=self.id, until_ns=deadline, wait=True,
+                                run_to=pb.CodeLocation(machine=machine, symbol=_symbol(symbol)))
+        status = self._checked(Status._of(_call(self._stub.Run, request)))
+        if not status.at_symbol:
+            raise WaitTimeout(f"{self.name}: {machine} did not reach {_symbol(symbol)} by {deadline} ns "
+                              f"(waited {timeout} ns of virtual time)")
+        return status
+
     def pause(self) -> Status:
         return Status._of(_call(self._stub.Pause, self._ref()))
 
@@ -374,6 +395,26 @@ class Session:
         if action not in actions:
             raise ValueError(f"power action must be one of {', '.join(actions)}")
         return self._input(machine, at, power=actions[action])
+
+    # ── The firmware's variables ──────────────────────────────────────
+
+    def read_variable(self, machine: str, name: Union[str, int], size: int = 0, *, offset: int = 0) -> bytes:
+        """``size`` bytes (0: all) of a variable of the firmware's, as they
+        are in its memory now.  ``name`` is a global or static variable, or,
+        for a target binary, an address."""
+        request = pb.ReadVariableRequest(session=self.id, machine=machine, name=_symbol(name), offset=offset, size=size)
+        return _call(self._stub.ReadVariable, request).data
+
+    def read_int(self, machine: str, name: Union[str, int], size: int = 0, *, offset: int = 0,
+                 signed: bool = False) -> int:
+        """The same, as a little-endian integer."""
+        return int.from_bytes(self.read_variable(machine, name, size, offset=offset), "little", signed=signed)
+
+    def write_variable(self, machine: str, name: Union[str, int], data: Data, *, offset: int = 0,
+                       at: int = 0) -> Status:
+        """Change a variable's bytes.  An input, as those above."""
+        return self._input(machine, at, write_variable=pb.VariableWrite(name=_symbol(name), offset=offset,
+                                                                        data=_bytes(data)))
 
     def inspect(self) -> Snapshot:
         return Snapshot._of(_call(self._stub.Inspect, self._ref()))

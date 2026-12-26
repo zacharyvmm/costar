@@ -32,6 +32,7 @@ void to_proto(uint64_t id, const Session& session, const SessionStatus& status, 
   out->set_trace_length(status.trace_length);
   out->set_error(status.error);
   out->set_realtime(status.realtime);
+  out->set_at_symbol(status.at_symbol);
 }
 
 void to_proto(const Snapshot& snapshot, v1::Snapshot* out) {
@@ -41,6 +42,7 @@ void to_proto(const Snapshot& snapshot, v1::Snapshot* out) {
     m->set_id(machine.id);
     m->set_name(machine.name);
     m->set_cpu_state(machine.cpu_state);
+    m->set_failure(machine.failure.value_or(""));
     for (const DeviceSnapshot& device : machine.devices) {
       v1::DeviceState* d = m->add_devices();
       d->set_name(device.name);
@@ -84,6 +86,16 @@ Input from_proto(const v1::InputRequest& request, const Scenario& scenario) {
     }
     return input;
   }
+  if (request.action_case() == v1::InputRequest::kWriteVariable) {
+    if (target.find('.') != std::string::npos) throw std::invalid_argument("a variable's target is a machine");
+    const v1::VariableWrite& write = request.write_variable();
+    return {.kind = Input::Kind::WriteVariable,
+            .at = request.at_ns(),
+            .target = {scenario.machine_id(target), ""},
+            .data = bytes(write.data()),
+            .offset = write.offset(),
+            .symbol = write.name()};
+  }
   const size_t dot = target.find('.');
   if (dot == std::string::npos) throw std::invalid_argument("target should be machine.device");
   Input input{.kind = Input::Kind::Deliver,
@@ -105,7 +117,8 @@ Input from_proto(const v1::InputRequest& request, const Scenario& scenario) {
       input.offset = request.write_memory().offset();
       input.data = bytes(request.write_memory().data());
       break;
-    case v1::InputRequest::kPower: break;  // handled above
+    case v1::InputRequest::kPower:
+    case v1::InputRequest::kWriteVariable: break;  // handled above
     case v1::InputRequest::ACTION_NOT_SET: throw std::invalid_argument("an input needs an action");
   }
   return input;
@@ -123,14 +136,14 @@ TraceMatch from_proto(const v1::TraceMatch& match, const Scenario& scenario) {
 
 class Service final : public v1::Costar::Service {
  public:
-  explicit Service(PlantFactories plants) : plants_(std::move(plants)) {}
+  Service(PlantFactories plants, const BoardSource& boards) : plants_(std::move(plants)), boards_(boards) {}
 
   grpc::Status CreateSession(ServerContext*, const v1::CreateSessionRequest* request, v1::SessionStatus* reply) override {
     return guarded([&] {
       std::vector<std::filesystem::path> image_dirs(request->image_dirs().begin(), request->image_dirs().end());
       const std::string path = request->scenario_path().empty() ? "scenario.toml" : request->scenario_path();
       // Listed for debuggers: costar-grpc runs under GDB (docs/DEBUGGING.md).
-      add(std::make_shared<Session>(parse_scenario(request->scenario_toml(), path, image_dirs), plants_,
+      add(std::make_shared<Session>(parse_scenario(request->scenario_toml(), path, image_dirs, {}, boards_), plants_,
                                     /*debuggable=*/true),
           reply);
     });
@@ -173,10 +186,7 @@ class Service final : public v1::Costar::Service {
   grpc::Status Run(ServerContext* context, const v1::RunRequest* request, v1::SessionStatus* reply) override {
     bool cancelled = false;
     const grpc::Status status = on_session(request->session(), reply, [&](Session& s) {
-      std::optional<TraceMatch> stop_on;
-      if (request->has_stop_on()) stop_on = from_proto(request->stop_on(), s.scenario());
-      SessionStatus status =
-          s.run(request->has_until_ns() ? request->until_ns() : kNever, request->realtime(), std::move(stop_on));
+      SessionStatus status = start_run(*request, s);
       if (!request->wait()) return status;
       std::future<SessionStatus> stopped = s.stopped();
       while (stopped.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
@@ -211,6 +221,17 @@ class Service final : public v1::Costar::Service {
     const std::shared_ptr<Session> session = find(request->session());
     if (!session) return not_found(request->session());
     return guarded([&] { to_proto(session->inspect(), reply); });
+  }
+
+  grpc::Status ReadVariable(ServerContext*, const v1::ReadVariableRequest* request,
+                            v1::ReadVariableReply* reply) override {
+    const std::shared_ptr<Session> session = find(request->session());
+    if (!session) return not_found(request->session());
+    return guarded([&] {
+      const uint32_t machine = session->scenario().machine_id(request->machine());
+      const Frame data = session->read_variable(machine, request->name(), request->offset(), request->size());
+      reply->set_data(std::string(data.begin(), data.end()));
+    });
   }
 
   grpc::Status Watch(ServerContext* context, const v1::WatchRequest* request,
@@ -264,6 +285,19 @@ class Service final : public v1::Costar::Service {
     std::multimap<uint64_t, ServerContext*>::iterator entry_;
   };
 
+  static SessionStatus start_run(const v1::RunRequest& request, Session& session) {
+    const Time until = request.has_until_ns() ? request.until_ns() : kNever;
+    if (request.has_run_to()) {
+      if (request.has_stop_on() || request.realtime()) {
+        throw std::invalid_argument("run_to goes with neither stop_on nor realtime");
+      }
+      return session.run_to(session.scenario().machine_id(request.run_to().machine()), request.run_to().symbol(), until);
+    }
+    std::optional<TraceMatch> stop_on;
+    if (request.has_stop_on()) stop_on = from_proto(request.stop_on(), session.scenario());
+    return session.run(until, request.realtime(), std::move(stop_on));
+  }
+
   // Register a new session.
   void add(std::shared_ptr<Session> session, v1::SessionStatus* reply) {
     uint64_t id;
@@ -308,6 +342,7 @@ class Service final : public v1::Costar::Service {
   }
 
   const PlantFactories plants_;
+  const BoardSource& boards_;
   std::mutex mutex_;  // guards the registry; sessions are actors
   std::map<uint64_t, std::shared_ptr<Session>> sessions_;
   std::multimap<uint64_t, ServerContext*> watchers_;
@@ -316,8 +351,8 @@ class Service final : public v1::Costar::Service {
 
 }  // namespace
 
-std::unique_ptr<v1::Costar::Service> make_service(PlantFactories plants) {
-  return std::make_unique<Service>(std::move(plants));
+std::unique_ptr<v1::Costar::Service> make_service(PlantFactories plants, const BoardSource& boards) {
+  return std::make_unique<Service>(std::move(plants), boards);
 }
 
 int serve(const std::string& address, PlantFactories plants) {

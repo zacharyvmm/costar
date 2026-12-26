@@ -3,24 +3,55 @@
 #include <algorithm>
 #include <chrono>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <thread>
 
 namespace costar {
 
+namespace {
+
+// How far a machine may run ahead when nothing is in its way: the world's
+// loop, and whoever slices a run, gets a turn this often.
+constexpr Time kLongestSlice = milliseconds(1);
+
+// Everything until `until` starts before this.
+constexpr Time after(Time until) { return time_add(until, 1); }
+
+}  // namespace
+
 // ── Building ──────────────────────────────────────────────────────────
 
-Machine& World::add_machine(const std::filesystem::path& image, const std::vector<DeviceSpec>& devices) {
+Machine& World::add(const std::optional<std::filesystem::path>& image, const std::vector<DeviceSpec>& devices,
+                    std::optional<target::TargetSpec> target) {
   const auto id = static_cast<uint32_t>(machines_.size());
-  Machine& machine = *machines_.emplace_back(std::make_unique<Machine>(id, image, devices, now_, trace_));
+  auto built = std::make_unique<Machine>(id, image, devices, std::move(target), now_, trace_, touched_);
+  Machine& machine = *machines_.emplace_back(std::move(built));
   machine.set_stall_limit(stall_limit_);
-  machine.set_stack_check(stack_check_);
+  if (machine.fibers() != nullptr) machine.set_stack_check(stack_check_);
+  instants_.resize(machines_.size());
+  ahead_times_.resize(machines_.size());
+  ahead_sends_.resize(machines_.size());
+  models_on_.resize(machines_.size());
+  if (machine.cpu().runs_ahead()) {
+    ahead_.push_back(id);
+    trace_.hold_back();
+  }
+  if (runs_ahead()) events_.track(machines_.size());
+  changed_wiring();
   return machine;
 }
 
+Machine& World::add_machine(const std::filesystem::path& image, const std::vector<DeviceSpec>& devices) {
+  return add(image, devices, std::nullopt);
+}
+
+Machine& World::add_machine(const std::filesystem::path& firmware, target::TargetSpec target) {
+  return add(firmware, {}, std::move(target));
+}
+
 Machine& World::add_passive_machine(const std::vector<DeviceSpec>& devices) {
-  const auto id = static_cast<uint32_t>(machines_.size());
-  return *machines_.emplace_back(std::make_unique<Machine>(id, std::nullopt, devices, now_, trace_));
+  return add(std::nullopt, devices, std::nullopt);
 }
 
 void World::set_stall_limit(uint64_t limit) {
@@ -30,25 +61,63 @@ void World::set_stall_limit(uint64_t limit) {
 
 void World::set_stack_check(const StackCheck& check) {
   stack_check_ = check;
-  for (const auto& machine : machines_) machine->set_stack_check(check);
+  for (const auto& machine : machines_) {
+    if (machine->fibers() != nullptr) machine->set_stack_check(check);
+  }
 }
 
-void World::connect(Wire wire) { wires_.push_back(std::move(wire)); }
+void World::set_quantum(Time quantum) {
+  if (quantum == 0) throw std::invalid_argument("the quantum must be positive");
+  quantum_ = quantum;
+}
+
+void World::connect(Wire wire) {
+  const size_t index = wires_.size();
+  for (const Endpoint& endpoint : wire.endpoints) {
+    if (endpoint.machine >= wires_on_.size()) wires_on_.resize(endpoint.machine + 1);
+    std::vector<size_t>& wires = wires_on_[endpoint.machine];
+    if (wires.empty() || wires.back() != index) wires.push_back(index);
+  }
+  wires_.push_back(std::move(wire));
+  changed_wiring();
+}
 
 void World::add_model(Endpoint endpoint, std::unique_ptr<Model> model) {
   machine(endpoint.machine).devices().get<Channel>(endpoint.device);  // throws if it is not a channel
   for (const auto& [other, _] : models_) {
     if (other == endpoint) throw std::invalid_argument("two models answer channel " + endpoint.device);
   }
+  std::vector<uint32_t> touched = model->touches();
+  touched.push_back(endpoint.machine);
+  for (const uint32_t id : touched) {
+    if (machine(id).cpu().runs_ahead()) {
+      throw std::invalid_argument("a device model can't be on machine " + std::to_string(id) +
+                                  ", which runs a target binary: put it on a machine without an image, and wire its bus "
+                                  "to this one's");
+    }
+    if (id != endpoint.machine) touches_.emplace_back(endpoint.machine, id);
+  }
+  models_on_[endpoint.machine].push_back(models_.size());
+  touched_.add(endpoint.machine);
   models_.emplace_back(std::move(endpoint), std::move(model));
+  changed_wiring();
 }
 
 void World::add_plant(std::unique_ptr<Plant> plant, Time period) {
   if (period == 0) throw std::invalid_argument("a plant's period must be positive");
-  step_plant(*plants_.emplace_back(std::move(plant)), period, now_);
+  events_.schedule(now_, kEveryMachine, HostEvent::PlantStep{static_cast<uint32_t>(plants_.size())});
+  plants_.push_back({std::move(plant), period});
 }
 
-void World::at(Time when, EventQueue::Action action) { events_.schedule(when, std::move(action)); }
+void World::at(Time when, std::function<void()> action) {
+  actions_nest_ |= in_step_;
+  events_.schedule(when, kEveryMachine, HostEvent::Action{std::move(action), actions_++});
+}
+
+void World::at(Time when, uint32_t machine, std::function<void()> action) {
+  actions_nest_ |= in_step_;
+  events_.schedule(when, machines_.at(machine)->id(), HostEvent::Action{std::move(action), actions_++});
+}
 
 void World::bridge(Endpoint endpoint, std::unique_ptr<HostLink> link) {
   machine(endpoint.machine).devices().get<Channel>(endpoint.device);  // throws if it is not a channel
@@ -63,18 +132,19 @@ void World::run_until(Time until) {
 }
 
 void World::run_events_until(Time until) {
-  while (const std::optional<Time> next = next_event_time()) {
-    if (*next > until) break;
-    step(*next);
-  }
+  advance(after(until));
+  if (!runs_ahead()) return;
+  for (const uint32_t id : ahead_) now_ = std::max(now_, std::min(until, machines_[id]->cpu().clock()));
+  ahead_to_ = std::max(ahead_to_, after(until));
+  trace_.release(ahead_to_);
 }
 
 void World::run_steps(uint64_t count) {
-  while (steps_ < count) {
-    const std::optional<Time> next = next_event_time();
-    if (!next) throw std::logic_error("World::run_steps: nothing left to happen");
-    step(*next);
+  if (runs_ahead()) {
+    throw std::logic_error("World::run_steps: with machines that run ahead, only run_to() goes to an exact point");
   }
+  advance(kNever, count);
+  if (steps_ < count) throw std::logic_error("World::run_steps: nothing left to happen");
 }
 
 void World::idle_until(Time until) {
@@ -83,15 +153,285 @@ void World::idle_until(Time until) {
   now_ = std::max(now_, until);
 }
 
-// One step: everything that happens at `at`.
-void World::step(Time at) {
-  now_ = at;
-  fire_events_at(now_);   // deliveries, plant steps, timers: device state and IRQs
-  run_models();           // device models answer the frames delivered to them
-  run_awake_machines();   // each awake CPU runs until it halts or polls
-  route_outputs(now_);    // frames the firmware sent go onto wires
+void World::run_to(const Position& position) {
+  if (!runs_ahead()) {
+    run_steps(position.steps);
+    idle_until(position.now);
+    return;
+  }
+  // Not past `steps`: an input given at this very position is still to come.
+  advance(position.ahead_to, position.steps);
+  // Where a machine stopped at a breakpoint, steps may have been taken at
+  // that very time, before the machines that run ahead got their turn.
+  while (steps_ < position.steps && next_event_time() == position.ahead_to && step_due(position.ahead_to)) {
+    take_step(position.ahead_to);
+  }
+  if (steps_ != position.steps) {
+    throw std::logic_error("World::run_to: the run took another course: " + std::to_string(steps_) + " steps by " +
+                           std::to_string(position.ahead_to) + " ns, not " + std::to_string(position.steps));
+  }
+  now_ = std::max(now_, position.now);
+  ahead_to_ = std::max(ahead_to_, position.ahead_to);
+  trace_.release(ahead_to_);
+}
+
+bool World::run_to_breakpoint(uint32_t id, uint64_t address, Time until) {
+  Cpu& cpu = machine(id).cpu();
+  cpu.set_breakpoint(address, true);
+  leader_ = id;
+  const Time limit = after(until);
+  Time reached = limit;
+  try {
+    reached = advance(limit);
+  } catch (...) {
+    leader_.reset();
+    cpu.set_breakpoint(address, false);
+    throw;
+  }
+  leader_.reset();
+  cpu.set_breakpoint(address, false);
+  if (reached == limit) {
+    run_until(until);  // time only
+    return false;
+  }
+  if (reached > 0) now_ = std::max(now_, reached - 1);
+  ahead_to_ = std::max(ahead_to_, reached);
+  trace_.release(ahead_to_);
+  return true;
+}
+
+// Each round does what comes first.  At one instant: what the world does
+// (host events, models, machines at its instants), then what machines that
+// run ahead execute, then the frames these sent.  In that order each sees
+// everything before it, however far any machine ran ahead.
+Time World::advance(Time limit, uint64_t count) {
+  while (const std::optional<Time> next = next_event_time()) {
+    const Time at = *next;
+    if (at >= limit) break;
+    if (!step_due(at)) {
+      run_ahead(at, limit);
+      continue;
+    }
+    if (steps_ >= count) break;
+    take_step(at);
+  }
+  return limit;
+}
+
+bool World::instant_due(Time at) const { return std::min(events_.next_time(), instants_.earliest()) <= at; }
+
+bool World::step_due(Time at) const { return instant_due(at) || ahead_times_.earliest() > at; }
+
+void World::take_step(Time at) {
+  if (runs_ahead()) trace_.release(at);
+  in_step_ = true;
+  instant_due(at) ? step(at) : step_ahead(at);
+  in_step_ = false;
   ++steps_;
 }
+
+// Everything that happens at `at`, but for machines that run ahead.
+void World::step(Time at) {
+  now_ = at;
+  run_due_events();  // deliveries, plant steps, inputs: device state and IRQs
+  settle();
+  instants_.collect_due(now_, active_);
+  for (const uint32_t id : active_) {
+    machines_[id]->advance_to(now_);  // watchdogs and timers
+  }
+  if (!models_waiting_.empty()) {
+    run_models();  // device models answer the frames delivered to them
+    settle();
+    instants_.collect_due(now_, active_);
+  }
+  // Each awake CPU runs until it halts or polls: in id order, so that runs
+  // are deterministic.  Then the frames they sent go onto wires.
+  //
+  // When a machine runs next is noted as soon as it stops, not by touching it
+  // and settling: with many machines, looking at each twice costs more than
+  // running it.
+  const bool many = many_of(active_.size());
+  senders_.clear();
+  for (const uint32_t id : active_) {
+    Machine& machine = *machines_[id];
+    if (machine.awake()) machine.run();
+    if (machine.has_outbox()) senders_.push_back(id);
+    const Time next = machine.next_event();
+    many ? instants_.set_leaf(id, next) : instants_.set(id, next);
+  }
+  if (many) instants_.rebuild();
+  for (const uint32_t id : senders_) route_outputs(*machines_[id]);
+}
+
+void World::run_due_events() {
+  while (events_.next_time() <= now_) {
+    HostEvent event = events_.take_next();
+    catch_up(event.machine);
+    if (auto* action = std::get_if<HostEvent::Action>(&event.what)) {
+      action->run();
+    } else if (auto* delivery = std::get_if<Delivery>(&event.what)) {
+      machine(delivery->to.machine).deliver(delivery->to.device, std::move(delivery->frame));
+    } else {
+      const uint32_t index = std::get<HostEvent::PlantStep>(event.what).plant;
+      plants_[index].plant->step(event.at, *this);
+      const Time again = time_add(event.at, plants_[index].period);
+      if (again != kNever) events_.schedule(again, kEveryMachine, HostEvent::PlantStep{index});
+    }
+  }
+}
+
+// `id` may be kEveryMachine.
+void World::catch_up(uint32_t id) {
+  if (id != kEveryMachine) return machine(id).catch_up();
+  for (const uint32_t ahead : ahead_) machines_[ahead]->catch_up();
+}
+
+// In the order they were added.
+void World::run_models() {
+  for (auto next = models_waiting_.begin(); next != models_waiting_.end();) {
+    const size_t index = *next;
+    models_waiting_.erase(next);
+    const auto& [endpoint, model] = models_[index];
+    while (std::optional<Frame> frame = machine(endpoint.machine).receive(endpoint.device)) {
+      model->receive(*frame, *this);
+    }
+    settle();
+    next = models_waiting_.upper_bound(index);
+  }
+}
+
+// The frames that machines running ahead sent at `at` go onto wires.
+void World::step_ahead(Time at) {
+  now_ = at;
+  ahead_sends_.collect_due(now_, active_);
+  for (const uint32_t id : active_) {
+    touched_.add(id);
+    route_outputs(*machines_[id]);
+  }
+}
+
+void World::route_outputs(Machine& sender) {
+  if (!sender.has_outbox()) return;
+  for (auto& [sent, device, frame] : sender.take_outbox()) {
+    const Endpoint from{sender.id(), device};
+    for (auto& [endpoint, link] : bridges_) {
+      if (endpoint == from) link->send(frame);
+    }
+    if (from.machine >= wires_on_.size()) continue;
+    for (const size_t index : wires_on_[from.machine]) {
+      Wire& wire = wires_[index];
+      if (!wire.attaches(from)) continue;
+      std::optional<std::vector<Delivery>> deliveries = wire.transmit(from, frame, sent);
+      if (!deliveries) {
+        trace_.record({sent, from.machine, "drop", static_cast<uint32_t>(frame.size()), device});
+        continue;
+      }
+      for (Delivery& delivery : *deliveries) {
+        const uint32_t to = delivery.to.machine;
+        if (machine(to).cpu().runs_ahead()) {
+          // Never before the horizons that count on this wire: an empty
+          // frame is faster than one of a byte.
+          const Time transit = wire.shortest_transit();
+          delivery.at = std::max(delivery.at, transit == 0 ? next_quantum(sent) : time_add(sent, transit));
+        }
+        const Time at = delivery.at;
+        events_.schedule(at, to, std::move(delivery));
+      }
+    }
+  }
+}
+
+// ── Running ahead ─────────────────────────────────────────────────────
+
+void World::run_ahead(Time at, Time& limit) {
+  now_ = at;
+  const auto run = [&](uint32_t id, Time horizon) {
+    touched_.add(id);
+    machines_[id]->run(horizon);
+    settle();
+  };
+  Time others = limit;
+  if (leader_) {
+    // The others may not pass the time the leader stops at: it goes first,
+    // and they follow no further than it got, or than something could still
+    // wake it.
+    if (ahead_times_.of(*leader_) <= at) {
+      run(*leader_, horizon_of(*leader_, at, limit));
+      const Cpu& cpu = machines_[*leader_]->cpu();
+      if (cpu.at_breakpoint()) limit = std::min(limit, cpu.clock());
+    }
+    others = std::min(ahead_times_.of(*leader_), horizon_of(*leader_, at, limit));
+  }
+  ahead_times_.collect_due(at, active_);
+  for (const uint32_t id : active_) {
+    if (id == leader_ || others <= at) continue;
+    run(id, horizon_of(id, at, others));
+  }
+}
+
+Time World::next_quantum(Time sent) const {
+  const Time quanta = sent / quantum_ + 1;
+  return quanta > kNever / quantum_ ? kNever : quanta * quantum_;
+}
+
+// Nothing outside `id` can reach it before this, so it can execute
+// everything that starts earlier.  Later than `at`, before which nothing is
+// left to happen.
+Time World::horizon_of(uint32_t id, Time at, Time limit) {
+  std::optional<std::vector<Influence>>& influences = influences_[id];
+  if (!influences) influences = influences_on(id, machines_.size(), wires_, touches_);
+  Time horizon = std::min({limit, time_add(at, kLongestSlice), events_.next_for_every(), events_.next_for(id)});
+  for (const auto& [other, at_once, delay] : *influences) {
+    // Its own acts come back only after it sent something, and it stops then.
+    const bool answers_only = other == id && machines_[id]->cpu().stops_to_send();
+    const Time act = answers_only ? ahead_sends_.of(id) : next_act(other);
+    if (act == kNever) continue;
+    const Time soonest = std::max(act, at);
+    if (at_once) horizon = std::min(horizon, next_quantum(soonest));
+    horizon = std::min(horizon, time_add(soonest, delay));
+  }
+  return horizon;
+}
+
+Time World::next_act(uint32_t id) const {
+  return std::min({instants_.of(id), ahead_times_.of(id), ahead_sends_.of(id), events_.next_for(id)});
+}
+
+// ── What is next ──────────────────────────────────────────────────────
+
+std::optional<Time> World::next_event_time() const {
+  settle();
+  const Time instant = std::min(events_.next_time(), instants_.earliest());
+  const Time next = std::min(instant, std::min(ahead_times_.earliest(), ahead_sends_.earliest()));
+  if (next == kNever) return std::nullopt;
+  return std::max(next, now_);
+}
+
+void World::settle_touched() const {
+  const bool many = many_of(touched_.size());
+  touched_.take_each([this, many](uint32_t id) {
+    if (id >= machines_.size()) return;  // it failed to start
+    const Machine& machine = *machines_[id];
+    if (machine.cpu().runs_ahead()) {
+      ahead_times_.set(id, machine.next_event());
+      ahead_sends_.set(id, machine.next_send());
+      return;
+    }
+    // Frames to route (sent by the host between runs, say) or to answer
+    // (from a host link) need a step now.
+    bool frames_wait = machine.has_outbox();
+    for (const size_t index : models_on_[id]) {
+      if (!machine.has_received(models_[index].first.device)) continue;
+      models_waiting_.insert(index);
+      frames_wait = true;
+    }
+    const Time next = frames_wait ? 0 : machine.next_event();
+    many ? instants_.set_leaf(id, next) : instants_.set(id, next);
+  });
+  if (many) instants_.rebuild();
+}
+
+// ── The host ──────────────────────────────────────────────────────────
 
 void World::run_realtime(Time until, const std::function<bool()>& stop) {
   using Clock = std::chrono::steady_clock;
@@ -104,6 +444,20 @@ void World::run_realtime(Time until, const std::function<bool()>& stop) {
     if (now_ < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 }
+
+void World::poll_host() {
+  for (auto& [endpoint, link] : bridges_) {
+    for (Frame& frame : link->receive()) machine(endpoint.machine).deliver(endpoint.device, std::move(frame));
+  }
+}
+
+std::vector<std::pair<Endpoint, std::string>> World::bridge_addresses() const {
+  std::vector<std::pair<Endpoint, std::string>> out;
+  for (const auto& [endpoint, link] : bridges_) out.emplace_back(endpoint, link->address());
+  return out;
+}
+
+// ── What went wrong ───────────────────────────────────────────────────
 
 std::vector<Stall> World::stalls() const {
   std::vector<Stall> out;
@@ -121,89 +475,94 @@ std::vector<StackOverrun> World::stack_overruns() const {
   return out;
 }
 
+std::vector<CpuFailure> World::failures() const {
+  std::vector<CpuFailure> out;
+  for (const auto& machine : machines_) std::ranges::copy(machine->failures(), std::back_inserter(out));
+  std::ranges::stable_sort(out, {}, &CpuFailure::at);
+  return out;
+}
+
 void World::check_stacks() {
   for (const auto& machine : machines_) machine->check_stacks();
 }
 
-std::vector<std::pair<Endpoint, std::string>> World::bridge_addresses() const {
-  std::vector<std::pair<Endpoint, std::string>> out;
-  for (const auto& [endpoint, link] : bridges_) out.emplace_back(endpoint, link->address());
-  return out;
+// ── Snapshots ─────────────────────────────────────────────────────────
+
+bool World::can_save() const {
+  return bridges_.empty() && !actions_nest_ &&
+         std::ranges::all_of(machines_, [](const auto& machine) { return machine->can_save(); }) &&
+         std::ranges::all_of(models_, [](const auto& on) { return on.second->can_save(); }) &&
+         std::ranges::all_of(plants_, [](const RunningPlant& running) { return running.plant->can_save(); });
 }
 
-void World::poll_host() {
-  for (auto& [endpoint, link] : bridges_) {
-    for (Frame& frame : link->receive()) machine(endpoint.machine).deliver(endpoint.device, std::move(frame));
-  }
+World::Saved World::save() {
+  if (!can_save()) throw std::logic_error("World::save: something in this world has no snapshots");
+  target::StateIo io;
+  state(io);
+  Saved saved{io.take()};
+  for (const auto& machine : machines_) saved.push_back(machine->save());
+  return saved;
 }
 
-std::optional<Time> World::next_event_time() const {
-  // Frames waiting to be routed (sent by the host between runs, say) need a
-  // round now.
-  for (const auto& machine : machines_) {
-    if (machine->has_outbox()) return now_;
-  }
-  for (const auto& [endpoint, model] : models_) {  // frames from a host link, say
-    if (machines_.at(endpoint.machine)->has_received(endpoint.device)) return now_;
-  }
-  Time next = events_.next_time().value_or(kNever);
-  for (const auto& machine : machines_) next = std::min(next, machine->next_event());
-  if (next == kNever) return std::nullopt;
-  return std::max(next, now_);
+void World::restore(const Saved& saved, std::vector<TraceRecord> before) {
+  if (saved.size() != machines_.size() + 1) throw std::logic_error("World::restore: of another world");
+  target::StateIo io(saved[0]);
+  state(io);
+  for (const auto& machine : machines_) machine->restore(saved[machine->id() + 1]);
+  trace_.restore(std::move(before));
 }
 
-void World::fire_events_at(Time now) {
-  events_.run_due(now);
-  for (const auto& machine : machines_) {
-    machine->expire_watchdogs();
-    machine->cpu().advance_to(now);
+void World::state(target::StateIo& io) {
+  io(now_, steps_, ahead_to_);
+  trace_.state(io);
+  for (Wire& wire : wires_) {
+    io(wire.medium_busy_until);
+    uint64_t senders = wire.sender_busy_until.size();
+    io(senders);
+    if (io.restoring()) wire.sender_busy_until.resize(senders);
+    for (auto& [sender, until] : wire.sender_busy_until) io(sender.machine, sender.device, until);
   }
-}
+  for (const auto& [_, model] : models_) model->state(io);
+  for (const RunningPlant& running : plants_) running.plant->state(io);
 
-void World::run_models() {
-  for (const auto& [endpoint, model] : models_) {  // in the order they were added
-    while (std::optional<Frame> frame = machine(endpoint.machine).receive(endpoint.device)) {
-      model->receive(*frame, *this);
+  // Host actions are code: a snapshot has their numbers, and the world it is
+  // restored into the actions.
+  std::map<uint64_t, std::function<void()>> actions;
+  std::vector<HostEvent> events;
+  if (io.restoring()) {
+    for (const HostEvent& event : events_.waiting()) {
+      if (const auto* action = std::get_if<HostEvent::Action>(&event.what)) actions[action->number] = action->run;
+    }
+  } else {
+    events = events_.waiting();
+  }
+  uint64_t count = events.size();
+  uint64_t next_sequence = events_.next_sequence();
+  io(count, next_sequence);
+  if (io.restoring()) events.resize(count);
+  for (HostEvent& event : events) {
+    uint8_t kind = static_cast<uint8_t>(event.what.index());
+    io(event.at, event.sequence, event.machine, kind);
+    if (kind == 0) {
+      if (io.restoring()) event.what = HostEvent::Action{};
+      auto& action = std::get<HostEvent::Action>(event.what);
+      io(action.number);
+      if (io.restoring()) action.run = std::move(actions[action.number]);
+    } else if (kind == 1) {
+      if (io.restoring()) event.what = Delivery{};
+      auto& delivery = std::get<Delivery>(event.what);
+      io(delivery.at, delivery.to.machine, delivery.to.device, delivery.frame);
+    } else {
+      if (io.restoring()) event.what = HostEvent::PlantStep{};
+      io(std::get<HostEvent::PlantStep>(event.what).plant);
     }
   }
-}
-
-void World::run_awake_machines() {
-  for (const auto& machine : machines_) {  // id order keeps runs deterministic
-    if (machine->cpu().state() == Cpu::State::Awake) machine->run();
-  }
-}
-
-void World::route_outputs(Time now) {
-  for (const auto& sender : machines_) {
-    for (auto& [device, frame] : sender->take_outbox()) {
-      const Endpoint from{sender->id(), device};
-      for (auto& [endpoint, link] : bridges_) {
-        if (endpoint == from) link->send(frame);
-      }
-      for (Wire& wire : wires_) {
-        if (!wire.attaches(from)) continue;
-        std::optional<std::vector<Delivery>> deliveries = wire.transmit(from, frame, now);
-        if (!deliveries) {
-          trace_.record({now, from.machine, "drop", static_cast<uint32_t>(frame.size()), device});
-          continue;
-        }
-        for (Delivery& delivery : *deliveries) {
-          events_.schedule(delivery.at, [this, delivery = std::move(delivery)]() mutable {
-            machine(delivery.to.machine).deliver(delivery.to.device, std::move(delivery.frame));
-          });
-        }
-      }
-    }
-  }
-}
-
-void World::step_plant(Plant& plant, Time period, Time at) {
-  events_.schedule(at, [this, &plant, period, at] {
-    plant.step(at, *this);
-    const Time next = time_add(at, period);
-    if (next != kNever) step_plant(plant, period, next);
+  if (!io.restoring()) return;
+  std::erase_if(events, [](const HostEvent& event) {
+    const auto* action = std::get_if<HostEvent::Action>(&event.what);
+    return action != nullptr && !action->run;
   });
+  events_.restore(std::move(events), next_sequence);
 }
 
 }  // namespace costar

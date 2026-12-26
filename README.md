@@ -335,6 +335,10 @@ def test_echo(costar_session):
 - `run_until(t)`, `write`/`deliver`, `send`, `set_register`, `write_memory`,
   `power`, `inspect()` (devices, and each thread's stack use), `trace()`,
   `seek(t)` and `clone()` map onto the API.
+- `read_variable(machine, name)`, `read_int(...)` and `write_variable(...)`
+  work on a global or static variable of the firmware. For a target binary,
+  `name` can be an address, and `run_to(machine, symbol)` stops where the
+  firmware is about to execute a function.
 - **Plants in Python:** `session.lockstep(period, until, step)` calls
   `step` every `period` of virtual time, with the devices as they are just
   before then; the inputs it makes take effect at that instant, as a

@@ -59,6 +59,15 @@ std::vector<std::string> stall_failures(const Scenario& scenario, const std::vec
   return out;
 }
 
+// One message per machine costar couldn't go on with.
+std::vector<std::string> cpu_failures(const Scenario& scenario, const std::vector<CpuFailure>& failures) {
+  std::vector<std::string> out;
+  for (const CpuFailure& f : failures) {
+    out.push_back("machine " + scenario.machines.at(f.machine).name + " failed at " + std::to_string(f.at) + " ns: " + f.why);
+  }
+  return out;
+}
+
 // One message per thread that overran its stack.
 std::vector<std::string> stack_failures(const Scenario& scenario, const std::vector<StackOverrun>& overruns) {
   std::vector<std::string> out;
@@ -87,6 +96,7 @@ std::string file_name(std::string_view name) {
 std::vector<std::string> run_failures(const Scenario& scenario, const Run& run) {
   std::vector<std::string> failed = stall_failures(scenario, run.stalls);
   std::ranges::move(stack_failures(scenario, run.overruns), std::back_inserter(failed));
+  std::ranges::move(cpu_failures(scenario, run.cpu_failures), std::back_inserter(failed));
   std::ranges::move(check_expectations(scenario, run.trace), std::back_inserter(failed));
   return failed;
 }

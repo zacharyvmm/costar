@@ -1,5 +1,6 @@
 #pragma once
 
+#include "costar/target/state_io.hpp"
 #include "costar/time.hpp"
 
 namespace costar {
@@ -13,6 +14,10 @@ class Plant {
  public:
   virtual ~Plant() = default;
   virtual void step(Time now, World& world) = 0;
+  // For World::save(): whether state() covers everything that changes.
+  // Without it a seek replays the run instead of going to a saved point.
+  virtual bool can_save() const { return false; }
+  virtual void state(target::StateIo&) {}
 };
 
 }  // namespace costar

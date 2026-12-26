@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "costar/target/state_io.hpp"
 #include "costar/time.hpp"
 
 namespace costar {
@@ -38,6 +39,8 @@ class TraceText {
   // The text; "" if there is none.
   std::string operator*() const;
   std::string value() const { return **this; }
+  // For snapshots.
+  void state(target::StateIo& io) { io(kind_, reg_, value_, text_); }
 
   friend bool operator==(const TraceText& a, const TraceText& b);
   friend bool operator==(const TraceText& a, const std::string& b) { return a.is(b); }
@@ -214,16 +217,32 @@ class Trace {
   using Sink = std::function<void(const TraceRecord&)>;
 
   void record(TraceRecord record) {
+    if (holds_back_) return hold(std::move(record));
     const TraceRecord& added = records_.add([&] { return std::move(record); });
     if (sink_) sink_(added);
   }
   // record(), for a register write, which must be cheap: firmware makes many.
   void record_write(Time at, uint32_t machine, std::string_view label, std::string_view device, uint32_t reg,
                     uint32_t value) {
-    const TraceRecord& added = records_.add([&] {
+    const auto make = [&] {
       return TraceRecord{at, machine, std::string(label), value, TraceText::register_write(device, reg, value)};
-    });
+    };
+    if (holds_back_) return hold(make());
+    const TraceRecord& added = records_.add(make);
     if (sink_) sink_(added);
+  }
+  // Keep records back until release(), from now on: a machine that runs
+  // ahead records its future before others have recorded their past.
+  void hold_back() { holds_back_ = true; }
+  // Everything before `before` has been recorded: let it through in time
+  // order, and in machine order within an instant.
+  void release(Time before);
+  // For snapshots: what is held back.
+  void state(target::StateIo& io);
+  // Start with `records`, without telling the sink.
+  void restore(std::vector<TraceRecord> records) {
+    records_ = {};
+    for (TraceRecord& record : records) records_.add([&] { return std::move(record); });
   }
   // Called with each record as it is recorded.
   void set_sink(Sink sink) { sink_ = std::move(sink); }
@@ -233,8 +252,18 @@ class Trace {
   std::string format(const TraceFilter& filter = {}) const;
 
  private:
+  struct Held {
+    TraceRecord record;
+    uint64_t sequence;
+  };
+  static bool later(const Held& a, const Held& b);
+  void hold(TraceRecord record);
+
   TraceRecords records_;
   Sink sink_;
+  bool holds_back_ = false;
+  std::vector<Held> held_;  // a heap, the first to release on top
+  uint64_t held_so_far_ = 0;
 };
 
 }  // namespace costar

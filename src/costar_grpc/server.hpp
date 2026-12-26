@@ -12,7 +12,8 @@ namespace costar::grpc_server {
 
 // The costar.v1.Costar service: a registry of sessions, and the translation
 // between protobuf messages and Session calls.
-std::unique_ptr<v1::Costar::Service> make_service(PlantFactories plants);
+// `boards` must outlive it.
+std::unique_ptr<v1::Costar::Service> make_service(PlantFactories plants, const BoardSource& boards = board_files());
 
 // Serve the API at `address` (for example "127.0.0.1:9321", or port 0 for
 // any free port) until SIGINT or SIGTERM, then close every session.  Prints
