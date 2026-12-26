@@ -43,6 +43,7 @@ add_library(costar
   src/costar/cli_firmware.cpp
   src/costar/cli_report.cpp
   src/costar/cli_run.cpp
+  src/costar/csv.cpp
   src/costar/debug.cpp
   src/costar/debug_types.cpp
   src/costar/devices.cpp
@@ -55,6 +56,9 @@ add_library(costar
   src/costar/lookahead.cpp
   src/costar/machine.cpp
   src/costar/models.cpp
+  src/costar/part_file.cpp
+  src/costar/part_model.cpp
+  src/costar/part_script.cpp
   src/costar/pcap.cpp
   src/costar/scenario.cpp
   src/costar/session.cpp
@@ -163,6 +167,10 @@ set_source_files_properties(src/costar/target/riscv/hart.cpp PROPERTIES COMPILE_
 # Where an uninstalled costar finds its boards.
 set_source_files_properties(src/costar/target/board_file.cpp PROPERTIES
                             COMPILE_DEFINITIONS COSTAR_BOARDS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/boards")
+set_source_files_properties(src/costar/part_file.cpp PROPERTIES
+                            COMPILE_DEFINITIONS COSTAR_PARTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/parts")
+# A part's arithmetic, like a target's, is the same whatever the host.
+set_source_files_properties(src/costar/part_script.cpp src/costar/part_model.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 costar_instrument(costar)
 
 # ── The QEMU plugin ───────────────────────────────────────────────────
@@ -275,7 +283,7 @@ if(COSTAR_INSTALL)
   endif()
 
   install(FILES LICENSE THIRD_PARTY_LICENSES.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
-  install(DIRECTORY boards cmake include ports tools/gdb DESTINATION ${data_dir})
+  install(DIRECTORY boards parts cmake include ports tools/gdb DESTINATION ${data_dir})
   install(DIRECTORY tools/boards DESTINATION ${data_dir}/tools)
   set(kernel ${COSTAR_FREERTOS_KERNEL_DIR})
   install(DIRECTORY ${kernel}/include DESTINATION ${data_dir}/third_party/FreeRTOS-Kernel)

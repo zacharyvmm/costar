@@ -1,0 +1,56 @@
+# TCA9534: eight general-purpose pins on I2C (also a PCA9534, which pulls its
+# pins up).
+#
+# INT goes low when an input differs from what was last read, until it is read or
+# back as it was.
+
+name = "TCA9534"
+on_reset = "seen = pins"
+
+[i2c]
+address = 0x20
+increment = false
+
+[quantity.port]
+register = 0  # of the part's device: what drives each pin from outside
+initial = 0xFF
+
+[output.levels]
+register = 1  # what each pin is at, driven by the part or from outside
+value = "pins"
+
+[variable]
+seen = 0xFF
+
+[register.input]
+address = 0
+value = "pins ^ polarity"
+on_read = "seen = pins"
+
+[register.output]
+address = 1
+reset = 0xFF
+writable = 0xFF
+
+[register.polarity]
+address = 2
+writable = 0xFF
+
+[register.config]  # 1: an input
+address = 3
+reset = 0xFF
+writable = 0xFF
+
+[value]
+pins = "round(port) & config | output & ~config & 0xFF"
+
+[pin]
+int = { level = "!((pins ^ seen) & config)" }
+p0 = { level = "pins & 0x01" }
+p1 = { level = "pins & 0x02" }
+p2 = { level = "pins & 0x04" }
+p3 = { level = "pins & 0x08" }
+p4 = { level = "pins & 0x10" }
+p5 = { level = "pins & 0x20" }
+p6 = { level = "pins & 0x40" }
+p7 = { level = "pins & 0x80" }

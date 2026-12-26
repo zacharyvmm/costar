@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -12,6 +13,8 @@
 
 #include "costar_i2c.h"
 #include "costar_spi.h"
+#include "costar/bus_parts.hpp"
+#include "costar/part_model.hpp"
 #include "costar/world.hpp"
 
 namespace costar {
@@ -22,24 +25,43 @@ bool in_window(const std::vector<NackWindow>& windows, Time now) {
   return std::ranges::any_of(windows, [now](const NackWindow& w) { return now >= w.from && now < w.until; });
 }
 
-// ── I2C ───────────────────────────────────────────────────────────────
-
-// One part on an I2C bus, as the bus sees it: a byte at a time.
-class I2cTarget {
+// What the parts on one bus have in common, whatever the bus.
+class Bus : public Model {
  public:
-  virtual ~I2cTarget() = default;
-  virtual bool answers(uint16_t address) const = 0;
-  // A start or repeated start addressed to the part; false: it NACKs.
-  virtual bool start(uint16_t address, bool read, World& world) = 0;
-  // A byte written to the part; false: it NACKs.
-  virtual bool write(uint8_t byte, World& world) = 0;
-  virtual uint8_t read(World& world) = 0;
-  // The transaction ends: a stop, or the controller gave up after a NACK.
-  virtual void stop(World& world) = 0;
-  // The machine its registers or memory are on.
-  virtual uint32_t keeps_on() const = 0;
-  virtual void state(target::StateIo& io) = 0;
+  explicit Bus(Endpoint endpoint) : endpoint_(std::move(endpoint)) {}
+
+  std::vector<uint32_t> touches() const override { return machines(&BusPart::touches); }
+  std::vector<uint32_t> drives() const override { return machines(&BusPart::drives); }
+  void begin(World& world, uint32_t self) override {
+    for (uint32_t i = 0; i < parts_.size(); ++i) parts_[i]->begin(world, self, i);
+  }
+  void wake(uint32_t part, uint32_t timer, uint64_t start, World& world) override { parts_[part]->wake(timer, start, world); }
+  bool changed(const World& world) const override {
+    return std::ranges::any_of(parts_, [&world](const auto& part) { return part->changed(world); });
+  }
+  void look(World& world) override {
+    for (const auto& part : parts_) {
+      if (part->changed(world)) part->look(world);
+    }
+  }
+  bool can_save() const override { return true; }
+  void state(target::StateIo& io) override {
+    for (const auto& part : parts_) part->state(io);
+  }
+
+ protected:
+  Endpoint endpoint_;
+  std::vector<std::shared_ptr<BusPart>> parts_;  // in the order they were added
+
+ private:
+  std::vector<uint32_t> machines(std::vector<uint32_t> (BusPart::*of)() const) const {
+    std::vector<uint32_t> all;
+    for (const auto& part : parts_) std::ranges::copy((*part.*of)(), std::back_inserter(all));
+    return all;
+  }
 };
+
+// ── I2C ───────────────────────────────────────────────────────────────
 
 class I2cRegisters final : public I2cTarget {
  public:
@@ -85,7 +107,7 @@ class I2cRegisters final : public I2cTarget {
     address_left_ = 0;
   }
 
-  uint32_t keeps_on() const override { return spec_.registers.machine; }
+  std::vector<uint32_t> touches() const override { return {spec_.registers.machine}; }
   void state(target::StateIo& io) override { io(pointer_, address_, address_left_, lane_, pending_); }
 
  private:
@@ -171,7 +193,7 @@ class I2cEeprom final : public I2cTarget {
     busy_until_ = time_add(world.now(), spec_.write_time);
   }
 
-  uint32_t keeps_on() const override { return spec_.memory.machine; }
+  std::vector<uint32_t> touches() const override { return {spec_.memory.machine}; }
   void state(target::StateIo& io) override { io(pointer_, address_, address_left_, pending_, busy_until_); }
 
  private:
@@ -215,17 +237,18 @@ std::optional<std::vector<I2cMessage>> parse_i2c_messages(std::span<const uint8_
 }
 
 // The parts on one I2C bus endpoint (include/costar_i2c.h).
-class I2cBus final : public Model {
+class I2cBus final : public Bus {
  public:
-  explicit I2cBus(Endpoint endpoint) : endpoint_(std::move(endpoint)) {}
+  using Bus::Bus;
 
-  void add(std::unique_ptr<I2cTarget> target, std::vector<NackWindow> nacks) {
+  void add(std::shared_ptr<I2cTarget> target, std::vector<NackWindow> nacks) {
     for (uint16_t address = 0; address < 0x80; ++address) {
       if (!target->answers(address)) continue;
       if (find(address) != nullptr) {
         throw std::invalid_argument(std::format("two I2C models answer address {:#04x} on {}", address, endpoint_.device));
       }
     }
+    parts_.push_back(target);
     targets_.push_back({std::move(target), std::move(nacks)});
   }
 
@@ -241,20 +264,14 @@ class I2cBus final : public Model {
     world.machine(endpoint_.machine).send(endpoint_.device, std::move(reply));
   }
 
-  std::vector<uint32_t> touches() const override {
-    std::vector<uint32_t> machines;
-    for (const Target& target : targets_) machines.push_back(target.part->keeps_on());
-    return machines;
-  }
-  bool can_save() const override { return true; }
   void state(target::StateIo& io) override {
-    for (Target& target : targets_) target.part->state(io);
+    Bus::state(io);
     io(held_);
   }
 
  private:
   struct Target {
-    std::unique_ptr<I2cTarget> part;
+    std::shared_ptr<I2cTarget> part;
     std::vector<NackWindow> nacks;
   };
 
@@ -318,28 +335,11 @@ class I2cBus final : public Model {
   };
   static_assert(std::has_unique_object_representations_v<Held>);
 
-  Endpoint endpoint_;
   std::vector<Target> targets_;
   std::optional<Held> held_;
 };
 
 // ── SPI ───────────────────────────────────────────────────────────────
-
-// One part on a SPI bus, as the bus sees it: a byte each way at a time.
-class SpiTarget {
- public:
-  virtual ~SpiTarget() = default;
-  virtual uint8_t chip_select() const = 0;
-  // Chip select goes active: a transaction starts.
-  virtual void select(World& world) = 0;
-  // One byte out (MOSI), one byte back (MISO).
-  virtual uint8_t exchange(uint8_t mosi, World& world) = 0;
-  // Chip select is released: the part acts on a command that needs it.
-  virtual void deselect(World& world) = 0;
-  // The machine its memory is on.
-  virtual uint32_t keeps_on() const = 0;
-  virtual void state(target::StateIo& io) = 0;
-};
 
 class SpiNor final : public SpiTarget {
  public:
@@ -415,7 +415,7 @@ class SpiNor final : public SpiTarget {
     }
   }
 
-  uint32_t keeps_on() const override { return spec_.memory.machine; }
+  std::vector<uint32_t> touches() const override { return {spec_.memory.machine}; }
   void state(target::StateIo& io) override { io(opcode_, count_, address_, pending_, write_enabled_, busy_until_); }
 
  private:
@@ -474,15 +474,16 @@ class SpiNor final : public SpiTarget {
 };
 
 // The parts on one SPI bus endpoint (include/costar_spi.h).
-class SpiBus final : public Model {
+class SpiBus final : public Bus {
  public:
-  explicit SpiBus(Endpoint endpoint) : endpoint_(std::move(endpoint)) {}
+  using Bus::Bus;
 
-  void add(std::unique_ptr<SpiTarget> target) {
+  void add(std::shared_ptr<SpiTarget> target) {
     if (find(target->chip_select()) != nullptr) {
       throw std::invalid_argument(
           std::format("two SPI models answer chip select {} on {}", target->chip_select(), endpoint_.device));
     }
+    parts_.push_back(target);
     targets_.push_back(std::move(target));
   }
 
@@ -503,15 +504,9 @@ class SpiBus final : public Model {
     world.machine(endpoint_.machine).send(endpoint_.device, std::move(reply));
   }
 
-  std::vector<uint32_t> touches() const override {
-    std::vector<uint32_t> machines;
-    for (const auto& target : targets_) machines.push_back(target->keeps_on());
-    return machines;
-  }
-  bool can_save() const override { return true; }
   void state(target::StateIo& io) override {
     io(selected_);
-    for (const auto& target : targets_) target->state(io);
+    Bus::state(io);
   }
 
  private:
@@ -542,8 +537,7 @@ class SpiBus final : public Model {
     selected_.reset();
   }
 
-  Endpoint endpoint_;
-  std::vector<std::unique_ptr<SpiTarget>> targets_;
+  std::vector<std::shared_ptr<SpiTarget>> targets_;
   std::optional<uint8_t> selected_;  // the chip select that is active
 };
 
@@ -552,6 +546,18 @@ class SpiBus final : public Model {
 uint32_t i2c_eeprom_address_count(const I2cEepromSpec& spec, size_t memory_size) {
   const size_t block = size_t{1} << 8 * spec.address_bytes;
   return static_cast<uint32_t>((memory_size + block - 1) / block);
+}
+
+bool ModelSpec::is_spi() const {
+  const auto* described = std::get_if<PartSpec>(&part);
+  return described != nullptr ? described->spi : std::holds_alternative<SpiNorSpec>(part);
+}
+
+uint8_t ModelSpec::address() const {
+  if (const auto* spec = std::get_if<I2cRegistersSpec>(&part)) return spec->address;
+  if (const auto* spec = std::get_if<I2cEepromSpec>(&part)) return spec->address;
+  if (const auto* spec = std::get_if<SpiNorSpec>(&part)) return spec->chip_select;
+  return std::get<PartSpec>(part).address;
 }
 
 void add_models(World& world, const std::vector<ModelSpec>& specs) {
@@ -574,17 +580,28 @@ void add_models(World& world, const std::vector<ModelSpec>& specs) {
   for (const ModelSpec& spec : specs) {
     if (const auto* part = std::get_if<I2cRegistersSpec>(&spec.part)) {
       world.machine(part->registers.machine).devices().get<Registers>(part->registers.device);  // throws if missing
-      bus(spec.bus, std::type_identity<I2cBus>{}).add(std::make_unique<I2cRegisters>(*part), part->nacks);
+      bus(spec.bus, std::type_identity<I2cBus>{}).add(std::make_shared<I2cRegisters>(*part), part->nacks);
     } else if (const auto* part = std::get_if<I2cEepromSpec>(&spec.part)) {
       if (part->page_size == 0) throw std::invalid_argument("an I2C EEPROM needs a page size");
       bus(spec.bus, std::type_identity<I2cBus>{})
-          .add(std::make_unique<I2cEeprom>(*part, memory_size(part->memory)), part->nacks);
+          .add(std::make_shared<I2cEeprom>(*part, memory_size(part->memory)), part->nacks);
     } else if (const auto* part = std::get_if<SpiNorSpec>(&spec.part)) {
       const size_t size = memory_size(part->memory);
       if (size > size_t{1} << 24 || part->page_size == 0) {
         throw std::invalid_argument("a SPI NOR flash needs a page size and at most 16 MiB");
       }
-      bus(spec.bus, std::type_identity<SpiBus>{}).add(std::make_unique<SpiNor>(*part, size));
+      bus(spec.bus, std::type_identity<SpiBus>{}).add(std::make_shared<SpiNor>(*part, size));
+    } else if (const auto* part = std::get_if<PartSpec>(&spec.part)) {
+      world.machine(part->device.machine).devices().get<Registers>(part->device.device);  // throws if missing
+      if (part->device.machine != spec.bus.machine) {
+        throw std::invalid_argument(part->device.device + " must be on the machine of its part's bus, " + spec.bus.device);
+      }
+      auto model = std::make_shared<PartModel>(*part);
+      if (part->spi) {
+        bus(spec.bus, std::type_identity<SpiBus>{}).add(std::move(model));
+      } else {
+        bus(spec.bus, std::type_identity<I2cBus>{}).add(std::move(model), part->nacks);
+      }
     }
   }
   for (auto& [endpoint, model] : buses) world.add_model(endpoint, std::move(model));

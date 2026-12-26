@@ -281,7 +281,7 @@ TEST_CASE("scenario models are checked when the scenario loads") {
   const auto rejects = [](const std::string& models, const std::string& message) {
     CHECK_THROWS_WITH(costar::parse_scenario(kBoard + models, "test.toml"), doctest::Contains(message));
   };
-  rejects("[[model]]\ntype = \"i2c-mux\"\nbus = \"board.i2c\"", "model 1: type must be i2c-registers, i2c-eeprom or spi-nor");
+  rejects("[[model]]\ntype = \"i2c-mux\"\nbus = \"board.i2c\"", "model 1: type must be i2c-registers, i2c-eeprom, spi-nor or part");
   rejects("[[model]]\ntype = \"i2c-registers\"\nbus = \"board.sensor\"", "board.sensor is not a channel device");
   rejects("[[model]]\ntype = \"i2c-registers\"\nbus = \"board.i2c\"\nregisters = \"board.sensor\"",
           "model 1 needs its 7-bit I2C address");

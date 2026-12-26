@@ -104,10 +104,37 @@ void World::add_model(Endpoint endpoint, std::unique_ptr<Model> model) {
     }
     if (id != endpoint.machine) touches_.emplace_back(endpoint.machine, id);
   }
-  models_on_[endpoint.machine].push_back(models_.size());
+  for (const uint32_t id : model->drives()) {
+    if (id != endpoint.machine) touches_.emplace_back(endpoint.machine, machine(id).id());
+  }
+  const auto self = static_cast<uint32_t>(models_.size());
+  models_on_[endpoint.machine].push_back(self);
   touched_.add(endpoint.machine);
   models_.emplace_back(std::move(endpoint), std::move(model));
   changed_wiring();
+  models_[self].second->begin(*this, self);
+}
+
+void World::start_model_timer(uint32_t model, uint32_t part, uint32_t timer, uint64_t start, Time at) {
+  if (at == kNever) return;
+  events_.schedule(at, models_[model].first.machine, HostEvent::ModelTimer{model, part, timer, start});
+}
+
+void World::change_register(const Endpoint& to, uint32_t reg, uint32_t mask, uint32_t value) {
+  HostEvent::RegisterChange change{to, reg, mask, value & mask};
+  if (!machine(to.machine).cpu().runs_ahead()) return apply(change);
+  events_.schedule(next_quantum(now_), to.machine, std::move(change));
+}
+
+void World::apply(const HostEvent::RegisterChange& change) {
+  Machine& machine = this->machine(change.to.machine);
+  const auto& values = machine.devices().get<Registers>(change.to.device).values;
+  const auto found = values.find(change.reg);
+  const uint32_t now = found == values.end() ? 0 : found->second;
+  const uint32_t then = (now & ~change.mask) | change.value;
+  // A board that runs ahead tells a pin driven low from one that nothing drives.
+  if (then == now && (found != values.end() || !machine.cpu().runs_ahead())) return;
+  machine.set_register(change.to.device, change.reg, then);
 }
 
 void World::add_plant(std::unique_ptr<Plant> plant, Time period) {
@@ -300,6 +327,10 @@ void World::run_due_events() {
       action->run();
     } else if (auto* delivery = std::get_if<Delivery>(&event.what)) {
       machine(delivery->to.machine).deliver(delivery->to.device, std::move(delivery->frame));
+    } else if (const auto* timer = std::get_if<HostEvent::ModelTimer>(&event.what)) {
+      models_[timer->model].second->wake(timer->part, timer->timer, timer->start, *this);
+    } else if (const auto* change = std::get_if<HostEvent::RegisterChange>(&event.what)) {
+      apply(*change);
     } else {
       const uint32_t index = std::get<HostEvent::PlantStep>(event.what).plant;
       plants_[index].plant->step(event.at, *this);
@@ -321,6 +352,7 @@ void World::run_models() {
     const size_t index = *next;
     models_waiting_.erase(next);
     const auto& [endpoint, model] = models_[index];
+    if (model->changed(*this)) model->look(*this);
     while (std::optional<Frame> frame = machine(endpoint.machine).receive(endpoint.device)) {
       model->receive(*frame, *this);
     }
@@ -451,7 +483,8 @@ void World::settle_touched() const {
     // (from a host link) need a step now.
     bool frames_wait = machine.has_outbox();
     for (const size_t index : models_on_[id]) {
-      if (!machine.has_received(models_[index].first.device)) continue;
+      const auto& [endpoint, model] = models_[index];
+      if (!machine.has_received(endpoint.device) && !model->changed(*this)) continue;
       models_waiting_.insert(index);
       frames_wait = true;
     }
@@ -623,9 +656,17 @@ void World::state(target::StateIo& io) {
       if (io.restoring()) event.what = Delivery{};
       auto& delivery = std::get<Delivery>(event.what);
       io(delivery.at, delivery.to.machine, delivery.to.device, delivery.frame);
-    } else {
+    } else if (kind == 2) {
       if (io.restoring()) event.what = HostEvent::PlantStep{};
       io(std::get<HostEvent::PlantStep>(event.what).plant);
+    } else if (kind == 3) {
+      if (io.restoring()) event.what = HostEvent::ModelTimer{};
+      auto& timer = std::get<HostEvent::ModelTimer>(event.what);
+      io(timer.model, timer.part, timer.timer, timer.start);
+    } else {
+      if (io.restoring()) event.what = HostEvent::RegisterChange{};
+      auto& change = std::get<HostEvent::RegisterChange>(event.what);
+      io(change.to.machine, change.to.device, change.reg, change.mask, change.value);
     }
   }
   if (!io.restoring()) return;

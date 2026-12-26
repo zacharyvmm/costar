@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 
@@ -432,6 +433,42 @@ send = "x"
   CHECK_THROWS(extended("set = [\"duration_ms=1\"]\n"));
   write("loop.toml", "extends = \"loop.toml\"\n");
   CHECK_THROWS(extended("extends = \"loop.toml\"\n"));
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("an input plays a CSV file into registers") {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "costar-csv-test";
+  std::filesystem::create_directories(dir);
+  const auto load = [&](const std::string& csv, const std::string& more) {
+    std::ofstream(dir / "drive.csv", std::ios::binary) << csv;
+    return parse_scenario("[[machine]]\nname = \"a\"\ndevices = [{ name = \"adc\", kind = \"registers\" }]\n" + more,
+                          dir / "test.toml");
+  };
+  const std::string kInput =
+      "[[input]]\ncsv = \"drive.csv\"\nat_ms = 1\ntime = \"t, in s\"\ntime_unit = \"s\"\n"
+      "columns = { volts = { target = \"a.adc[2]\", scale = 1000, offset = 0.5 }, mode = \"a.adc[5]\" }\n";
+  const Scenario s = load(
+      "\xEF\xBB\xBF\"t, in s\", volts, mode, \"a \"\"note\"\"\"\r\n0, 1.5, 0x10, x\r\n\r\n0.002, 1.5\r\n0.0035, -0.001, 3,\r\n",
+      kInput + "[[input]]\ntarget = \"a.adc\"\nregister = 9\n");
+  std::string all;
+  for (const Input& in : s.inputs) all += std::format("{} [{}]={}\n", in.at, in.reg, in.value);
+  // Columns come in the order of their names; 1500.5 and -0.5 are rounded away from 0.
+  CHECK(all == "1000000 [5]=16\n1000000 [2]=1501\n4500000 [5]=3\n4500000 [2]=4294967295\n0 [9]=0\n");
+
+  const auto fails = [&](const std::string& csv, const std::string& more, const std::string& message) {
+    CHECK_THROWS_WITH(load(csv, more), doctest::Contains(message.c_str()));
+  };
+  const std::string head = "\"t, in s\",volts,mode\n";
+  fails(head + "1,1,1\n0.5,1,1\n", kInput, "drive.csv:3: times go backwards");
+  fails(head + "1,x,1\n", kInput, "drive.csv:2: 'x' in column 'volts' is not a number");
+  fails(head + "1,1,5e9\n", kInput, "drive.csv:2: column 'mode' gives 5000000000.000000, which doesn't fit in a register");
+  fails(head + "1,1,1,1\n", kInput, "drive.csv:2: 4 fields, and the header has 3");
+  fails(head + "\"1,1,1\n", kInput, "drive.csv:2: a quoted field doesn't end on its line");
+  fails("\"t, in s\",mode\n", kInput, "input 1: " + (dir / "drive.csv").string() + " has no column 'volts' (it has t, in s, mode)");
+  fails("", kInput, "is empty: it needs a header");
+  fails(head, "[[input]]\ncsv = \"drive.csv\"\n", "input 1: needs columns");
+  fails(head, "[[input]]\ncsv = \"other.csv\"\ncolumns = { a = \"a.adc[0]\" }\n", "input 1: cannot read ");
+  fails("time,x\n", "[[input]]\ncsv = \"drive.csv\"\ncolumns = { x = \"a.adc\" }\n", "'a.adc' should be machine.device[register]");
   std::filesystem::remove_all(dir);
 }
 

@@ -2,6 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -12,6 +15,7 @@
 
 namespace costar {
 
+class PartType;
 class World;
 
 // A device model: a part on a bus (a sensor, an EEPROM) that answers the
@@ -26,6 +30,17 @@ class Model {
   virtual void receive(const Frame& frame, World& world) = 0;
   // Machines besides the endpoint's whose devices it reads or writes.
   virtual std::vector<uint32_t> touches() const { return {}; }
+  // Machines whose registers it changes with World::change_register(), which
+  // may run ahead.
+  virtual std::vector<uint32_t> drives() const { return {}; }
+  // It was added to `world`, whose model `self` it is.
+  virtual void begin(World&, uint32_t /*self*/) {}
+  // World::start_model_timer()'s time has come.
+  virtual void wake(uint32_t /*part*/, uint32_t /*timer*/, uint64_t /*start*/, World&) {}
+  // Whether something that it watches on its endpoint's machine changed since it
+  // last looked, and to look.  The world asks whenever that machine was touched.
+  virtual bool changed(const World&) const { return false; }
+  virtual void look(World&) {}
   // As Plant's.
   virtual bool can_save() const { return false; }
   virtual void state(target::StateIo&) {}
@@ -89,11 +104,35 @@ struct SpiNorSpec {
   Time erase_time = 0;    // a sector, block or chip erase
 };
 
+// A pin of a PartSpec's, and what it drives: the bits `mask` of a register, all set
+// when it is high.
+struct PartPin {
+  std::string name;
+  Endpoint to;
+  uint32_t reg = 0;
+  uint32_t mask = 1;
+};
+
+// A part that a file describes (part_file.hpp).
+struct PartSpec {
+  std::shared_ptr<const PartType> type;
+  bool spi = false;
+  uint8_t address = 0;  // I2C: its 7-bit address; SPI: its chip select
+  Endpoint device;      // a registers device on the bus' machine
+  std::vector<PartPin> pins = {};
+  std::map<std::string, double> initial = {};  // what it measures at first, if not as its type says
+  std::vector<NackWindow> nacks = {};          // I2C
+};
+
 // A device model as a scenario describes it: the channel it answers (its
 // bus) and the part.  Several parts can share a bus (of one kind: I2C or SPI).
 struct ModelSpec {
   Endpoint bus;
-  std::variant<I2cRegistersSpec, I2cEepromSpec, SpiNorSpec> part;
+  std::variant<I2cRegistersSpec, I2cEepromSpec, SpiNorSpec, PartSpec> part;
+
+  bool is_spi() const;
+  // Its (first) I2C address or its chip select.
+  uint8_t address() const;
 };
 
 // Build the models and add them to `world`, whose machines must exist: one

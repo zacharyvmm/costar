@@ -1,0 +1,189 @@
+# LIS3DH: a three-axis accelerometer on I2C or SPI (also a LIS2DH12, but for its
+# auxiliary converter).  Its device has the acceleration in thousandths of g.
+#
+# It has the output registers at every rate, scale and resolution, the FIFO, and
+# INT1 for new data, the FIFO's levels and the first inertial interrupt (movement,
+# not positions).  Not modelled: the second inertial interrupt, clicks, the
+# high-pass filter, self-test and INT2.
+
+name = "LIS3DH"
+
+[i2c]
+address = 0x18
+increment = 0x80
+
+[spi]
+read = 0x80
+increment = 0x40
+
+[quantity]
+x = { register = 0, per_unit = 1000, unit = "g" }
+y = { register = 1, per_unit = 1000, unit = "g" }
+z = { register = 2, per_unit = 1000, initial = 1, unit = "g" }
+
+[variable]
+out_x = 0
+out_y = 0
+out_z = 0
+status = 0
+sources = 0  # INT1_SRC, but for its IA
+run = 0      # samples in a row that meet INT1's conditions
+active = 0   # INT1's IA
+
+[fifo.samples]
+depth = 32
+values = 3
+
+[timer.sample]
+run = [
+  "start(sample, period)",
+  "out_x = ctrl_reg1.x ? sample_x : 0",
+  "out_y = ctrl_reg1.y ? sample_y : 0",
+  "out_z = ctrl_reg1.z ? sample_z : 0",
+  # Overruns (ZYXOR ZOR YOR XOR), and new data (ZYXDA ZDA YDA XDA).
+  "status = (status << 4 | ctrl_reg1 & 7 | 8) & 0xFF",
+  "if fifo_on && !(fifo_stops && count(samples) == 32): push(samples, out_x, out_y, out_z)",
+  "sources = beyond",
+  "run = met ? run + 1 : 0",
+  "active = (ctrl_reg5.lir_int1 && active) || run > int1_duration",
+]
+
+[register.status_aux]
+address = 0x07
+value = 0
+
+[register.who_am_i]
+address = 0x0F
+value = 0x33
+
+[register.ctrl_reg0]
+address = 0x1E
+reset = 0x10
+writable = 0x80
+
+[register.temp_cfg]
+address = 0x1F
+writable = 0xC0
+
+[register.ctrl_reg1]
+address = 0x20
+reset = 0x07
+writable = 0xFF
+fields = { odr = "7:4", lpen = 3, z = 2, y = 1, x = 0 }
+on_write = [
+  "if ctrl_reg1.odr == 0: stop(sample)",
+  "if ctrl_reg1.odr && written >> 4 != previous >> 4: start(sample, period)",
+]
+
+[register.ctrl_reg2]
+address = 0x21
+writable = 0xFF
+
+[register.ctrl_reg3]
+address = 0x22
+writable = 0xFE
+fields = { ia1 = 6, zyxda = 4, wtm = 2, overrun = 1 }
+
+[register.ctrl_reg4]
+address = 0x23
+writable = 0xFF
+fields = { bdu = 7, ble = 6, fs = "5:4", hr = 3 }
+
+[register.ctrl_reg5]
+address = 0x24
+writable = 0x4F
+fields = { fifo_en = 6, lir_int1 = 3 }
+
+[register.ctrl_reg6]
+address = 0x25
+writable = 0xFA
+fields = { active_low = 1 }
+
+[register.reference]
+address = 0x26
+writable = 0xFF
+
+[register.status_out]
+address = 0x27
+value = "status"
+
+# Reading an axis' high byte clears its new data and overrun.
+[register.out_x_l]
+address = 0x28
+value = "ctrl_reg4.ble ? x_out >> 8 : x_out"
+
+[register.out_x_h]
+address = 0x29
+value = "ctrl_reg4.ble ? x_out : x_out >> 8"
+on_read = "status = status & 0x66"
+
+[register.out_y_l]
+address = 0x2A
+value = "ctrl_reg4.ble ? y_out >> 8 : y_out"
+
+[register.out_y_h]
+address = 0x2B
+value = "ctrl_reg4.ble ? y_out : y_out >> 8"
+on_read = "status = status & 0x55"
+
+[register.out_z_l]
+address = 0x2C
+value = "ctrl_reg4.ble ? z_out >> 8 : z_out"
+
+[register.out_z_h]
+address = 0x2D
+value = "ctrl_reg4.ble ? z_out : z_out >> 8"
+on_read = ["status = status & 0x33", "if fifo_on: pop(samples)"]
+next = "fifo_on ? 0x28 : 0x2E"
+
+[register.fifo_ctrl]
+address = 0x2E
+writable = 0xFF
+fields = { fm = "7:6", fth = "4:0" }
+on_write = "if fifo_ctrl.fm == 0: clear(samples)"
+
+[register.fifo_src]
+address = 0x2F
+value = "above << 7 | full << 6 | (count(samples) == 0) << 5 | min(count(samples), 31)"
+
+[register.int1_cfg]
+address = 0x30
+writable = 0xFF
+fields = { aoi = 7, d6 = 6, axes = "5:0" }
+
+[register.int1_src]
+address = 0x31
+value = "active << 6 | sources"
+on_read = "if ctrl_reg5.lir_int1: active = 0"
+
+[register.int1_ths]
+address = 0x32
+writable = 0x7F
+
+[register.int1_duration]
+address = 0x33
+writable = 0x7F
+
+[value]
+period = "ctrl_reg1.odr < 2 ? 1000000 : ctrl_reg1.odr == 2 ? 100000 : ctrl_reg1.odr == 3 ? 40000 : ctrl_reg1.odr == 4 ? 20000 : ctrl_reg1.odr == 5 ? 10000 : ctrl_reg1.odr == 6 ? 5000 : ctrl_reg1.odr == 7 ? 2500 : ctrl_reg1.odr == 8 ? 625 : ctrl_reg1.lpen ? 1000000 / 5376 : 1000000 / 1344"
+# Thousandths of g in a digit of the 12-bit output; it has 10 or 8 bits in the
+# other modes.
+digit = "ctrl_reg4.fs == 3 ? 12 : 1 << ctrl_reg4.fs"
+unused = "ctrl_reg1.lpen ? 8 : ctrl_reg4.hr ? 4 : 6"
+sample_x = "clamp(round(x * 1000 / digit) >> unused - 4, -(1 << 15 - unused), (1 << 15 - unused) - 1) << unused"
+sample_y = "clamp(round(y * 1000 / digit) >> unused - 4, -(1 << 15 - unused), (1 << 15 - unused) - 1) << unused"
+sample_z = "clamp(round(z * 1000 / digit) >> unused - 4, -(1 << 15 - unused), (1 << 15 - unused) - 1) << unused"
+fifo_on = "ctrl_reg5.fifo_en && fifo_ctrl.fm != 0"
+fifo_stops = "fifo_ctrl.fm == 1 || fifo_ctrl.fm == 3 && active"
+above = "count(samples) > fifo_ctrl.fth"
+full = "count(samples) == 32"
+x_out = "fifo_on ? front(samples, 0) : out_x"
+y_out = "fifo_on ? front(samples, 1) : out_y"
+z_out = "fifo_on ? front(samples, 2) : out_z"
+threshold = "int1_ths * (ctrl_reg4.fs == 3 ? 186 : ctrl_reg4.fs == 2 ? 62 : ctrl_reg4.fs == 1 ? 32 : 16)"
+# ZH ZL YH YL XH XL
+beyond = "(abs(z) * 1000 > threshold ? 32 : 16) | (abs(y) * 1000 > threshold ? 8 : 4) | (abs(x) * 1000 > threshold ? 2 : 1)"
+met = "int1_cfg.axes && (int1_cfg.aoi ? (beyond & int1_cfg.axes) == int1_cfg.axes : beyond & int1_cfg.axes)"
+
+[pin.int1]
+level = "(ctrl_reg3.zyxda && status & 8 || ctrl_reg3.wtm && above || ctrl_reg3.overrun && full || ctrl_reg3.ia1 && active) != ctrl_reg6.active_low"

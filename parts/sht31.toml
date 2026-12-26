@@ -1,0 +1,111 @@
+# SHT31: a humidity and temperature sensor on I2C (also an SHT30 or SHT35).
+#
+# Its commands are its registers: 16-bit addresses.  A read is NACKed until there
+# is something to read.  Not modelled: the alert limits and their pin, and how long
+# a command with clock stretching holds the bus (its answer is there at once).
+
+name = "SHT31"
+
+[i2c]
+address = 0x44
+address_bytes = 2
+increment = false
+
+[quantity.temperature]
+register = 0  # of the part's device, in thousandths
+per_unit = 1000
+initial = 25
+unit = "degrees Celsius"
+
+[quantity.humidity]
+register = 1
+per_unit = 1000
+initial = 50
+unit = "percent"
+
+[variable]
+t = 0         # what was measured, as it is read
+rh = 0
+fresh = 0     # and wasn't read yet
+period = 0    # between measurements, in microseconds; 0: only when asked
+status = 0x8010
+
+[timer.measurement]
+run = [
+  "t = t_now",
+  "rh = rh_now",
+  "fresh = 1",
+  "if period: start(measurement, period)",
+]
+
+[value]
+t_now = "clamp(round((temperature + 45) / 175 * 65535), 0, 65535)"
+rh_now = "clamp(round(humidity / 100 * 65535), 0, 65535)"
+both = "(t << 8 | crc8(t, 2, 0x31, 0xFF)) << 24 | rh << 8 | crc8(rh, 2, 0x31, 0xFF)"
+
+# High, medium and low repeatability take longer or shorter.
+[register.single]
+address = [0x2400, 0x240B, 0x2416]
+bytes = 6
+on_select = [
+  "period = 0",
+  "fresh = 0",
+  "start(measurement, pointer == 0x2400 ? 15000 : pointer == 0x240B ? 6000 : 4000)",
+]
+value = "both"
+ready = "fresh"
+on_read = "fresh = 0"
+
+[register.single_stretched]
+address = [0x2C06, 0x2C0D, 0x2C10]
+bytes = 6
+on_select = ["period = 0", "stop(measurement)", "t = t_now", "rh = rh_now", "fresh = 1"]
+value = "both"
+ready = "fresh"
+on_read = "fresh = 0"
+
+[register.periodic]
+address = [0x2032, 0x2024, 0x202F, 0x2130, 0x2126, 0x212D, 0x2236, 0x2220, 0x222B, 0x2334, 0x2322, 0x2329, 0x2737, 0x2721, 0x272A]
+value = "0"
+on_select = [
+  "period = pointer >> 8 == 0x20 ? 2000000 : pointer >> 8 == 0x21 ? 1000000 : pointer >> 8 == 0x22 ? 500000 : pointer >> 8 == 0x23 ? 250000 : 100000",
+  "fresh = 0",
+  "start(measurement, 15000)",
+]
+
+[register.accelerated]  # 4 Hz
+address = 0x2B32
+value = "0"
+on_select = ["period = 250000", "fresh = 0", "start(measurement, 15000)"]
+
+[register.fetch]
+address = 0xE000
+bytes = 6
+value = "both"
+ready = "fresh"
+on_read = "fresh = 0"
+
+[register.break]
+address = 0x3093
+value = "0"
+on_select = ["period = 0", "stop(measurement)"]
+
+[register.soft_reset]
+address = 0x30A2
+value = "0"
+on_select = "reset()"
+
+[register.heater]
+address = [0x306D, 0x3066]
+value = "0"
+on_select = "status = pointer == 0x306D ? status | 0x2000 : status & ~0x2000"
+
+[register.status_out]
+address = 0xF32D
+bytes = 3
+value = "status << 8 | crc8(status, 2, 0x31, 0xFF)"
+
+[register.clear_status]
+address = 0x3041
+value = "0"
+on_select = "status = status & 0x2000"
