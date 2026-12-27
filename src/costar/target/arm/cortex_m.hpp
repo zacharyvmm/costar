@@ -16,6 +16,7 @@
 #include "costar/target/arm/state.hpp"
 #include "costar/target/board.hpp"
 #include "costar/target/core.hpp"
+#include "costar/target/loops.hpp"
 #include "costar/target/translate/tier.hpp"
 
 namespace costar::target::arm {
@@ -142,6 +143,9 @@ class CortexM final : public Core {
   std::optional<uint32_t> watch_hit() const override { return watch_hit_; }
   bool observe(InstructionObserver* observer) override;
 
+  void skip_loops(bool on) override;
+  uint64_t skipped() const override { return skipped_; }
+
   std::shared_ptr<const translate::Frontend> translator() const override;
   void use(std::shared_ptr<const translate::Library> library) override;
 
@@ -202,12 +206,30 @@ class CortexM final : public Core {
     uint32_t address;
     CodePage* page;
   };
-  static constexpr unsigned kDirectEntries = 128, kCodeEntries = 64;
+  // Where accesses are allowed that may have to go through the bus: to devices, mostly.
+  struct Allowed {
+    uint32_t first = 1, last = 0;
+    bool device = false;  // for the architecture
+    bool contains(uint32_t address) const { return address >= first && address <= last; }
+  };
+  static constexpr unsigned kDirectEntries = 128, kCodeEntries = 64, kAllowedEntries = 32;
+  // The registers of an MPU that say what is allowed.
+  struct Rules {
+    uint32_t control = 0;
+    std::array<uint32_t, 16> base{}, attributes{};
+    std::array<uint32_t, 2> mair{};
+    bool operator==(const Rules&) const = default;
+  };
   // What is directly accessible in one mode (security, privilege, and whether
-  // the MPU is bypassed).
+  // the MPU is bypassed), with these rules if it isn't.  An RTOS changes them
+  // with each thread switch, and comes back to the same few.
   struct View {
     bool valid = false;
+    unsigned mode = 0;
+    uint64_t digest = 0;  // of the rules
+    Rules rules;
     std::array<DirectAccess, kDirectEntries> read, write;
+    std::array<std::array<Allowed, kAllowedEntries>, 2> allowed;  // loads, stores
     std::array<DirectCode, kCodeEntries> code;
     // For translated code, by prepare_tier(): what it may use, and whether it may run.
     bool windows_known = false, may_run = false;
@@ -224,6 +246,24 @@ class CortexM final : public Core {
   Location locate(uint32_t pc, bool alone);
   void interpret(CodePage& page);
   bool decode_at(CodePage& page);
+  bool closes_waiting_loop(const CodePage& page, const Insn& insn, uint32_t pc) const;
+
+  // Loops that wait (loops.cpp).
+  struct LoopView;
+  struct Recording;
+  struct EndRecording {
+    void operator()(Recording* recording) const;
+  };
+  bool met_loop(uint32_t at);  // the current instruction: run() may have to look at it afterwards
+  void met_long_loop(translate::Context& context);  // the same for one that translated code was in
+  void go_round(uint64_t end);  // it does: skip turns if that's possible before `end`, or record one
+  bool turn_allowed(MetLoop& met);
+  uint64_t loop_mode() const;
+  void follow(CodePage& page);  // the instruction at s.r[15], before
+  void followed();              // and after it was executed
+  void recording_failed();
+  void stop_recording();
+  std::optional<SteadyRegister> steady_system(uint32_t address, unsigned size) const;
 
   // Translated code: how it went from s.r[15], with left_ cycles.
   enum class Ran {
@@ -247,6 +287,9 @@ class CortexM final : public Core {
                                                 uint32_t count, uint32_t pc, uint64_t left);
   static translate::Outcome store_block_for_tier(translate::Context& context, uint32_t address, const uint32_t* values,
                                                  uint32_t count, uint32_t pc, uint64_t left);
+  static uint32_t read_special_for_tier(translate::Context& context, uint32_t number);
+  static translate::Outcome write_mask_for_tier(translate::Context& context, uint32_t number, uint32_t value, uint32_t pc,
+                                                uint64_t left);
   static translate::Exit execute_for_tier(translate::Context& context, uint32_t pc, uint64_t left);
 
   CodePage& code_page(uint32_t address, const uint8_t* host);
@@ -254,7 +297,15 @@ class CortexM final : public Core {
   void reset_page(CodePage& page);
   void forget_code(CodePage& page, uint32_t from, uint32_t to);
   void memory_changed(uint32_t address, uint32_t size);
-  void forget_views();
+  void forget_views();  // for good,
+  void forget_rules();  // or until the MPU's registers are again as they were
+  View* find_view(unsigned mode);  // nullptr: there is none yet
+  View& make_view(unsigned mode);
+  Rules rules_of(unsigned mode) const;
+  static uint64_t digest_of(const Rules& rules, unsigned regions);
+  unsigned mode_of(bool secure, bool is_privileged) const {
+    return secure << 2 | is_privileged << 1 | mpu_bypassed(secure);
+  }
   void forget_direct_accesses();  // as seen from outside run(): nothing the program can tell
   // An entry that no address maps to: it belongs to another slot.
   static DirectAccess no_access(unsigned slot) { return {(slot ^ kDirectEntries / 2) * Bus::kPageSize, 0, 0}; }
@@ -310,7 +361,15 @@ class CortexM final : public Core {
   Raised check_fetch(uint32_t address, uint32_t& first, uint32_t& last);
   bool data_access(bool write, uint32_t address, unsigned size, unsigned flags, uint32_t& value);
   bool bus_access(bool write, uint32_t address, unsigned size, uint32_t& value);
-  void remember(bool write, uint32_t address, bool is_privileged);
+  // The second half of access(): it is allowed.
+  Raised reach(Access kind, bool write, uint32_t address, unsigned size, bool is_privileged, bool secure,
+               uint32_t& value);
+  Allowed& allowed_near(uint32_t address, bool write) {
+    return view_->allowed[write][(address >> Bus::kPageBits) % kAllowedEntries];
+  }
+  // Whether an ordinary access is allowed, by the present view: views_stale_ and rules_stale_ aren't set.
+  bool is_allowed(bool write, uint32_t address);
+  void remember(bool write, uint32_t address);
 
   // ── Exceptions (exceptions.cpp) ─────────────────────────────────────
   bool is_banked(unsigned number) const;
@@ -354,6 +413,7 @@ class CortexM final : public Core {
     bool secure, process, handler;  // whose, which, and for which mode
   };
   Raised stack_access(bool write, uint32_t frame, uint32_t offset, const StackName& stack, uint32_t& value);
+  uint8_t* direct_frame(const StackName& stack, uint32_t frame, bool write);
   Raised read_vector(unsigned number, bool secure, uint32_t& vector);
   struct Limit {
     uint32_t value;
@@ -373,6 +433,7 @@ class CortexM final : public Core {
   uint64_t tick_now(const Bank& bank) const;
   uint64_t tick_divider(const Bank& bank) const;
   uint64_t next_zero(const Bank& bank) const;  // in ticks; UINT64_MAX: never
+  bool sync_tick(Bank& bank) const;
   bool sync_tick(bool secure);                 // count up to now
   void write_tick_control(bool secure, uint32_t value);
   void ticks_changed();                        // recompute when run() must look again
@@ -414,7 +475,7 @@ class CortexM final : public Core {
   uint64_t tick_due_ = UINT64_MAX;  // the cycle at which SysTick has something to do
   bool stopping_ = false;
   bool can_take_ = false;  // an exception is pending that may be taken now
-  bool views_stale_ = false;
+  bool views_stale_ = false, rules_stale_ = false;  // forget_views() or forget_rules() is due
 
   // The processor.
   uint32_t ipsr_ = 0;
@@ -441,6 +502,7 @@ class CortexM final : public Core {
 
   // External interrupts.
   static constexpr unsigned kMaxLines = 480, kWords = kMaxLines / 32;
+  const unsigned words_ = (config_.irq_lines + 31) / 32;  // of these, that the chip has lines for
   std::array<uint32_t, kWords> irq_pending_{}, irq_enabled_{}, irq_active_{}, irq_level_{}, irq_non_secure_{};
   std::array<uint8_t, kMaxLines> irq_priority_{};
   // Derived from the above by pending_changed() and set_active().
@@ -476,10 +538,19 @@ class CortexM final : public Core {
   std::unordered_map<uint32_t, std::unique_ptr<CodePage>> pages_;
   std::unordered_map<const uint8_t*, std::vector<CodePage*>> pages_by_host_;
   std::unique_ptr<CodePage> alone_;  // for instructions that can't be cached
-  std::array<View, 8> views_;
+  static constexpr size_t kMostViews = 32;
+  std::vector<std::unique_ptr<View>> views_;
+  size_t next_view_ = 0;                   // to be replaced, if there are too many
+  std::array<View*, 8> view_of_mode_{};  // with the present rules, as far as known
   View* view_ = nullptr;
   uint32_t alone_at_ = 1;  // the address of an instruction that must be executed on its own (odd: none)
   std::vector<CodePage*> straddling_;  // whose last instruction was decoded together with the next page
+  MetLoops met_loops_;
+  MetLoop* waiting_ = nullptr;  // for go_round()
+  std::unique_ptr<Recording, EndRecording> recording_;
+  bool skips_loops_ = true;
+  uint64_t skipped_ = 0;
+  uint64_t code_version_ = 0, protection_version_ = 1;  // count changes
   uint32_t trapped_offsets_ = 0;       // address bits that must be 0: all if unaligned accesses fault, else none
   std::unique_ptr<translate::Tier> tier_;  // nullptr: there is no translated code
   bool tier_stale_ = true;                 // prepare_tier() has something to do

@@ -64,6 +64,8 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   uint64_t input_rate(const Rcc& rcc) const override;
   uint32_t on_read(uint32_t reg) override;
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t reg) const override;
+  uint32_t steady_value(uint32_t reg) const override;
   void on_write(uint32_t reg, uint32_t value) override;
   void on_reset() override;
   void on_clock() override;
@@ -83,6 +85,7 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   bool centre_aligned() const;
   uint32_t slave_mode() const;
   bool counts_clock() const;
+  uint64_t counts_since_sync() const;
   void sync();
   void restart_clock();
   void step(uint64_t counts);

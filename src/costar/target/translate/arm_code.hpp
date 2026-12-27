@@ -119,6 +119,38 @@ struct Here {
     return done(c.store_block(c, address, copy, count, pc, left));
   }
 
+  template <class Access>
+  COSTAR_ALWAYS_INLINE static bool sized(unsigned size, const Access& access) {
+    return size == 4 ? access.template operator()<4>() : size == 2 ? access.template operator()<2>() : access.template operator()<1>();
+  }
+  COSTAR_ALWAYS_INLINE bool load_exclusive(uint32_t address, unsigned size, uint32_t& value) {
+    const auto access = [&]<unsigned bytes>() COSTAR_INLINED { return load<bytes>(address, value, Insn::kAligned); };
+    if (!sized(size, access)) return false;
+    *c.exclusive = 1;
+    return true;
+  }
+  COSTAR_ALWAYS_INLINE bool store_exclusive(uint32_t address, unsigned size, uint32_t value, uint32_t& failed) {
+    if ((address & (size - 1)) != 0) return rare() == Flow::Next;
+    failed = *c.exclusive == 0;
+    if (failed != 0) return true;
+    const auto access = [&]<unsigned bytes>() COSTAR_INLINED { return store<bytes>(address, value, Insn::kAligned); };
+    if (!sized(size, access)) return false;
+    *c.exclusive = 0;
+    return true;
+  }
+  COSTAR_ALWAYS_INLINE void clear_exclusive() { *c.exclusive = 0; }
+
+  // Those that ArmFrontend doesn't leave to the core.
+  COSTAR_ALWAYS_INLINE Flow read_special(uint32_t number, uint32_t& value) {
+    value = c.read_special(c, number);
+    return Flow::Next;
+  }
+  COSTAR_ALWAYS_INLINE Flow write_special(uint32_t number, unsigned, uint32_t value) {
+    done(c.write_mask(c, number, value, pc, left));
+    return Flow::Next;
+  }
+  COSTAR_ALWAYS_INLINE Flow change_masks(bool, bool, bool set) { return write_special(special::kPrimask, 0, set); }
+
   // The core has cut its budget short if it wants to go on after this
   // instruction, which may have more accesses to make.
   COSTAR_ALWAYS_INLINE bool done(Outcome outcome) {

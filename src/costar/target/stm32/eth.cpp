@@ -250,6 +250,11 @@ class Eth final : public Model {
            ((reg_(MACSR) & bit(3)) != 0 ? bit(28) : 0) | ((reg_(PTPTSSR) & bit(1)) != 0 ? bit(29) : 0);
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    const bool polled = reg == DMABMR || reg == DMASR || reg == DMAOMR || reg == MACMIIAR || reg == MACMIIDR;
+    return polled ? std::optional(kNever) : std::nullopt;
+  }
+
   uint32_t on_read(uint32_t reg) override {
     const uint32_t result = value(reg);
     if (reg == MACPMTCSR) {

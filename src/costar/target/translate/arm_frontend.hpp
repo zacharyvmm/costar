@@ -11,6 +11,7 @@ class ArmFrontend final : public Frontend {
 
   // `mode` is ITSTATE.
   Instruction decode(uint32_t address, std::span<const uint8_t> code, uint8_t mode) const override;
+  bool may_wait(uint32_t start, uint32_t jump, std::span<const uint8_t> code) const override;
   std::string register_name(size_t number) const override;
   uint32_t code_address(uint32_t word) const override;
   std::string prelude() const override;

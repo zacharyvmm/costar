@@ -132,6 +132,15 @@ uint32_t Model::read(uint32_t offset, unsigned width) {
   return part;
 }
 
+// A read that is warned of, or traced, does something each time.
+std::optional<Steady> Model::steady(uint32_t offset, unsigned width) const {
+  const uint32_t reg = offset & ~3u;
+  if (hz_ == 0 || !has(reg) || trace_registers_) return std::nullopt;
+  const std::optional<Time> until = steady_until(reg);
+  if (!until) return std::nullopt;
+  return Steady{steady_value(reg) >> 8 * (offset & 3) & lane_mask(width), *until};
+}
+
 void Model::write(uint32_t offset, uint32_t value, unsigned width) {
   if (!accessible(offset, "writes")) return;
   access_offset_ = offset;

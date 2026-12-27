@@ -13,6 +13,8 @@
 //   --hz N             its clock, there too and on cortex-m*
 //   --param KEY=N      a core parameter
 //   --memory NAME=N    the size of one of the board's memories
+//   --poke NAME=N      write N to the variable NAME before it runs, for
+//                      firmware that finds its work there
 //   --start-ns N       virtual time at power-on
 //   --for-ms N         stop after so much virtual time (10000)
 //   --instructions N   stop after so many instructions
@@ -28,6 +30,7 @@
 //   --trace FILE       write every run of instructions executed
 //   --translate MODE   off (default), auto or wait: run code translated to the
 //                      host's
+//   --no-skip          go round loops that only wait one turn at a time
 //   --hash             print a hash of the machine's whole state at the end
 //   --speed            print instructions per second on stderr
 //
@@ -71,12 +74,12 @@ struct Options {
   std::vector<Dump> dumps;
   uint64_t hz = 0;
   Params params;
-  std::map<std::string, uint32_t> memory_sizes;
+  std::map<std::string, uint32_t> memory_sizes, pokes;
   Time start = 0, end = milliseconds(10'000), slice = 0;
   std::optional<uint16_t> gdb_port;
   std::string coverage, trace;
   uint64_t instructions = UINT64_MAX;
-  bool registers = false, speed = false, hash = false;
+  bool registers = false, speed = false, hash = false, skip = true;
   translate::Mode translate = translate::Mode::Off;
 };
 
@@ -126,6 +129,13 @@ Options parse(int argc, char** argv) {
     else if (argument == "--registers") options.registers = true;
     else if (argument == "--speed") options.speed = true;
     else if (argument == "--hash") options.hash = true;
+    else if (argument == "--poke") {
+      const std::string text = value();
+      const size_t equals = text.find('=');
+      if (equals == std::string::npos) throw std::invalid_argument("--poke NAME=N");
+      options.pokes[text.substr(0, equals)] = static_cast<uint32_t>(std::stoul(text.substr(equals + 1), nullptr, 0));
+    }
+    else if (argument == "--no-skip") options.skip = false;
     else if (argument == "--translate") {
       const std::string mode = value();
       const auto known = translate::parse_mode(mode);
@@ -250,6 +260,13 @@ int run(const Options& options) {
   Outside& outside = options.gdb_port ? static_cast<Outside&>(history) : terminal;
   System system(board(options), load_elf(options.file), outside, options.start);
   system.use(translate::Translation::of(system.firmware(), options.file, system.core().translator(), options.translate));
+  system.core().skip_loops(options.skip);
+  for (const auto& [name, number] : options.pokes) {
+    const ElfImage::Symbol* const variable = system.firmware().find(name);
+    if (variable == nullptr || !system.bus().write(variable->address, 4, number)) {
+      throw std::runtime_error("no variable " + name + " to write");
+    }
+  }
   if (options.gdb_port) {
     history.start(system);
     GdbServer server(*options.gdb_port);
@@ -289,8 +306,9 @@ int run(const Options& options) {
   records.write();
   if (options.speed) {
     const double millions = static_cast<double>(system.core().cycles()) / 1e6;
-    std::fprintf(stderr, "%.1f M cycles, %.6f s virtual, %.4f s real, %.1f MIPS\n", millions,
-                 static_cast<double>(system.now()) / 1e9, took.count(), millions / took.count());
+    std::fprintf(stderr, "%.1f M cycles (%.1f M skipped), %.6f s virtual, %.4f s real, %.1f MIPS\n", millions,
+                 static_cast<double>(system.core().skipped()) / 1e6, static_cast<double>(system.now()) / 1e9, took.count(),
+                 millions / took.count());
   }
   if (options.registers) {
     const auto& names = system.core().registers();

@@ -31,6 +31,7 @@ class Nvmc final : public Model {
 
   void on_write(uint32_t reg, uint32_t value) override;
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t) const override { return ready() ? kNever : busy_until_; }
   bool ready() const { return chip_.now() >= busy_until_; }
   void on_reset() override { busy_until_ = 0; }
   void on_state(StateIo& io) override { io(busy_until_, partial_page_, partial_ms_); }

@@ -116,18 +116,29 @@ System::Stop System::run_awake(Time horizon) {
   return Stop::Stopped;
 }
 
-// Without translated code, a piece at a time while there may be some soon.
+// A piece at a time while there may be translated code soon, or more of it.
+// None of this can be seen in what the core does.
 void System::run_core(uint64_t budget) {
-  constexpr uint64_t kPiece = 10'000'000;
-  if (translation_ != nullptr) {
-    if (auto library = translation_->poll(0)) core_->use(std::move(library));
-    else if (translation_->pending()) budget = std::min(budget, kPiece);
+  if (translation_ == nullptr) return core_->run(budget);
+  const bool pending = translation_->pending();  // before the next line: there may be a last one
+  if (const unsigned made = translation_->made(); made != std::exchange(translations_, made)) {
+    core_->use(translation_->poll(0));
   }
-  const uint64_t before = core_->cycles();
-  core_->run(budget);
-  if (translation_ == nullptr) return;
-  translation_->poll(core_->cycles() - before);
-  if (!translation_->pending()) translation_ = nullptr;
+  if (!pending) {
+    translation_ = nullptr;
+    return core_->run(budget);
+  }
+
+  const bool samples = translation_->wants_samples();
+  const uint64_t piece = samples ? 9'973 : 200'000;  // a prime, so as not to be in step with a loop
+  if (until_report_ == 0 || until_report_ > piece) until_report_ = piece;
+  const auto executed = [&] { return core_->cycles() - core_->skipped(); };
+  const uint64_t before = executed();
+  core_->run(std::min(budget, until_report_));
+  until_report_ -= std::min(until_report_, executed() - before);
+  if (until_report_ != 0) return;
+  if (samples) translation_->sample(core_->pc());
+  translation_->poll(piece);
 }
 
 void System::run_deadlines() {
@@ -187,12 +198,24 @@ Peripheral* System::find(std::string_view name) {
 // ── Chip ──────────────────────────────────────────────────────────────
 
 void System::schedule(Peripheral& peripheral, Time at) {
-  const auto part = std::ranges::find_if(parts_, [&](const Part& p) { return p.peripheral.get() == &peripheral; });
-  if (part == parts_.end()) throw std::logic_error(peripheral.name() + ": schedule() before the board is built");
-  part->deadline = at;
-  const Time before = next_deadline_;
-  find_next_deadline();
-  if (next_deadline_ < before) core_->request_stop();  // its budget reaches past the new deadline
+  const Time before = std::exchange(part_of(peripheral).deadline, at);
+  if (at == before) return;
+  if (at < next_deadline_) {
+    next_deadline_ = at;
+    core_->request_stop();  // its budget reaches past the new deadline
+  } else if (before == next_deadline_) {
+    find_next_deadline();
+  }
+}
+
+System::Part& System::part_of(const Peripheral& peripheral) {
+  const auto is_it = [&](const Part& part) { return part.peripheral.get() == &peripheral; };
+  if (last_scheduled_ >= parts_.size() || !is_it(parts_[last_scheduled_])) {
+    const auto part = std::ranges::find_if(parts_, is_it);
+    if (part == parts_.end()) throw std::logic_error(peripheral.name() + ": schedule() before the board is built");
+    last_scheduled_ = static_cast<size_t>(part - parts_.begin());
+  }
+  return parts_[last_scheduled_];
 }
 
 bool System::dma_read(uint32_t address, std::span<uint8_t> to) {

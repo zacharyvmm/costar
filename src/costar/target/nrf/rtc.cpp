@@ -87,7 +87,15 @@ class Rtc final : public Model, private LfclkUser {
     return reg == EVTENSET || reg == EVTENCLR ? reg_(EVTEN) : reg_(reg);
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == COUNTER && counting() ? time_of(passed() + 1) : kNever;
+  }
+
   void on_write(uint32_t reg, uint32_t value) override {
+    if (reg >= CC) {
+      reg_(reg) = value & kMask;
+      return plan(1u << (reg - CC) / 4);
+    }
     switch (reg) {
       case COUNTER: return;
       case EVTENSET: reg_(EVTEN) |= value; break;
@@ -95,13 +103,17 @@ class Rtc final : public Model, private LfclkUser {
       case PRESCALER:
         if (running_) return warn_once(reg | 1, "PRESCALER is written while the RTC runs: ignored");
         reg_(PRESCALER) = value & 0xFFF;
-        break;
-      default: reg_(reg) = reg >= CC ? value & kMask : value;
+        return plan();
+      default: reg_(reg) = value;
     }
-    plan();
+    on_control();  // EVTEN
   }
 
-  void on_control() override { plan(); }
+  void on_control() override {
+    unsigned changed = 0;
+    for (unsigned slot = 0; slot < due_.size(); ++slot) changed |= unsigned{is_generated(event_of(slot)) != is_planned(slot)} << slot;
+    if (changed != 0) plan(changed);
+  }
 
   // ── Events ──────────────────────────────────────────────────────────
 
@@ -110,30 +122,39 @@ class Rtc final : public Model, private LfclkUser {
 
   // Slots of due_: the compare channels, then these.
   static constexpr unsigned kTickSlot = kChannels, kOverflowSlot = kChannels + 1;
+  static constexpr unsigned kAllSlots = (1u << (kChannels + 2)) - 1;
+  bool is_planned(unsigned slot) const { return (planned_ >> slot & 1) != 0; }
   static constexpr uint32_t event_of(unsigned slot) {
     return slot == kTickSlot ? TICK : slot == kOverflowSlot ? OVRFLW : COMPARE + 4 * slot;
   }
 
   // What is already due stays due: PPI can get here in the same cycle, before
   // on_time() does.
-  void plan() {
+  void plan(unsigned slots = kAllSlots) {
     const auto before = due_;
-    due_.fill(kNever);
-    if (counting()) {
+    const auto wanted = [&](unsigned slot) { return (slots >> slot & 1) != 0 && is_generated(event_of(slot)); };
+    for (unsigned slot = 0; slot < due_.size(); ++slot) {
+      if ((slots >> slot & 1) == 0) continue;  // when the others are due is as it was
+      due_[slot] = kNever;
+      const uint32_t bit = 1u << slot;
+      planned_ = is_generated(event_of(slot)) ? planned_ | bit : planned_ & ~bit;
+    }
+    if (counting() && (planned_ & slots) != 0) {
       const uint64_t now = passed();
-      const uint32_t count = counter();
+      const uint32_t count = static_cast<uint32_t>(at_start_ + now) & kMask;
       const auto when = [&](uint32_t value) {
         const uint32_t distance = (value - count) & kMask;
         return time_of(now + (distance == 0 ? uint64_t{kMask} + 1 : distance));
       };
       for (unsigned n = 0; n < channels_; ++n) {
-        if (is_generated(COMPARE + 4 * n)) due_[n] = when(reg_(CC + 4 * n));
+        if (wanted(n)) due_[n] = when(reg_(CC + 4 * n));
       }
-      if (is_generated(TICK)) due_[kTickSlot] = time_of(now + 1);
-      if (is_generated(OVRFLW)) due_[kOverflowSlot] = when(0);
+      if (wanted(kTickSlot)) due_[kTickSlot] = time_of(now + 1);
+      if (wanted(kOverflowSlot)) due_[kOverflowSlot] = when(0);
     }
+    const Time now = chip_.now();
     for (unsigned slot = 0; slot < due_.size(); ++slot) {
-      if (before[slot] <= chip_.now()) due_[slot] = before[slot];
+      if (before[slot] <= now) due_[slot] = before[slot];
     }
     chip_.schedule(*this, *std::ranges::min_element(due_));
   }
@@ -153,9 +174,15 @@ class Rtc final : public Model, private LfclkUser {
     at_start_ = 0;
     first_tick_ = 0;
     due_.fill(kNever);
+    planned_ = 0;
   }
 
-  void on_state(StateIo& io) override { io(running_, at_start_, first_tick_, due_); }
+  void on_state(StateIo& io) override {
+    io(running_, at_start_, first_tick_, due_);
+    if (!io.restoring()) return;
+    planned_ = 0;
+    for (unsigned slot = 0; slot < due_.size(); ++slot) planned_ |= unsigned{is_generated(event_of(slot))} << slot;
+  }
 
   const unsigned channels_;
   Clock* clock_ = nullptr;
@@ -163,6 +190,7 @@ class Rtc final : public Model, private LfclkUser {
   uint32_t at_start_ = 0;    // the counter at first_tick_
   uint64_t first_tick_ = 0;  // of the 32.768 kHz clock, from which it counts
   std::array<Time, kChannels + 2> due_{};
+  uint32_t planned_ = 0;  // the slots whose events were generated at the last plan()
 };
 
 }  // namespace

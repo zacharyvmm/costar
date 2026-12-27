@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include "costar/time.hpp"
+
 namespace costar::target::riscv {
 
 // How the parts of a RISC-V chip reach each other.  Every interrupt goes
@@ -30,6 +32,7 @@ class InterruptController {
 class Timer {
  public:
   virtual uint64_t time() const = 0;
+  virtual Time next_tick() const = 0;  // when time() changes
 
  protected:
   ~Timer() = default;

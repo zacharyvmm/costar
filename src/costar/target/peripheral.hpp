@@ -23,6 +23,9 @@ class Chip {
  public:
   // The time of the instruction (or event) being handled.
   virtual Time now() const = 0;
+  // The core's cycles from now to the first whose time is `at` or later; 0:
+  // this chip can't tell.
+  virtual uint64_t cycles_until(Time at) const { return (void)at, 0; }
 
   // Drive an interrupt line of the core's interrupt controller.  Lines are
   // levels: a peripheral keeps its line high while its condition holds, and
@@ -73,6 +76,12 @@ class Chip {
   ~Chip() = default;
 };
 
+// What a register reads as until a time, if nothing happens before.
+struct Steady {
+  uint32_t value;
+  Time until = kNever;
+};
+
 // A register-level model of one peripheral, seen by the core as a range of
 // addresses.  Interrupts, DMA, time and the outside go through its Chip.
 class Peripheral {
@@ -90,6 +99,15 @@ class Peripheral {
   // What read() would return, without its side effects, for debuggers and
   // tests (nullopt: can't tell).
   virtual std::optional<uint32_t> peek(uint32_t offset, unsigned width) const {
+    (void)offset, (void)width;
+    return std::nullopt;
+  }
+
+  // What read() returns now and at any later time before `until`, if by then
+  // nothing is written, nothing arrives and no deadline comes; and reading once
+  // is as good as reading many times: only the last counts.  Then loops that
+  // wait for a change are skipped (see loops.hpp).  nullopt: can't tell.
+  virtual std::optional<Steady> steady(uint32_t offset, unsigned width) const {
     (void)offset, (void)width;
     return std::nullopt;
   }

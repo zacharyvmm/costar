@@ -247,6 +247,11 @@ class Rtc final : public Model, public PinListener {
     }
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    if (reg != ISR) return std::nullopt;
+    return chip_.now() < ready_at_ ? ready_at_ : kNever;
+  }
+
   // Reading the time (or sub-seconds) holds all three until the date is read.
   uint32_t on_read(uint32_t reg) override {
     if ((reg_(CR) & kBypassShadow) == 0) {

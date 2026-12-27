@@ -76,6 +76,10 @@ class Uart final : public Model {
     return reg_(reg);
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == RXD ? std::nullopt : std::optional(kNever);  // reading RXD takes a byte
+  }
+
   uint32_t on_read(uint32_t reg) override {
     if (reg != RXD || dma() || fifo_.empty()) return value(reg);
     last_read_ = fifo_.front();

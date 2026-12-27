@@ -96,6 +96,8 @@ class Usart final : public Model {
 
   uint32_t value(uint32_t reg) const override { return reg == DR ? received_ : reg_(reg); }
 
+  std::optional<Time> steady_until(uint32_t reg) const override { return reg == DR ? std::nullopt : std::optional(kNever); }
+
   uint32_t on_read(uint32_t reg) override {
     if (reg == SR) {
       status_read_ = reg_(SR);

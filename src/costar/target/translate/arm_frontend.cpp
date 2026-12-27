@@ -6,6 +6,8 @@
 #include <format>
 #include <string_view>
 
+#include "costar/target/arm/follower.hpp"
+
 namespace costar::target::translate {
 
 namespace {
@@ -57,13 +59,13 @@ Kind kind_of(Op op) {
     case CmpImm: case CmnImm: case CmpReg: case CmnReg: return Kind::Compare;
     case MovTop: case Pkhbt: case Pkhtb: case Bfi: case Sbfx: case Ubfx: case Clz: case Rbit: case Rev: case Rev16:
     case Revsh: case Sxtb: case Sxth: case Uxtb: case Uxth: case Sxtb16: case Uxtb16: case Sel: case Parallel:
-    case Usad8: case Mls: case Smmla: case Smmls: case Sdiv: case Udiv: return Kind::Plain;
+    case Usad8: case Mls: case Smmla: case Smmls: case Sdiv: case Udiv: case Mrs: return Kind::Plain;
     case Umull: case Smull: case Umlal: case Smlal: case Umaal: case SmlalHalf: case Smlald: case Smlsld: return Kind::Pair;
     case Ssat: case Usat: case Ssat16: case Usat16: case Qadd: case Qsub: case Qdadd: case Qdsub:
     case SmlaHalf: case SmlaWide: case Smlad: case Smlsd: return Kind::Saturate;
     case Mla: return Kind::Multiply;
     case LdrImm: case LdrbImm: case LdrhImm: case LdrsbImm: case LdrshImm:
-    case LdrReg: case LdrbReg: case LdrhReg: case LdrsbReg: case LdrshReg: return Kind::Load;
+    case LdrReg: case LdrbReg: case LdrhReg: case LdrsbReg: case LdrshReg: case Ldrex: return Kind::Load;
     case Ldrd: return Kind::LoadPair;
     case Ldm: return Kind::LoadBlock;
     case StrImm: case StrbImm: case StrhImm: case StrReg: case StrbReg: case StrhReg: case Strd: return Kind::Store;
@@ -75,10 +77,17 @@ Kind kind_of(Op op) {
   }
 }
 
-// Whether the core has to execute it, with its own state.
-bool in_core(Op op) {
-  using enum Op;
-  return op == Mrs || op == Msr || op == Cps || op == Ldrex || op == Strex || op == Clrex;
+// Whether the core has to execute it, with its own state: it may change more
+// than what masks interrupts, or need registers that translated code keeps.
+bool in_core(const Insn& i, const arm::Isa& isa) {
+  using namespace arm::special;
+  const bool masks = i.imm == kPrimask || (isa.mainline && (i.imm == kBasepri || i.imm == kBasepriMax));
+  switch (i.op) {
+    case Op::Mrs: return !masks && i.imm != kIpsr && i.imm != kControl;
+    case Op::Msr: return !masks;
+    case Op::Cps: return i.imm != 2;  // PRIMASK only
+    default: return false;
+  }
 }
 // Whether it is left to the interpreter.
 bool interpreted(Op op) {
@@ -223,6 +232,7 @@ void follow(const Insn& i, Instruction& out) {
       break;
     default:
       if (i.op == Op::It) out.writes.set(kIt);
+      if (i.op == Op::Strex) add_core(out.writes, i.ra);
       break;
   }
   if (keeps_carry(i)) out.writes.reset(kC);
@@ -275,6 +285,7 @@ bool can_stop(const Insn& i, bool stack_limits) {
     default: break;
   }
   if (i.op == Op::Sdiv || i.op == Op::Udiv || i.op == Op::Bx || i.op == Op::Blx || i.op == Op::TableBranch) return true;
+  if (i.op == Op::Msr || i.op == Op::Cps || i.op == Op::Strex) return true;
   return stack_limits && i.rd == kSp;
 }
 
@@ -331,11 +342,11 @@ Instruction ArmFrontend::decode(uint32_t address, std::span<const uint8_t> code,
   out.target = i.imm;
 
   const bool for_ever = i.op == Op::B && i.cond == arm::kAlways && i.imm == address;  // the interpreter skips the time
-  if (interpreted(i.op) || for_ever || (in_core(i.op) && mode != 0)) {
+  if (interpreted(i.op) || for_ever || (in_core(i, isa_) && mode != 0)) {
     out.flow = Flow::Interpret;
     return out;
   }
-  if (in_core(i.op)) {
+  if (in_core(i, isa_)) {
     out.flow = Flow::InCore;
     return out;
   }
@@ -367,6 +378,10 @@ Instruction ArmFrontend::decode(uint32_t address, std::span<const uint8_t> code,
     out.code = std::format("in_block(s, {}, {}, {})", out.code, mode, out.next_mode);
   }
   return out;
+}
+
+bool ArmFrontend::may_wait(uint32_t start, uint32_t jump, std::span<const uint8_t> code) const {
+  return arm::may_wait(isa_, start, jump, code.data());
 }
 
 std::string ArmFrontend::register_name(size_t number) const {

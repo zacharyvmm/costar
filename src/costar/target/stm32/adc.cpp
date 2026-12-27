@@ -163,6 +163,8 @@ class Adc final : public Model, public TriggerListener {
 
   // ── Registers ───────────────────────────────────────────────────────
 
+  std::optional<Time> steady_until(uint32_t reg) const override { return reg == DR ? std::nullopt : std::optional(kNever); }
+
   uint32_t on_read(uint32_t reg) override {
     const uint32_t result = reg_(reg);
     if (reg == DR) {

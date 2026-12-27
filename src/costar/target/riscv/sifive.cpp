@@ -81,6 +81,8 @@ class Prci final : public WordPeripheral {
     }
   }
 
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
+
   void write_word(uint32_t offset, uint32_t value) override {
     switch (offset) {
       case 0x00: ring_ = value & (kEnabled | 0x1F'003F); break;
@@ -174,6 +176,8 @@ class SifiveGpio final : public WordPeripheral {
     if (offset % 4 != 0 || reg >= kRegisters) return std::nullopt;
     return reg == kInputValue ? levels_ & registers_[kInputEnable] : registers_[reg];
   }
+
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
 
   void write_word(uint32_t offset, uint32_t value) override {
     const uint32_t reg = offset / 4;
@@ -335,6 +339,13 @@ class SifiveAon final : public WordPeripheral {
     if (offset == kPmuKey) return unlocked_;
     if (offset < kEnd && offset % 4 == 0) return other_[(offset - kFirstOther) / 4];
     return std::nullopt;
+  }
+
+  std::optional<Time> steady_until(uint32_t offset) const override {
+    const Channel& channel = offset < kClock ? watchdog_ : clock_;
+    const uint32_t reg = offset % kClock;
+    const bool counts = offset < kFirstOther && (reg == kCount || reg == kCountHigh || reg == kScaled);
+    return counts ? channel.counter.reaches(channel.counter.count(chip_.now()) + 1) : kNever;
   }
 
   void write_word(uint32_t offset, uint32_t value) override {

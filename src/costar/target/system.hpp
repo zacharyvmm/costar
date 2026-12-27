@@ -75,7 +75,10 @@ class System final : private Chip {
 
   // Go on with translated code once there is some.  It changes nothing but the
   // speed.  nullptr: keep to the interpreter.
-  void use(std::shared_ptr<translate::Translation> translation) { translation_ = std::move(translation); }
+  void use(std::shared_ptr<translate::Translation> translation) {
+    translation_ = std::move(translation);
+    translations_ = 0;
+  }
 
   // ── Parts ───────────────────────────────────────────────────────────
   Core& core() { return *core_; }
@@ -96,6 +99,7 @@ class System final : private Chip {
   };
 
   // Chip, for the peripherals and the core.
+  uint64_t cycles_until(Time at) const override;
   void set_irq(unsigned line, bool level) override { core_->set_irq(line, level); }
   void schedule(Peripheral& peripheral, Time at) override;
   bool dma_read(uint32_t address, std::span<uint8_t> to) override;
@@ -116,7 +120,7 @@ class System final : private Chip {
   void run_deadlines();
   void find_next_deadline();
   Time time_at(uint64_t cycles) const;
-  uint64_t cycles_until(Time at) const;  // rounded up: the first cycle not before `at`
+  Part& part_of(const Peripheral& peripheral);
   void rebase();
   Peripheral& owner_of(std::string_view device) const;
   void state(StateIo& io);
@@ -127,7 +131,9 @@ class System final : private Chip {
   Bus bus_;
   std::vector<Part> parts_;  // in board order
   std::unique_ptr<Core> core_;
-  std::shared_ptr<translate::Translation> translation_;  // until the core has it
+  std::shared_ptr<translate::Translation> translation_;  // until the core has all of it
+  unsigned translations_ = 0;   // of Translation::made(), that the core has had
+  uint64_t until_report_ = 0;   // to it: instructions
 
   // Cycle `base_cycles_` starts at `base_time_`, and cycles take 1/hz_ s.
   uint64_t hz_;
@@ -136,6 +142,7 @@ class System final : private Chip {
   uint64_t cycles_before_reset_ = 0;
   uint64_t pause_at_ = kNoPause;  // in cycles()
   Time next_deadline_ = kNever;
+  size_t last_scheduled_ = 0;  // in parts_: most often it is the next one, too
   bool sent_ = false;
   bool reset_requested_ = false;
   std::optional<int> status_;

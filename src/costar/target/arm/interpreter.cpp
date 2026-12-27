@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "costar/target/arm/cortex_m.hpp"
+#include "costar/target/arm/follower.hpp"
 #include "costar/target/translate/arm_frontend.hpp"
 
 namespace costar::target::arm {
@@ -93,6 +94,7 @@ enum Handler : uint16_t {
   kInBlock,     // in an IT block: `inner` executes it if its condition holds
   kSelfBranch,  // to itself: only an interrupt gets out
   kStartBlock,  // IT
+  kWaiting,     // a branch back in a loop that may only wait; `inner` is the plain one
   kTranslated,  // enter translated code; `inner` executes the instruction if that can't run
   kFirstOp,     // one for each Op
   kLastOp = kFirstOp + kOpCount - 1,
@@ -166,7 +168,7 @@ CortexM::Raised CortexM::check_fetch(uint32_t address, uint32_t& first, uint32_t
 
 // The decoded code at `pc`.
 CortexM::Location CortexM::locate(uint32_t pc, bool alone) {
-  if (views_stale_) context_changed();
+  if (views_stale_ || rules_stale_) context_changed();
   DirectCode& known = view_->code[(pc >> Bus::kPageBits) % kCodeEntries];
   alone |= alone_at_ == pc;
   alone_at_ = 1;
@@ -238,12 +240,21 @@ bool CortexM::decode_at(CodePage& page) {
   Insn& insn = page.insns[index];
   insn = decode(isa_, pc, halfword, second, static_cast<uint8_t>(s.it));
   choose_handler(insn, pc);
-  if (tier_ && insn.it == 0 && tier_->enters(pc)) {
+  const bool translated = tier_ && insn.it == 0 && tier_->enters(pc);
+  if (translated || (skips_loops_ && closes_waiting_loop(page, insn, pc))) {
     insn.inner = insn.handler;
-    insn.handler = kTranslated;
+    insn.handler = translated ? kTranslated : kWaiting;
   }
   if (!breakpoints_.empty() && breakpoints_.contains(pc)) insn.handler = kBreakpoint;
   return true;
+}
+
+// Whether `insn` branches back a little, over instructions that only count or wait.
+bool CortexM::closes_waiting_loop(const CodePage& page, const Insn& insn, uint32_t pc) const {
+  constexpr uint32_t kLongest = 64;  // bytes
+  const bool goes_back = insn.op == Op::B && insn.it == 0 && insn.imm < pc && pc - insn.imm <= kLongest;
+  if (!goes_back || insn.imm < page.address) return false;
+  return may_wait(isa_, insn.imm, pc, page.host + (insn.imm - page.address));
 }
 
 // ── Pages of decoded code ─────────────────────────────────────────────
@@ -266,13 +277,13 @@ CortexM::CodePage& CortexM::code_page(uint32_t address, const uint8_t* host) {
   if (bus_.direct_write(address, 1) == nullptr) return *page;
   if (tier_) {
     tier_->hold(host);
-    for (View& view : views_) view.windows_known = false;
+    for (const auto& view : views_) view->windows_known = false;
     tier_stale_ = true;
   }
   // From now on stores to it have to be noticed.
-  for (View& view : views_) {
-    for (unsigned n = 0; n < kDirectEntries && view.valid; ++n) {
-      DirectAccess& entry = view.write[n];
+  for (const auto& view : views_) {
+    for (unsigned n = 0; n < kDirectEntries && view->valid; ++n) {
+      DirectAccess& entry = view->write[n];
       if (page_of(entry.start) + entry.offset == reinterpret_cast<uintptr_t>(host)) entry = no_access(n);
     }
   }
@@ -281,6 +292,7 @@ CortexM::CodePage& CortexM::code_page(uint32_t address, const uint8_t* host) {
 
 // Make `page` show the memory at `host` (nullptr: none).
 void CortexM::attach(CodePage& page, const uint8_t* host) {
+  ++code_version_;
   if (page.host != nullptr) {
     std::vector<CodePage*>& others = pages_by_host_[page.host];
     std::erase(others, &page);
@@ -324,6 +336,7 @@ void CortexM::memory_changed(uint32_t address, uint32_t size) {
 
 // The bytes [from, to] of a page changed.
 void CortexM::forget_code(CodePage& page, uint32_t from, uint32_t to) {
+  ++code_version_;
   const uint32_t first = from / 2, last = to / 2;
   for (uint32_t n = first == 0 ? 0 : first - 1; n <= last; ++n) page.insns[n].handler = kDecode;
   if (first != 0) return;
@@ -368,8 +381,9 @@ struct Interpreter {
   COSTAR_ALWAYS_INLINE bool load(uint32_t address, uint32_t& value, unsigned flags) {
     const CortexM::DirectAccess& known = view->read[(address >> Bus::kPageBits) % CortexM::kDirectEntries];
     if (direct<size>(known, address, flags)) [[likely]] {
-      value = 0;
-      std::memcpy(&value, reinterpret_cast<const void*>(known.offset + address), size);
+      uint32_t loaded = 0;  // not memcpy() to `value`: see Ldm in ops.hpp
+      std::memcpy(&loaded, reinterpret_cast<const void*>(known.offset + address), size);
+      value = loaded;
       return true;
     }
     const uint64_t result = slow([=](CortexM& to) { return load_elsewhere(to, address, size, flags); });
@@ -389,6 +403,21 @@ struct Interpreter {
       return true;
     }
     return slow([=](CortexM& to) { return to.store_slow(address, size, flags, value); });
+  }
+
+  // The host's address of `words` words, if they are all in one page that may
+  // be accessed directly.
+  COSTAR_ALWAYS_INLINE static uint8_t* block(const auto& pages, uint32_t address, uint32_t words) {
+    const CortexM::DirectAccess& known = pages[(address >> Bus::kPageBits) % CortexM::kDirectEntries];
+    const uint32_t offset = address - known.start, last = 4 * (words - 1);  // too large for no words
+    const bool is_direct = last <= known.limit && offset <= known.limit - last && address % 4 == 0;
+    return is_direct ? reinterpret_cast<uint8_t*>(known.offset + address) : nullptr;
+  }
+  COSTAR_ALWAYS_INLINE const uint8_t* block_to_load(uint32_t address, uint32_t words) const {
+    return block(view->read, address, words);
+  }
+  COSTAR_ALWAYS_INLINE uint8_t* block_to_store(uint32_t address, uint32_t words) const {
+    return block(view->write, address, words);
   }
 
   bool load_exclusive(uint32_t address, unsigned size, uint32_t& value) {
@@ -475,7 +504,7 @@ struct Interpreter {
 // something needs the run loop.
 void CortexM::interpret(CodePage& first_page) {
   static const void* const kLabels[] = {
-      &&decode, &&page_end, &&breakpoint, &&in_block, &&self_branch, &&start_block, &&translated,
+      &&decode, &&page_end, &&breakpoint, &&in_block, &&self_branch, &&start_block, &&waiting, &&translated,
 #define X(name) &&op_##name,
       COSTAR_ARM_OPS(X)
 #undef X
@@ -569,6 +598,18 @@ start_block: {  // IT: what follows has to have been decoded as part of it
   COSTAR_ADVANCE(2);
 }
 
+waiting: {
+  if (!passed(c.s, c.insn->cond)) COSTAR_ADVANCE(c.insn->length);
+  const uint32_t at = c.pc();
+  c.s.r[15] = c.insn->imm;
+  if (--c.left == 0) goto time_is_up_at_branch;
+  left_ = c.left;
+  if (met_loop(at)) return;
+  if (met_loops_.is_hopeless(at)) const_cast<Insn*>(c.insn)->handler = c.insn->inner;
+  c.insn = &c.page->insns[(c.s.r[15] - c.page->address) >> 1];
+  COSTAR_DISPATCH();
+}
+
 translated: {
   const Ran ran = c.slow([](CortexM& to) { return to.run_translated(); });
   if (ran == Ran::Stopped) return;
@@ -635,6 +676,9 @@ void CortexM::use(std::shared_ptr<const translate::Library> library) {
   context.store = &CortexM::store_for_tier;
   context.load_block = &CortexM::load_block_for_tier;
   context.store_block = &CortexM::store_block_for_tier;
+  context.read_special = &CortexM::read_special_for_tier;
+  context.write_mask = &CortexM::write_mask_for_tier;
+  context.exclusive = &exclusive_;
   context.execute = &CortexM::execute_for_tier;
   for (const uint32_t address : breakpoints_) tier_->set_breakpoint(address, true);
   for (const auto& [address, page] : pages_) {
@@ -716,6 +760,12 @@ CortexM::Ran CortexM::run_translated() {
     return Ran::Stopped;
   }
   left_ = out.left;
+  if ((out.where & translate::kWaits) != 0) {
+    met_long_loop(tier_->context());
+    if (waiting_ == nullptr) return Ran::Some;
+    slice_end_ -= std::exchange(left_, 0);
+    return Ran::Stopped;
+  }
   if (out.left != left) return Ran::Some;
   if (!tier_->enters(pc)) {
     Insn& insn = view_->code[(pc >> Bus::kPageBits) % kCodeEntries].page->insns[pc % CodePage::kSize / 2];
@@ -800,6 +850,21 @@ translate::Outcome CortexM::store_block_for_tier(translate::Context& context, ui
   return core.outcome(done, left);
 }
 
+uint32_t CortexM::read_special_for_tier(translate::Context& context, uint32_t number) {
+  uint32_t value = 0;
+  core_of(context).read_special(number, value);
+  return value;
+}
+
+translate::Outcome CortexM::write_mask_for_tier(translate::Context& context, uint32_t number, uint32_t value,
+                                                uint32_t pc, uint64_t left) {
+  CortexM& core = core_of(context);
+  core.left_ = left;
+  core.s.r[15] = pc;
+  core.write_special(number, 0, value);
+  return core.outcome(true, left);
+}
+
 // One of the instructions that need the core's own state.
 translate::Exit CortexM::execute_for_tier(translate::Context& context, uint32_t pc, uint64_t left) {
   CortexM& core = core_of(context);
@@ -820,9 +885,6 @@ translate::Exit CortexM::execute_for_tier(translate::Context& context, uint32_t 
     COSTAR_ARM_EXECUTE(Mrs)
     COSTAR_ARM_EXECUTE(Msr)
     COSTAR_ARM_EXECUTE(Cps)
-    COSTAR_ARM_EXECUTE(Ldrex)
-    COSTAR_ARM_EXECUTE(Strex)
-    COSTAR_ARM_EXECUTE(Clrex)
 #undef COSTAR_ARM_EXECUTE
     default: return {pc, left};
   }

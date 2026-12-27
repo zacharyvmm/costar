@@ -55,6 +55,11 @@ void CodeCache::written(const uint8_t* memory, uint32_t offset, uint32_t size) {
   }
 }
 
+bool CodeCache::is_other_at(uint32_t address, const uint8_t* memory) const {
+  const auto it = pages_.find(address);
+  return it != pages_.end() && it->second->memory != nullptr && it->second->memory != memory;
+}
+
 void CodeCache::remapped(uint32_t address, const uint8_t* memory) {
   const auto it = pages_.find(address);
   if (it == pages_.end()) return;

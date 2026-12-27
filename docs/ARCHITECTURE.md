@@ -1587,6 +1587,7 @@ src/costar/                         the engine (namespace costar)
   debug.*     costar_debug_worlds and breaks, for debuggers
   target/     binaries built for a microcontroller, on a simulated chip (§15)
     system.*, bus.*, elf.*, board.hpp, core.hpp, peripheral.hpp, catalog.cpp
+    loops.*        going round loops that wait many times at once
     target_cpu.*   a System as a Cpu
     board_file.*   TOML board file → BoardSpec (§16)
     arm/      the Cortex-M cores, and the Stellaris UART
@@ -2223,10 +2224,13 @@ and IDAU, priority bits, interrupt lines, bit-banding.
   plain `State`. The interpreter calls them; code generated from an ELF can
   call the same ones, and the top of `ops.hpp` says how.
 - **Speed.** Code is decoded once a page. Loads, stores and fetches go straight
-  to host memory while a page is known to be accessible in the current mode;
-  changing the MPU or SAU forgets that. Stores to decoded code, DMA and
-  remapping make it decode again. A breakpoint is checked only where one was
-  set.
+  to host memory while a page is known to be accessible in the current mode, and
+  so do exclusive accesses and the frames of exceptions. For devices the core
+  remembers that they may be accessed. All of that belongs to the MPU's settings:
+  an RTOS changes them with each thread switch, and finds what was known when it
+  comes back to them. Changing the SAU forgets everything. Stores to decoded
+  code, DMA and remapping make it decode again. A breakpoint is checked only
+  where one was set.
 - **SysTick is computed, not counted.** Its value is worked out when read, and
   the core stops at the cycle it reaches 0.
 - **Exceptions** follow the Armv8-M pseudocode with v6-M's and v7-M's
@@ -2246,6 +2250,36 @@ and IDAU, priority bits, interrupt lines, bit-banding.
   runs in deep sleep. Peripherals can't see whether an access was Secure.
 - **Consoles.** Semihosting (console, clock, exit; no host files) and ITM's
   stimulus ports.
+
+### Loops that wait
+
+Most firmware spends most of its time in loops that do nothing but wait: for a flag
+in a status register, for a timer's count, or until a register has counted down.
+Both cores go round them many times at once (`target/loops.*`, and `loops.cpp` and
+`follower.cpp` of each core). It changes speed only: cycles, registers, memory,
+interrupts, traces and snapshots are those of executing every turn.
+
+- **Noticing.** A core looks closer when the same instruction loads from a device
+  three times within 10,000 cycles, or when a short loop whose instructions only
+  count or wait jumps back. Translated code counts the turns of the latter.
+- **Recording.** It executes one turn an instruction at a time. `Follower` tells
+  `LoopRecorder` what each does. Every value is a sum of what registers, memory and
+  devices held when the turn began, so at its end it is known what grows from turn to
+  turn, by how much, and which comparisons decided where it went. Calls, the stack,
+  counters in memory and masked interrupts are followed as well. An instruction that
+  uses a value in another way, such as a shift, makes the loop one that is only the
+  same while that value is.
+- **Skipping.** `Loop::skip()` works out for how many turns all of that stays so, up
+  to the next interrupt, deadline or horizon. It adds what they would have counted
+  and lets their cycles pass. The last of them is executed, which leaves flags and
+  temporary registers as they should be.
+- **Devices.** `Peripheral::steady()` says what a register reads as until when, if
+  nothing happens before and if reading it has no effect. A model that doesn't say
+  so is asked every time, so a loop on its registers is executed as it is. The
+  core's own counters (`CYCCNT`, SysTick, `mcycle`, `time`) are understood too.
+- **Not** with an observer or a watchpoint, and not in loops that use floating
+  point, `SVC` or `WFI`. Those that can't be skipped are tried ever more rarely.
+  `Core::skip_loops(false)` turns it off, for tests.
 
 ### Translated code
 
@@ -2269,7 +2303,7 @@ ELF ─Frontend::decode→ blocks ─program.cpp→ C++ ─Compiler→ library.s
   after every call it checks that they suffice up to the next such place;
   otherwise it returns, and the interpreter does the rest. After a load or store
   that reached a peripheral it returns if the core has to look at something, such
-  as an interrupt.
+  as an interrupt. The same goes for instructions that mask interrupts on Arm.
 - **The interpreter stays in charge.** It enters a function where one begins,
   and executes whatever isn't translated: code without a function symbol or that
   is copied to RAM, exception returns, `WFI`, and code whose bytes aren't those
@@ -2293,7 +2327,7 @@ ELF ─Frontend::decode→ blocks ─program.cpp→ C++ ─Compiler→ library.s
 
 | `translate` | |
 |---|---|
-| `"auto"` | The default in scenarios: use the cache, else interpret, and compile in the background once the firmware has run 100 million instructions. |
+| `"auto"` | The default in scenarios: use the cache, else interpret, and compile in the background: after 20 million instructions the functions that most of them were in, and after 100 million everything. |
 | `"wait"` | Compile first, then run. |
 | `"off"` | Interpret. |
 
@@ -2302,6 +2336,11 @@ It is a machine's key in a scenario, and `--translate` of `costar run` and
 fills the cache without running anything, for CI; it fails if some firmware
 can't be translated. Without a compiler, or without symbols in the ELF file, the
 interpreter goes on, and costar says so once on stderr.
+
+To know which functions those are, `System` notes where the program is every
+10,000 instructions. They are a library of their own, in the cache as well: the
+next run begins with it if there is none with everything. What it calls that isn't
+in it is interpreted.
 
 The cache is `~/.cache/costar` (`XDG_CACHE_HOME`; `%LOCALAPPDATA%` on Windows).
 An entry's key is a digest of the firmware, the core's configuration, the
@@ -2381,7 +2420,9 @@ defaults say that it can't; GDB then falls back to stepping for watchpoints.
 
 `costar_target_tests` needs no tools and no firmware. It replays a committed
 program of random instructions with the state that QEMU ended in, and compares
-translated code with the interpreter on them if there is a C++ compiler. The other
+translated code with the interpreter on them if there is a C++ compiler.
+`loops_test.cpp` runs random programs that wait with and without skipping, and holds
+every board's models to what `steady()` says after random writes. The other
 tests are registered in CTest, with the label `riscv` or `arm`, if CMake finds
 their tools:
 

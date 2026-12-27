@@ -167,6 +167,12 @@ std::optional<uint32_t> Bus::peek(uint32_t address, unsigned width) const {
   return io->peripheral->peek(address - io->base, width);
 }
 
+std::optional<Steady> Bus::steady(uint32_t address, unsigned width) const {
+  const Range* io = range(address);
+  if (io == nullptr || address % width != 0 || direct_read(address, 1) != nullptr) return std::nullopt;
+  return io->peripheral->steady(address - io->base, width);
+}
+
 void Bus::state(StateIo& io) {
   for (const auto& memory : memories_) io.raw(memory->bytes.data(), memory->bytes.size());
   std::vector<Alias> aliases = aliases_;

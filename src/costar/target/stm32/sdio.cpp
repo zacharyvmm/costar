@@ -113,6 +113,8 @@ class Sdio final : public Model {
     return status;
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override { return reg >= FIFO ? std::nullopt : std::optional(kNever); }
+
   uint32_t on_read(uint32_t reg) override {
     const uint32_t result = value(reg);
     if (reg >= FIFO && receiving() && !fifo_.empty()) {

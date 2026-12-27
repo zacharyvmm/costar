@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "costar/target/params.hpp"
+#include "costar/target/riscv/follower.hpp"
 #include "costar/target/translate/riscv_frontend.hpp"
 
 namespace costar::target::riscv {
@@ -23,6 +24,13 @@ uint16_t halfword_at(const uint8_t* memory) {
   uint16_t value;
   std::memcpy(&value, memory, sizeof value);
   return value;
+}
+
+// The branch that a slot with kWaitingHere is, whose `rm` says which.
+Insn plain_branch(const Insn& slot) {
+  Insn branch = slot;
+  branch.op = static_cast<Op>(slot.rm);
+  return branch;
 }
 
 }  // namespace
@@ -81,6 +89,7 @@ void Hart::reset(uint32_t entry) {
   state_.pc = entry;
   state_.mstatus = isa_.user ? 0 : mstatus::kMpp;
   asleep_ = false;
+  forget_loops();
   not_retired_ = cycles_ = 0;
   // The lines themselves are the other parts' business.
   mie_ = mtvec_ = mscratch_ = mepc_ = mcause_ = mtval_ = mcounteren_ = menvcfg_ = 0;
@@ -106,13 +115,23 @@ void Hart::run(uint64_t budget) {
   watch_hit_.reset();
   while (cycles_ < limit_ && !asleep_ && !stop_requested_ && !at_breakpoint_) {
     leave_ = false;
-    if (interrupt_ready()) take_interrupt();
+    if (interrupt_ready()) {
+      stop_recording();
+      waiting_ = nullptr;
+      take_interrupt();
+    }
+    if (waiting_ != nullptr) go_round();
+    if (recording_ != nullptr) {
+      follow();
+      continue;
+    }
     if (observer_ == nullptr) {
       interpret<false>();
     } else {
       interpret<true>();
     }
   }
+  stop_recording();
 }
 
 void Hart::skip(uint64_t count) {
@@ -210,7 +229,7 @@ void Hart::interpret() {
       COSTAR_RISCV_OPS(COSTAR_RISCV_OP)
 #undef COSTAR_RISCV_OP
           &&decode_first,
-      &&next_page, &&breakpoint, &&translated};
+      &&next_page, &&breakpoint, &&translated, &&waiting};
 
   Env env{*this, limit_ - cycles_, state_.pc};
   uint32_t& pc = env.pc;
@@ -218,6 +237,17 @@ void Hart::interpret() {
   const Insn* insn;
   Next next;
 
+  const auto is_taken = [this](const Insn& i) {
+    const uint32_t a = state_.x[i.rs1], b = state_.x[i.rs2];
+    switch (i.op) {
+      case Op::Beq: return a == b;
+      case Op::Bne: return a != b;
+      case Op::Blt: return static_cast<int32_t>(a) < static_cast<int32_t>(b);
+      case Op::Bge: return static_cast<int32_t>(a) >= static_cast<int32_t>(b);
+      case Op::Bltu: return a < b;
+      default: return a >= b;
+    }
+  };
   const auto observe = [&](uint32_t continues_at) {
     if constexpr (kObserved) {
       cycles_ = limit_ - env.left;
@@ -271,6 +301,11 @@ translated:
       goto leave;
     }
     if ((out.where & translate::kLeave) != 0) goto finish;
+    if ((out.where & translate::kWaits) != 0) {
+      env.slowly();
+      met_long_loop(tier_->context());
+      if (waiting_ != nullptr) goto finish;
+    }
     if (executed) COSTAR_RISCV_GO_TO_PC();
   }
   // It doesn't run now, or needs more cycles than are left.
@@ -278,6 +313,23 @@ translated:
   if (!tier_->enters(pc)) code_.forget(pc);
   insn = &alone_[0];
   COSTAR_RISCV_DISPATCH();
+
+waiting: {
+  const Insn branch = plain_branch(*insn);
+  if (!is_taken(branch)) {
+    --env.left;
+    pc += branch.length;
+    insn += branch.length / 2;
+    COSTAR_RISCV_DISPATCH();
+  }
+  const uint32_t at = pc;
+  --env.left;
+  pc += static_cast<uint32_t>(branch.imm);
+  env.slowly();
+  if (env.left != 0 && met_loop(at)) return;
+  if (met_loops_.is_hopeless(at)) const_cast<Insn*>(insn)->op = branch.op;
+  COSTAR_RISCV_GO_TO_PC();
+}
 
 #define COSTAR_RISCV_OP(name)                                    \
   execute_##name : {                                             \
@@ -323,6 +375,8 @@ finish:
 #undef COSTAR_RISCV_DISPATCH
 #undef COSTAR_RISCV_GO_TO_PC
 }
+
+template void Hart::interpret<false>();
 
 // ── Instructions ──────────────────────────────────────────────────────
 
@@ -375,9 +429,23 @@ const Insn* Hart::decode_here(uint32_t pc) {
   }
   Insn& slot = code_page(page_of(pc), memory).slots[offset / 2];
   slot = decode(bits, isa_);
+  if (skips_loops_ && observer_ == nullptr && closes_waiting_loop(slot, pc, memory)) {
+    slot.rm = static_cast<uint8_t>(slot.op);
+    slot.op = kWaitingHere;
+  }
   if (tier_ && observer_ == nullptr && tier_->enters(pc)) slot.op = kTranslatedHere;
   if (breakpoints_.contains(pc)) slot.op = kBreakpointHere;
   return &slot;
+}
+
+// Whether `insn` branches back a little, over instructions that only count or
+// wait.  `memory` is what is on its page.
+bool Hart::closes_waiting_loop(const Insn& insn, uint32_t pc, const uint8_t* memory) const {
+  constexpr int32_t kLongest = 64;  // bytes
+  const bool goes_back = insn.op >= Op::Beq && insn.op <= Op::Bgeu && insn.imm < 0 && insn.imm >= -kLongest;
+  const uint32_t start = pc + static_cast<uint32_t>(insn.imm);
+  if (!goes_back || page_of(start) != page_of(pc) || start % (isa_.zca ? 2 : 4) != 0) return false;
+  return may_wait(isa_, start, pc, memory + offset_of(start));
 }
 
 // For an instruction in two pages, or one in a page that is executable only in
@@ -406,6 +474,7 @@ Hart::Tlb::Entry& Hart::Tlb::claim(uint32_t page, uint8_t* memory) {
 }
 
 void Hart::flush_tlbs() {
+  ++protection_version_;
   for (Tlb& tlb : tlbs_) tlb.entries.fill({});
   allow_nothing_yet();
 }
@@ -455,6 +524,7 @@ Next Hart::load_slowly(uint32_t address, unsigned width, uint32_t& value) {
   if (!bus_.read(address, width, value)) return raise(Cause::LoadFault, address);
   check_watchpoints(address, width, Watch::Read);
   if (!at_device) cache_data_page(address, kRead);
+  if (skips_loops_ && bus_.direct_read(address, 1) == nullptr) met_loop(state_.pc);
   return leave_ ? Next::Leave : Next::Sequential;
 }
 
@@ -492,6 +562,7 @@ void Hart::memory_changed(uint32_t address, uint32_t size) {
     const uint32_t page = page_of(static_cast<uint32_t>(at));
     const auto part = static_cast<uint32_t>(std::min(end, uint64_t{page} + Bus::kPageSize) - at);
     const uint8_t* memory = bus_.direct_read(page, Bus::kPageSize);
+    if (code_.holds(memory) || code_.is_other_at(page, memory)) ++code_version_;
     code_.remapped(page, memory);
     for (Tlb& tlb : tlbs_) {
       Tlb::Entry& entry = tlb.at(page);
@@ -797,6 +868,7 @@ void Hart::interrupts_changed() {
 // ── Debugging ─────────────────────────────────────────────────────────
 
 void Hart::set_breakpoint(uint32_t address, bool on) {
+  forget_loops();
   if (on) {
     if (breakpoints_.insert(address).second && tier_) tier_->set_breakpoint(address, true);
   } else {
@@ -835,7 +907,7 @@ void Hart::check_watchpoints(uint32_t address, unsigned width, Watch kind) {
 
 bool Hart::observe(InstructionObserver* observer) {
   observer_ = observer;
-  if (tier_) code_.forget_all();  // it holds where to enter translated code, which nobody can observe
+  code_.forget_all();  // it holds where to enter translated code or skip loops, which nobody can observe
   return true;
 }
 
@@ -855,6 +927,7 @@ void Hart::state(StateIo& io) {
   if (!io.restoring()) return;
   select_tlbs();
   flush_tlbs();
+  forget_loops();
   at_breakpoint_ = false;
   watch_hit_.reset();
   passed_breakpoint_.reset();

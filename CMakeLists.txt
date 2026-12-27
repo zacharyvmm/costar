@@ -67,8 +67,10 @@ add_library(costar
   src/costar/target/arm/cortex_m.cpp
   src/costar/target/arm/decode.cpp
   src/costar/target/arm/exceptions.cpp
+  src/costar/target/arm/follower.cpp
   src/costar/target/arm/fp.cpp
   src/costar/target/arm/interpreter.cpp
+  src/costar/target/arm/loops.cpp
   src/costar/target/arm/memory.cpp
   src/costar/target/arm/semihosting.cpp
   src/costar/target/arm/stellaris.cpp
@@ -83,15 +85,18 @@ add_library(costar
   src/costar/target/gdb_server.cpp
   src/costar/target/history.cpp
   src/costar/target/line_table.cpp
+  src/costar/target/loops.cpp
   src/costar/target/riscv/boards.cpp
   src/costar/target/riscv/clic.cpp
   src/costar/target/riscv/code_cache.cpp
   src/costar/target/riscv/csrs.cpp
   src/costar/target/riscv/decode.cpp
+  src/costar/target/riscv/follower.cpp
   src/costar/target/riscv/hart.cpp
   src/costar/target/riscv/hazard3_irqs.cpp
   src/costar/target/riscv/interrupts.cpp
   src/costar/target/riscv/isa.cpp
+  src/costar/target/riscv/loops.cpp
   src/costar/target/riscv/peripherals.cpp
   src/costar/target/riscv/pmp.cpp
   src/costar/target/riscv/semihosting.cpp
@@ -182,7 +187,8 @@ set(translated_with costar/uint128.hpp costar/target/host_fma.hpp costar/target/
                     costar/target/arm/decode.hpp costar/target/arm/state.hpp costar/target/arm/fp.hpp costar/target/arm/fp.cpp
                     costar/target/arm/ops.hpp costar/target/translate/arm_code.hpp)
 set(translated_by costar/target/riscv/decode.cpp costar/target/translate/riscv_frontend.cpp costar/target/arm/decode.cpp
-                  costar/target/translate/arm_frontend.cpp costar/target/translate/program.cpp)
+                  costar/target/translate/arm_frontend.cpp costar/target/translate/program.cpp costar/target/loops.cpp
+                  costar/target/arm/follower.cpp costar/target/riscv/follower.cpp)
 set(embedded_headers ${CMAKE_CURRENT_BINARY_DIR}/costar_translate_headers.cpp)
 list(TRANSFORM translated_with PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/src/ OUTPUT_VARIABLE translated_with_files)
 list(TRANSFORM translated_by PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/src/ OUTPUT_VARIABLE translated_by_files)

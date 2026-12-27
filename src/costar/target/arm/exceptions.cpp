@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <format>
 #include <utility>
 
@@ -144,7 +145,7 @@ int CortexM::active_priority() const {
       lowest = std::min(lowest, priority_of(number, target, true));
     }
   }
-  for (unsigned word = 0; word < kWords; ++word) {
+  for (unsigned word = 0; word < words_; ++word) {
     for (uint32_t rest = irq_active_[word]; rest != 0; rest &= rest - 1) {
       const unsigned number = kFirstIrq + 32 * word + static_cast<unsigned>(std::countr_zero(rest));
       lowest = std::min(lowest, priority_of(number, targets_secure(number, false), true));
@@ -202,7 +203,7 @@ void CortexM::pending_changed() {
       if (enabled(number, target)) consider(number, target);
     }
   }
-  for (unsigned word = 0; word < kWords; ++word) {
+  for (unsigned word = 0; word < words_; ++word) {
     for (uint32_t rest = irq_pending_[word] & irq_enabled_[word]; rest != 0; rest &= rest - 1) {
       const unsigned number = kFirstIrq + 32 * word + static_cast<unsigned>(std::countr_zero(rest));
       consider(number, targets_secure(number, false));
@@ -402,11 +403,31 @@ CortexM::Raised CortexM::stack_access(bool write, uint32_t frame, uint32_t offse
   return access(Access::Stack, write, frame + offset, 4, is_privileged, stack.secure, value);
 }
 
+// The host's address of the 8 words of a frame, if they may be accessed as the
+// stack is, and directly: that is known if code has used it like that.
+uint8_t* CortexM::direct_frame(const StackName& stack, uint32_t frame, bool write) {
+  constexpr uint32_t kSize = 0x20;
+  const Limit limit = stack_limit(stack.secure, stack.process);
+  if (views_stale_ || rules_stale_ || frame % 4 != 0 || (write && limit.applies && frame < limit.value)) return nullptr;
+  const bool is_privileged = stack.handler || bank_[stack.secure].unprivileged == 0;
+  const View* const view = find_view(mode_of(stack.secure, is_privileged));
+  if (view == nullptr) return nullptr;
+  const DirectAccess& known = (write ? view->write : view->read)[(frame >> Bus::kPageBits) % kDirectEntries];
+  const uint32_t offset = frame - known.start;
+  if (offset > known.limit || known.limit - offset < kSize - 4) return nullptr;
+  return reinterpret_cast<uint8_t*>(known.offset + frame);
+}
+
 // ── Entry ─────────────────────────────────────────────────────────────
 
 // Vector[]
 CortexM::Raised CortexM::read_vector(unsigned number, bool secure, uint32_t& vector) {
-  Raised raised = access(Access::Vector, false, bank_[secure].vtor + 4 * number, 4, true, secure, vector);
+  const uint32_t address = bank_[secure].vtor + 4 * number;
+  if (const uint8_t* const memory = isa_.security ? nullptr : bus_.direct_read(address, 4)) {
+    std::memcpy(&vector, memory, 4);
+    return {};
+  }
+  Raised raised = access(Access::Vector, false, address, 4, true, secure, vector);
   if (!raised) return raised;
   hard_fault_status_ |= hfsr::kVectorTable;
   raised.terminal = true;
@@ -443,7 +464,11 @@ CortexM::Raised CortexM::push_frame(uint32_t return_address) {
   const auto push = [&](uint32_t offset, uint32_t value) {
     if (!raised) raised = stack_access(true, frame, offset, stack, value);
   };
-  for (uint32_t n = 0; n < 8; ++n) push(4 * n, words[n]);
+  if (uint8_t* const memory = direct_frame(stack, frame, true)) {
+    std::memcpy(memory, words, sizeof words);
+  } else {
+    for (uint32_t n = 0; n < 8; ++n) push(4 * n, words[n]);
+  }
 
   if (fp_active_) {
     Raised fp_raised;
@@ -727,7 +752,11 @@ CortexM::Raised CortexM::pop_frame(uint32_t exc_return) {
     frame += 0x28;
   }
   uint32_t words[8];
-  for (uint32_t n = 0; n < 8; ++n) words[n] = pop(4 * n);
+  if (const uint8_t* const memory = raised ? nullptr : direct_frame(stack, frame, false)) {
+    std::memcpy(words, memory, sizeof words);
+  } else {
+    for (uint32_t n = 0; n < 8; ++n) words[n] = pop(4 * n);
+  }
   if (raised) return raised;
   const uint32_t new_psr = words[7];
   if (to_thread != ((new_psr & 0x1FF) == 0)) {

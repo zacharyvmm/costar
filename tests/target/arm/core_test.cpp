@@ -485,6 +485,70 @@ TEST_CASE("arm: an instruction across two pages follows a change of its second h
   CHECK(system.core().read_register(0) == 0x22);
 }
 
+TEST_CASE("arm: what the MPU allows follows its registers, to settings seen before and new ones") {
+  constexpr uint32_t kPages = Machine::kRam + 0x8000, kPage = 0x1000, kRbar = 0xE000'ED9C, kMmfar = 0xE000'ED34;
+  for (const uint32_t pages : {2, 3, 40}) {  // fewer than a core remembers, and more
+    for (const Time slice : {0, 1, 7}) {
+      CAPTURE(pages);
+      CAPTURE(slice);
+      Machine m("m4");
+      // Each turn takes one page away, then reads that and the next, which the turn before had taken or read.
+      m.at(1, Code().poke(kShcsr, 1 << 16).poke(kRbar + 4, 11 << 1 | 1).poke(kRbar - 8, 5)
+                  .set(1, kPage).set(2, kPages + pages * kPage).set(4, kRbar).set(5, kPages).set(6, kPages).set(7, 200)
+                  .raw({0x1873}).store(6, 4).load(0, 6).load(0, 3)           // r3 = r6 + r1
+                  .raw({0x001E, 0x4293, 0xD100, 0x002E, 0x3F01, 0xD1F5})     // r6 = r3 == r2 ? r5 : r3; until --r7 is 0
+                  .stay());
+      m.at(4, Code().raw({0x9806, 0x3002, 0x9006})  // go on after the load
+                  .set(1, kMmfar).load(0, 1).set(1, Probe::kReport).store(0, 1).give_back());
+      m.start();
+      m.run(10'000, slice);
+      Values expected;
+      for (uint32_t turn = 0; turn < 200; ++turn) expected.push_back(kPages + turn % pages * kPage);
+      CHECK(m.values() == expected);
+    }
+  }
+}
+
+TEST_CASE("arm: a block may cross pages, and faults where the MPU forbids the second") {
+  constexpr uint32_t kSecond = Machine::kRam + 0x8400, kRbar = 0xE000'ED9C, kMmfar = 0xE000'ED34;
+  constexpr uint16_t kStoreFour = 0xC50F, kLoadFour = 0xCD0F;  // STMIA/LDMIA r5!, {r0-r3}
+  for (uint32_t before = 0; before <= 4; ++before) {  // words in the first page
+    CAPTURE(before);
+    const uint32_t base = kSecond - 4 * before;
+    Machine m("m4");
+    Code code;
+    Values expected;
+    const auto registers = [&](uint32_t from) {
+      for (uint32_t r = 0; r < 4; ++r) code.set(r, from + r);
+      code.set(5, base);
+    };
+    const auto round = [&](uint32_t from) {
+      registers(from);
+      code.raw({kStoreFour});
+      registers(0);
+      code.raw({kLoadFour}).set(6, Probe::kReport);
+      for (uint32_t r = 0; r < 4; ++r) code.store(r, 6);
+      code.store(5, 6);
+      expected.insert(expected.end(), {from, from + 1, from + 2, from + 3, base + 16});
+    };
+    round(10);  // through the bus at first, then directly
+    round(20);
+    code.poke(kShcsr, 1 << 16).poke(kRbar, kSecond).poke(kRbar + 4, 9 << 1 | 1).poke(kRbar - 8, 5);
+    for (const uint16_t access : {kLoadFour, kLoadFour, kStoreFour, kStoreFour}) {
+      registers(30);
+      code.raw({access}).set(6, Probe::kReport).store(5, 6);
+      if (before < 4) expected.push_back(kSecond);  // from the handler
+      expected.push_back(before < 4 ? base : base + 16);
+    }
+    m.at(1, code.stay());
+    m.at(4, Code().raw({0x9806, 0x3002, 0x9006})  // go on after the access
+                .set(1, kMmfar).load(0, 1).set(1, Probe::kReport).store(0, 1).give_back());
+    m.start();
+    m.run(10'000);
+    CHECK(m.values() == expected);
+  }
+}
+
 // ── Snapshots ─────────────────────────────────────────────────────────
 
 TEST_CASE("arm: a snapshot at any time continues as the original did") {

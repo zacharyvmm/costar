@@ -65,6 +65,7 @@ class Model : public Peripheral {
   uint32_t read(uint32_t offset, unsigned width) final;
   void write(uint32_t offset, uint32_t value, unsigned width) final;
   std::optional<uint32_t> peek(uint32_t offset, unsigned width) const final;
+  std::optional<Steady> steady(uint32_t offset, unsigned width) const final;
   void reset() final;
   void set_clock(uint64_t hz) final;
   void state(StateIo& io) final;
@@ -92,6 +93,9 @@ class Model : public Peripheral {
   virtual void on_write(uint32_t reg, uint32_t value) { reg_(reg) = value; }
   // What on_read() would return, without its side effects.
   virtual uint32_t value(uint32_t reg) const { return reg_(reg); }
+  // Until when on_read() returns the same, for steady().
+  virtual std::optional<Time> steady_until(uint32_t reg) const { return (void)reg, std::nullopt; }
+  virtual uint32_t steady_value(uint32_t reg) const { return value(reg); }
 
   // The registers have their reset values.
   virtual void on_reset() {}

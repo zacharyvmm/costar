@@ -3,6 +3,7 @@
 // allow them.
 
 #include <algorithm>
+#include <cstring>
 
 #include "costar/target/arm/cortex_m.hpp"
 
@@ -100,7 +101,7 @@ CortexM::Permission CortexM::protect(uint32_t address, bool write, bool fetch, b
   const bool default_device = eighth == 2 || eighth >= 5;
   result.device = default_device;
   bool execute_never = default_device;
-  const bool private_bus = address >> 20 == 0xE00;
+  const bool private_bus = narrow(address, 0xE000'0000, 0xE00F'FFFF, result.first, result.last);
   if (private_bus || bypass) {
     result.allowed = !fetch || !execute_never;
     return result;
@@ -191,7 +192,11 @@ CortexM::Raised CortexM::access(Access kind, bool write, uint32_t address, unsig
       return create(kMemManage, secure);
     }
   }
+  return reach(kind, write, address, size, is_privileged, secure, value);
+}
 
+CortexM::Raised CortexM::reach(Access kind, bool write, uint32_t address, unsigned size, bool is_privileged,
+                               bool secure, uint32_t& value) {
   bool done;
   if (is_system_address(address)) {
     done = system_access(write, address, size, is_privileged, secure, value);
@@ -245,9 +250,12 @@ bool CortexM::bus_access(bool write, uint32_t address, unsigned size, uint32_t& 
 bool CortexM::data_access(bool write, uint32_t address, unsigned size, unsigned flags, uint32_t& value) {
   const bool is_privileged = privileged() && (flags & Insn::kUnprivileged) == 0;
   if ((address & (size - 1)) == 0) {
-    const Raised raised = access(Access::Normal, write, address, size, is_privileged, secure_, value);
+    const bool ordinary = (flags & Insn::kUnprivileged) == 0;
+    const bool known = ordinary && !views_stale_ && !rules_stale_ && is_allowed(write, address);
+    const Raised raised = known ? reach(Access::Normal, write, address, size, is_privileged, secure_, value)
+                                : access(Access::Normal, write, address, size, is_privileged, secure_, value);
     if (raised) return raise(raised);
-    if ((flags & Insn::kUnprivileged) == 0) remember(write, address, is_privileged);
+    if (known && !views_stale_ && !rules_stale_) remember(write, address);
     return true;
   }
 
@@ -269,7 +277,9 @@ bool CortexM::data_access(bool write, uint32_t address, unsigned size, unsigned 
 }
 
 bool CortexM::load_slow(uint32_t address, unsigned size, unsigned flags, uint32_t& value) {
-  return data_access(false, address, size, flags, value);
+  if (!data_access(false, address, size, flags, value)) return false;
+  if (skips_loops_ && bus_.direct_read(address, 1) == nullptr) met_loop(s.r[15]);
+  return true;
 }
 
 bool CortexM::store_slow(uint32_t address, unsigned size, unsigned flags, uint32_t value) {
@@ -277,25 +287,37 @@ bool CortexM::store_slow(uint32_t address, unsigned size, unsigned flags, uint32
   return data_access(true, address, size, flags, value);
 }
 
-// An access was allowed: let the next ones like it go to the host's memory.
-void CortexM::remember(bool write, uint32_t address, bool is_privileged) {
-  if (views_stale_) return;
+bool CortexM::is_allowed(bool write, uint32_t address) {
+  Allowed& allowed = allowed_near(address, write);
+  if (allowed.contains(address)) return true;
+  const Permission permission = protect(address, write, false, privileged(), secure_, mpu_bypassed(secure_));
+  if (!permission.allowed) return false;
+  Allowed found{permission.first, permission.last, permission.device};
+  if (isa_.security) {
+    const Attributes attributes = attribute(address, false, secure_);
+    if (!secure_ && attributes.secure) return false;
+    found.first = std::max(found.first, attributes.first);
+    found.last = std::min(found.last, attributes.last);
+  }
+  allowed = found;
+  return true;
+}
+
+// An access that is_allowed() was made: let the next ones like it go to the
+// host's memory.
+void CortexM::remember(bool write, uint32_t address) {
   const uint8_t* host = write ? bus_.direct_write(address & ~(Bus::kPageSize - 1), 1)
                               : bus_.direct_read(address & ~(Bus::kPageSize - 1), 1);
   if (host == nullptr) return;
+  const Allowed& allowed = allowed_near(address, write);
+  if (!allowed.contains(address)) return;  // the view changed meanwhile
   if (find_watchpoint(address & ~(Bus::kPageSize - 1), Bus::kPageSize, write) != nullptr) return;
   if (write && pages_by_host_.contains(host)) return;  // stores there may change decoded instructions
   if (config_.has_bitband && (address >> 25 == 0x11 || address >> 25 == 0x21)) return;
 
-  const Permission permission = protect(address, write, false, is_privileged, secure_, mpu_bypassed(secure_));
-  if (isa_.v8 && permission.device) return;  // unaligned accesses fault
-  uint32_t first = std::max(permission.first, address & ~(Bus::kPageSize - 1));
-  uint32_t last = std::min(permission.last, address | (Bus::kPageSize - 1));
-  if (isa_.security) {
-    const Attributes attributes = attribute(address, false, secure_);
-    first = std::max(first, attributes.first);
-    last = std::min(last, attributes.last);
-  }
+  if (isa_.v8 && allowed.device) return;  // unaligned accesses fault
+  const uint32_t first = std::max(allowed.first, address & ~(Bus::kPageSize - 1));
+  const uint32_t last = std::min(allowed.last, address | (Bus::kPageSize - 1));
   auto& entries = write ? view_->write : view_->read;
   entries[(address >> Bus::kPageBits) % kDirectEntries] = {
       first, last - first - 3, reinterpret_cast<uintptr_t>(host) - (address & ~(Bus::kPageSize - 1))};
@@ -306,7 +328,12 @@ void CortexM::remember(bool write, uint32_t address, bool is_privileged) {
 // The monitor of a single-core chip doesn't look at addresses: a store
 // succeeds if there was a load, and neither CLREX nor an exception since.
 bool CortexM::load_exclusive(uint32_t address, unsigned size, uint32_t& value) {
-  if (!load_slow(address, size, Insn::kAligned, value)) return false;
+  if (const uint8_t* const memory = direct_for_tier(address, size, Insn::kAligned, false)) {
+    value = 0;
+    std::memcpy(&value, memory, size);
+  } else if (!load_slow(address, size, Insn::kAligned, value)) {
+    return false;
+  }
   exclusive_ = 1;
   return true;
 }
@@ -315,7 +342,11 @@ bool CortexM::store_exclusive(uint32_t address, unsigned size, uint32_t value, u
   if ((address & (size - 1)) != 0) return raise_usage_fault(ufsr::kUnaligned);
   failed = exclusive_ == 0;
   if (failed != 0) return true;
-  if (!store_slow(address, size, Insn::kAligned, value)) return false;
+  if (uint8_t* const memory = direct_for_tier(address, size, Insn::kAligned, true)) {
+    std::memcpy(memory, &value, size);
+  } else if (!store_slow(address, size, Insn::kAligned, value)) {
+    return false;
+  }
   exclusive_ = 0;
   return true;
 }

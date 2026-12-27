@@ -13,6 +13,7 @@ add_executable(costar_target_tests ../main.cpp
   elf_test.cpp
   gdb_test.cpp
   lookahead_test.cpp
+  loops_test.cpp
   nrf_core_test.cpp
   nrf_serial_test.cpp
   nrf_analog_test.cpp

@@ -64,6 +64,8 @@ class Bus {
   bool load(uint32_t address, std::span<const uint8_t> from);
   // Without side effects, for debuggers: peripherals by peek().
   std::optional<uint32_t> peek(uint32_t address, unsigned width) const;
+  // Peripheral::steady() of the one that answers there.
+  std::optional<Steady> steady(uint32_t address, unsigned width) const;
 
   // Called after memory changed other than by the core's own stores through
   // direct_write(): write(), write_block(), load() and map_alias().  The core

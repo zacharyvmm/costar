@@ -58,6 +58,7 @@ class Dma final : public Model {
   static constexpr unsigned kCyclesPerFifo = 16;
 
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   void on_write(uint32_t reg, uint32_t value) override;
   void on_reset() override;
   void on_time() override;

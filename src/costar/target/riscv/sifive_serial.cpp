@@ -112,6 +112,10 @@ class SifiveSpi final : public WordPeripheral {
     return reg(offset);
   }
 
+  std::optional<Time> steady_until(uint32_t offset) const override {
+    return offset == kReceive && !received_.empty() ? std::nullopt : std::optional(kNever);
+  }
+
   uint32_t read_word(uint32_t offset) override {
     const uint32_t now = value(offset).value_or(0);
     if (offset == kReceive && !received_.empty()) {
@@ -240,6 +244,10 @@ class OpenCoresI2c final : public Peripheral {
       case kCommand: return status();
       default: return std::nullopt;
     }
+  }
+
+  std::optional<Steady> steady(uint32_t offset, unsigned width) const override {
+    return Steady{peek(offset, width).value_or(0)};
   }
 
   void write(uint32_t offset, uint32_t value, unsigned) override {

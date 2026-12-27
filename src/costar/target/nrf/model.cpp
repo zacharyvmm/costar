@@ -134,6 +134,15 @@ std::optional<uint32_t> Model::peek(uint32_t offset, unsigned width) const {
   return whole >> 8 * (offset & 3) & lane_mask(width);
 }
 
+// Tasks, events, SHORTS and INTEN are plain values.
+std::optional<Steady> Model::steady(uint32_t offset, unsigned width) const {
+  const uint32_t reg = (offset + first_) & ~3u;
+  if (!has(reg)) return std::nullopt;
+  const std::optional<Time> until = reg <= INTENCLR ? kNever : steady_until(reg);
+  if (!until) return std::nullopt;
+  return Steady{*peek(offset, width), *until};
+}
+
 // ── Events ────────────────────────────────────────────────────────────
 
 void Model::event(uint32_t event) {
