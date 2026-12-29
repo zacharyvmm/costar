@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,27 @@ class InstructionObserver {
 
  protected:
   ~InstructionObserver() = default;
+};
+
+// Told about a core's exceptions and interrupts, and about its sleep: for
+// profiles and logs.
+class ExceptionObserver {
+ public:
+  // Exceptions have the number that the core gives them: Arm's exception number
+  // (16 and up: interrupt lines), or a RISC-V cause, with this for interrupts.
+  static constexpr uint32_t kRiscvInterrupt = 1u << 31;
+
+  // It waits to be taken.
+  virtual void pended(uint32_t number) { (void)number; }
+  // Its handler's first instruction, at `handler`, comes next.
+  virtual void entered(uint32_t number, uint32_t handler) { (void)number, (void)handler; }
+  // The handler that was entered last has ended.
+  virtual void returned() {}
+  // `cycles` passed asleep.
+  virtual void slept(uint64_t cycles) { (void)cycles; }
+
+ protected:
+  ~ExceptionObserver() = default;
 };
 
 // A processor core that runs target instructions, with the parts that belong
@@ -74,6 +96,9 @@ class Core {
   virtual uint64_t read_register(size_t index) const = 0;
   virtual void write_register(size_t index, uint64_t value) = 0;
   virtual uint32_t pc() const = 0;
+  // As a function starts: the address that it returns to.  nullopt: an exception
+  // led there, and it has to return in the way that ends one.
+  virtual std::optional<uint32_t> returns_to() const { return std::nullopt; }
   // run() returns before the instruction at `address`, with at_breakpoint()
   // true.  The next run() executes that instruction and goes on.
   virtual void set_breakpoint(uint32_t address, bool on) = 0;
@@ -88,10 +113,23 @@ class Core {
     return false;
   }
   virtual std::optional<uint32_t> watch_hit() const { return std::nullopt; }
+  // What that instruction accessed that has watchpoints, whole and in order: each
+  // of those who set them looks for its own.
+  struct Touch {
+    uint32_t address, size;
+    bool write;
+    bool touches(uint32_t begin, uint32_t length, Watch kind) const {
+      const auto mine = static_cast<uint8_t>(write ? Watch::Write : Watch::Read);
+      return address < uint64_t{begin} + length && begin < uint64_t{address} + size && (static_cast<uint8_t>(kind) & mine) != 0;
+    }
+  };
+  virtual std::span<const Touch> watched() const { return {}; }
 
   // Report every instruction to `observer`, or to nobody (nullptr).  False:
   // this core can't.  Execution is the same, only slower.
   virtual bool observe(InstructionObserver* observer) { return observer == nullptr; }
+  // As observe(), but it slows nothing.
+  virtual bool observe_exceptions(ExceptionObserver* observer) { return observer == nullptr; }
 
   // ── Translated code ─────────────────────────────────────────────────
   // How to translate firmware for this core; nullptr: it can't.

@@ -41,7 +41,10 @@ struct MachineSpec {
 // A host action at a virtual time, on one device or (WriteVariable,
 // WriteCpuRegister, Power) one machine.
 struct Input {
-  enum class Kind { Deliver, Send, SetRegister, WriteMemory, Power, WriteVariable, WriteCpuRegister };
+  enum class Kind {
+    Deliver, Send, SetRegister, WriteMemory, Power, WriteVariable, WriteCpuRegister,
+    AddHook, RemoveHook, ReturnFromCall,  // target binaries only: see target::TargetCpu
+  };
   enum class Power { Off, On, Reset };  // Reset: off, then on at once
   Kind kind;
   Time at;
@@ -53,11 +56,16 @@ struct Input {
   Power power = Power::Reset;
   // WriteVariable: a symbol of the firmware's, or an address ("0x20000000").
   // WriteCpuRegister: GDB's name for the register.
+  // RemoveHook: the hook's name.
   std::string symbol = {};
+  std::shared_ptr<const target::Hook> hook = {};  // AddHook
+  int64_t result = 0;                             // ReturnFromCall
+
+  void state(target::StateIo& io);
 };
 
-// A trace record that must ([[expect.event]]) or must not ([[expect.no]])
-// appear between `after` and `before` (both inclusive).
+// A trace record that must ([[expect.event]], [[expect.call]]) or must not
+// ([[expect.no]]) appear between `after` and `before` (both inclusive).
 struct Expectation {
   bool present;
   std::string label;
@@ -67,6 +75,10 @@ struct Expectation {
   Time after = 0;
   Time before = kNever;
   std::string name = {};  // "expect.event 2", for messages
+  // [[expect.call]]: the records are those of a hook with this name, and `call`
+  // says what it waits for.
+  std::string call = {};
+  std::optional<uint64_t> times = {};  // that many, no more; none: at least one
 };
 
 // A channel connected to the real host (see host.hpp).
@@ -94,7 +106,8 @@ struct BridgeSpec {
 //                                      the air between radios
 //   model.<n>.<key>, input.<n>.<key>, plant.<n>.<key>, bridge.<n>.<key>,
 //   sweep.<n>.<key>
-//   expect.<key>, expect.event.<n>.<key>, expect.no.<n>.<key>
+//   hook.<n>.<key>
+//   expect.<key>, expect.event.<n>.<key>, expect.no.<n>.<key>, expect.call.<n>.<key>
 // and, generally, a table's key, or an array's element by position (from 1)
 // or by its `name`.  Every step but the last must exist (a missing table is
 // set whole: stack_check={ allowance = 3.0 }).  Setting a time
@@ -129,10 +142,19 @@ struct PlantSpec {
   PlantParams params = {};
 };
 
+// [profile]: where the time of the machines that run target binaries goes
+// (target/profile.hpp).
+struct ProfileSpec {
+  std::vector<std::filesystem::path> files;  // .folded: collapsed stacks; .json: a timeline for Perfetto; else a report
+  Time from = 0, until = kNever;
+  Time shortest = 1000;  // calls shorter than this aren't on the timeline
+};
+
 // Everything a scenario file describes, with names resolved.
 struct Scenario {
   std::string name;
   std::filesystem::path file;  // where it was read from (its source)
+  std::vector<Override> overrides;  // that were set in it
   std::optional<Time> duration;
   std::optional<uint64_t> stall_limit;  // none: kDefaultStallLimit
   std::optional<Time> quantum;          // none: kDefaultQuantum
@@ -146,6 +168,7 @@ struct Scenario {
   std::optional<std::filesystem::path> expected_trace;
   TraceFilter golden_filter = {};  // what the golden trace covers (trace_machines, trace_labels, ...)
   std::vector<Expectation> expectations;
+  std::optional<ProfileSpec> profile;
   std::vector<Sweep> sweeps;
   uint64_t max_runs = 1000;  // the most combinations the sweeps may have
 

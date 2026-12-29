@@ -4,11 +4,15 @@
 #include <doctest/doctest.h>
 
 #include <deque>
+#include <format>
 #include <sstream>
+#include <string>
+#include <vector>
 
 #include "arm/thumb.hpp"
 #include "costar/target/coverage.hpp"
 #include "costar/target/history.hpp"
+#include "costar/target/hooks.hpp"
 #include "gdb_script.hpp"
 
 using namespace costar;
@@ -165,6 +169,67 @@ TEST_CASE("arm: watched memory that was in use before is noticed, and forgotten 
   machine.run(100);
   CHECK(watch(system, kData, 4, Core::Watch::Write, 130).size() == 10);
   CHECK(system.run(200) == System::Stop::Horizon);
+}
+
+TEST_CASE("arm: each word of a store multiple has its watchpoints, a debugger's and a handler's") {
+  struct Handler final : StopHandler {
+    explicit Handler(System& in) : system(in) {}
+    bool goes_on() override {
+      ++stops;
+      for (const Core::Touch& access : system.core().watched()) addresses.push_back(access.address);
+      return !system.debugger_stops();
+    }
+    void stands() override {}
+    System& system;
+    int stops = 0;
+    std::vector<uint32_t> addresses;
+  };
+  Machine machine("m4");
+  machine.at(1, Code().set(4, kData).raw({0xE884, 0x000F}).stay());  // STM r4, {r0-r3}
+  System& system = machine.start();
+  Handler handler(system);
+  system.handle_stops(&handler);
+  constexpr auto kWrite = Core::Watch::Write;
+  REQUIRE(system.set_watchpoint(kData + 4, 4, kWrite, true, System::StopOf::Handler));
+  REQUIRE(system.set_watchpoint(kData + 12, 4, kWrite, true));
+  CHECK(system.run(100) == System::Stop::Breakpoint);
+  CHECK(handler.stops == 1);
+  CHECK(handler.addresses == std::vector<uint32_t>{kData + 4, kData + 12});
+}
+
+TEST_CASE("arm: hooks at the instructions of an IT block, taken and skipped, change nothing") {
+  const auto program = [](Machine& machine) {
+    machine.at(1, Code().raw({0x2001, 0x2801,                           // 00 MOVS r0, #1; CMP r0, #1
+                              0xBF0B, 0x3101, 0x3201, 0x3301, 0x3401,   // 04 ITETE EQ; ADDEQ r1, #1; ADDNE r2, #1; ADDEQ r3, #1; ADDNE r4, #1
+                              0x2802,                                   // 0E CMP r0, #2
+                              0xBF0C, 0x3501, 0x3601}).stay());         // 10 ITE EQ; ADDEQ r5, #1; ADDNE r6, #1
+  };
+  Machine plain("m4"), hooked("m4");
+  program(plain), program(hooked);
+  plain.start();
+  System& system = hooked.start();
+  const Firmware firmware{.image = hooked.image(), .elfs = {}};
+  std::vector<std::string> said;
+  Hooks hooks(firmware, hooked.board(), [&](Time at, std::string_view, uint32_t, const std::string& text) {
+    said.push_back(std::format("{} {}", at, text));
+  });
+  hooks.attach(system);
+  for (uint32_t n = 0; n < 11; ++n) {
+    const std::string where = std::format("0x{:x}", kCode + 2 * n);
+    hooks.add({.on = Hook::On::Address, .what = {where}, .name = std::to_string(n)});
+  }
+  for (Time end = 1; end <= 20; ++end) {
+    plain.run(end), hooked.run(end);
+    REQUIRE(system.cycles() == plain.system().cycles());
+    for (size_t r = 0; r < system.core().registers().size(); ++r) {
+      CAPTURE(system.core().registers()[r].name);
+      REQUIRE(system.core().read_register(r) == plain.system().core().read_register(r));
+    }
+  }
+  // Each once, with the skipped ones, which take their cycle too.
+  REQUIRE(said.size() == 11);
+  for (size_t n = 0; n < said.size(); ++n) CHECK(said[n].starts_with(std::format("{} {}: ", n, n)));
+  hooks.detach();
 }
 
 TEST_CASE("arm: an exception's stack frame is written with its handler's first instruction") {

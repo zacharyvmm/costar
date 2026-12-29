@@ -4,8 +4,12 @@
 #include <cctype>
 #include <cstring>
 #include <format>
+#include <ranges>
 #include <stdexcept>
 #include <utility>
+
+#include "costar/cli_firmware.hpp"
+#include "costar/saved_state.hpp"
 
 namespace costar {
 
@@ -55,6 +59,9 @@ void check_input(World& world, const Input& input) {
     case Input::Kind::WriteCpuRegister:
       if (machine.powered()) machine.check_register(input.symbol);
       break;
+    case Input::Kind::AddHook: machine.target_cpu().check_hook(*input.hook); break;
+    case Input::Kind::RemoveHook: machine.target_cpu(); break;
+    case Input::Kind::ReturnFromCall: machine.target_cpu().check_return(); break;
   }
 }
 
@@ -125,6 +132,13 @@ struct LocalEngine::Point {
 LocalEngine::LocalEngine(std::shared_ptr<const SessionSetup> setup)
     : setup_(std::move(setup)), world_(std::make_unique<World>()), history_(std::make_unique<History>()) {
   build_world(setup_->scenario, *world_, setup_->plants);
+  if (setup_->state) {
+    go_to_state(*world_, setup_->scenario, *setup_->state);
+    history_->inputs = setup_->state->inputs;
+    for (const RecordedInput& r : history_->inputs) next_input_ = std::max(next_input_, r.id + 1);
+    history_->keyframes.push_back(Keyframe(*world_, history_->inputs.size(), nullptr));
+    at_symbol_ = static_cast<bool>(world_->position().stop);
+  }
   if (setup_->debuggable) listed_.emplace(world_.get());
 }
 
@@ -140,7 +154,8 @@ SessionStatus LocalEngine::status() {
           .trace_length = world_->trace().records().size(),
           .error = error_,
           .at_symbol = at_symbol_,
-          .symbol_hits = hits_};
+          .symbol_hits = hits_,
+          .inputs = next_input_};
 }
 
 void LocalEngine::start(const RunGoal& goal) {
@@ -262,10 +277,29 @@ bool LocalEngine::take_trace(std::vector<TraceRecord>& records) {
 // ── Inputs ────────────────────────────────────────────────────────────
 
 void LocalEngine::input(Input input) {
+  if (input.kind == Input::Kind::AddHook && input.hook->name.empty()) {
+    // Not another's name: also not one's that came with a state or a clone.
+    target::Hook named = *input.hook;
+    named.name = std::format("hook {} of {}", next_input_ + 1, setup_->scenario.machines.at(input.target.machine).name);
+    input.hook = std::make_shared<const target::Hook>(std::move(named));
+  }
   check_input(*world_, input);
   input.at = std::max(input.at, world_->now());
+  if (input.kind == Input::Kind::ReturnFromCall) check_still_there(input.target.machine);
   history_->inputs.push_back({input, world_->position(), next_input_++});
   schedule_input(*world_, input);
+}
+
+// An input that waits to be applied here may lead away from the call that another is to return from.
+void LocalEngine::check_still_there(uint32_t machine) const {
+  for (const RecordedInput& r : history_->inputs | std::views::reverse) {
+    if (r.submitted_at != world_->position()) break;
+    const Input& before = r.input;
+    if (r.dropped || before.target.machine != machine || before.at > world_->now()) continue;
+    const bool leaves = before.kind == Input::Kind::ReturnFromCall || before.kind == Input::Kind::Power ||
+                        (before.kind == Input::Kind::WriteCpuRegister && before.symbol == "pc");
+    if (leaves) throw std::invalid_argument("the machine has just been told to go on elsewhere: run to a function first");
+  }
 }
 
 // ── Looking ───────────────────────────────────────────────────────────
@@ -278,12 +312,33 @@ Frame LocalEngine::read_variable(uint32_t machine, const std::string& name, uint
   return m.read_variable(name, offset, size == 0 ? static_cast<size_t>(whole - offset) : size);
 }
 
-const DebugTypes& LocalEngine::types_of(uint32_t machine) {
-  const std::optional<std::filesystem::path>& image = setup_->scenario.machines.at(machine).image;
-  if (!image) throw std::invalid_argument("machine '" + setup_->scenario.machines[machine].name + "' has no firmware");
-  std::unique_ptr<DebugTypes>& types = types_[*image];
-  if (!types) types = std::make_unique<DebugTypes>(*image);
-  return *types;
+std::optional<DebugTypes::Variable> LocalEngine::typed_variable(uint32_t machine, const std::string& name) {
+  const auto types_of = [&](const std::filesystem::path& file) -> const DebugTypes& {
+    std::unique_ptr<DebugTypes>& types = types_[file];
+    if (!types) types = std::make_unique<DebugTypes>(file);
+    return *types;
+  };
+  const MachineSpec& spec = setup_->scenario.machines.at(machine);
+  if (!spec.image) throw std::invalid_argument("machine '" + spec.name + "' has no firmware");
+  const auto* cpu = dynamic_cast<const target::TargetCpu*>(&world_->machine(machine).cpu());
+  if (cpu == nullptr) return types_of(*spec.image).variable(name);
+
+  const target::Firmware& firmware = cpu->firmware();
+  const target::ElfImage::Qualified wanted = firmware.image.qualified(name);
+  std::optional<DebugTypes::Variable> found;
+  std::string found_in;
+  for (size_t i = 0; i < firmware.elfs.size(); ++i) {
+    if (wanted.module && *wanted.module != i) continue;
+    std::optional<DebugTypes::Variable> variable = types_of(firmware.elfs[i]).variable(wanted.name);
+    if (!variable) continue;
+    if (found) {
+      throw std::invalid_argument(std::format("several variables are named {0}: use {1}:{0} or {2}:{0}", name, found_in,
+                                              firmware.image.modules[i]));
+    }
+    found = std::move(variable);
+    found_in = firmware.image.modules[i];
+  }
+  return found;
 }
 
 FoundVariable LocalEngine::find_variable(uint32_t machine, const std::string& expression) {
@@ -294,8 +349,7 @@ FoundVariable LocalEngine::find_variable(uint32_t machine, const std::string& ex
     return {.name = expression, .address = m.find_variable(expression).address};
   }
   const DataPlace place = parse_place(expression);
-  const DebugTypes& types = types_of(machine);
-  const std::optional<DebugTypes::Variable> variable = types.variable(place.variable);
+  const std::optional<DebugTypes::Variable> variable = typed_variable(machine, place.variable);
   if (!variable) {
     const Symbol symbol = m.find_variable(place.variable);  // throws if there is none
     if (!place.steps.empty()) {
@@ -355,6 +409,22 @@ std::vector<CpuRegister> LocalEngine::read_registers(uint32_t machine) {
   return world_->machine(machine).registers();
 }
 
+std::optional<target::TargetCpu::Call> LocalEngine::read_call(uint32_t machine) {
+  check_machine(*world_, machine);
+  return world_->machine(machine).target_cpu().call();
+}
+
+void LocalEngine::start_profile(const ProfileSpec& profile) {
+  if (profile_) throw std::invalid_argument("a profile is being made already");
+  if (profile.files.empty()) throw std::invalid_argument("a profile needs a file");
+  profile_ = std::make_unique<cli::FirmwareObservers>(setup_->scenario, *world_, cli::FirmwareObservers::Options{.profile = profile});
+}
+
+void LocalEngine::stop_profile() {
+  if (!profile_) throw std::invalid_argument("there is no profile to stop");
+  std::exchange(profile_, nullptr)->finish();
+}
+
 Snapshot LocalEngine::inspect() {
   Snapshot snapshot{.now = world_->now(), .machines = {}};
   for (uint32_t id = 0; id < world_->machine_count(); ++id) {
@@ -386,12 +456,22 @@ Snapshot LocalEngine::inspect() {
 
 // ── Going back, and branching ─────────────────────────────────────────
 
+SavedState LocalEngine::saved_state() {
+  if (const auto why = why_unsaved(setup_->scenario, *world_)) throw std::invalid_argument("no state to save: " + *why);
+  return state_of(*world_, setup_->scenario, setup_->plants, history_->inputs);
+}
+
 void LocalEngine::seek(Time time) {
+  if (setup_->state && time < setup_->state->at) {
+    throw std::invalid_argument(std::format("this session started from a state at {} ns, and can't go back beyond it", setup_->state->at));
+  }
   History history = *history_;
   for (RecordedInput& r : history.inputs) r.dropped |= r.input.at > time;
-  std::erase_if(history.keyframes, [time](const Keyframe& k) { return k.position.now > time; });
+  const Target target = target_at(time);
+  std::erase_if(history.keyframes, [&target](const Keyframe& k) { return !target.follows(k.position); });
   if (!history.keyframes.empty()) history.trace = world_->trace().records();
-  replay(std::move(history), time);
+  replay(std::move(history), time, target.position);
+  if (target.position) at_symbol_ = target.at_symbol;
 }
 
 LocalEngine::Point LocalEngine::here() {
@@ -409,6 +489,7 @@ LocalEngine::Point LocalEngine::here() {
 
 void LocalEngine::go_to(const Point& point) {
   replay(point.history, point.position.now, point.position);
+  for (const RecordedInput& r : history_->inputs) next_input_ = std::max(next_input_, r.id + 1);  // a clone's first
   at_symbol_ = point.at_symbol;
 }
 
@@ -448,6 +529,18 @@ LocalEngine::Past LocalEngine::past_until(Time time) const {
   return past;
 }
 
+// Where a machine stopped at a symbol, staying in place leaves it at this stop.
+// So does going back to the state that the session started from.
+LocalEngine::Target LocalEngine::target_at(Time time) const {
+  const Position here = world_->position();
+  if (here.stop && here.now == time) return {.time = time, .position = here, .at_symbol = at_symbol_};
+  if (setup_->state && setup_->state->at == time) {
+    const Position& start = history_->keyframes.front().position;
+    if (start.stop) return {.time = time, .position = start, .at_symbol = true};
+  }
+  return {.time = time};
+}
+
 LocalEngine::Past LocalEngine::past_of(uint64_t point, Target& target) const {
   if (point == 0 || point > points_.size()) throw std::invalid_argument("no save point " + std::to_string(point));
   Past past = this->past();
@@ -480,7 +573,7 @@ void LocalEngine::set_past(Past past, const Target& target) {
     points_.push_back({{.inputs = std::move(point.inputs)}, *point.target.position, point.target.at_symbol});
   }
   next_input_ = past.next_input;
-  at_symbol_ = target.at_symbol;
+  if (target.position) at_symbol_ = target.at_symbol;
 }
 
 void LocalEngine::branch() {
@@ -493,13 +586,14 @@ void LocalEngine::branch() {
 // This engine is at another point of the run now.
 void LocalEngine::arrived() {
   running_ = false;
-  at_symbol_ = false;
+  at_symbol_ = static_cast<bool>(world_->position().stop);  // where it is by an input that was given there
   hits_ = 0;
   error_.clear();
   rewound_ = true;
 }
 
 void LocalEngine::replay(History history, Time time, std::optional<Position> position) {
+  if (profile_) throw std::invalid_argument("stop the profile first: a run that goes back has none");
   // Build the replacement fully before touching this engine's state, so a
   // failure leaves the world and its history as they were.
   auto world = std::make_unique<World>();
@@ -537,7 +631,10 @@ void LocalEngine::keep_keyframe() {
   keyframes.push_back(Keyframe(*world_, history_->inputs.size(), keyframes.empty() ? nullptr : &keyframes.back()));
   if (keyframes.size() <= kMaxKeyframes) return;
   std::vector<Keyframe> kept;
-  for (size_t i = 1; i < keyframes.size(); i += 2) kept.push_back(std::move(keyframes[i]));
+  const size_t pinned = setup_->state ? 1 : 0;  // where the session starts: nothing else leads there
+  for (size_t i = 0; i < keyframes.size(); ++i) {
+    if (i < pinned || i % 2 == 1) kept.push_back(std::move(keyframes[i]));
+  }
   keyframes = std::move(kept);
   history_->spacing = time_add(history_->spacing, history_->spacing);
 }

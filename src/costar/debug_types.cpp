@@ -73,14 +73,15 @@ class Cursor {
 };
 
 enum Tag : uint64_t {
-  kArray = 0x01, kClass = 0x02, kEnumeration = 0x04, kMember = 0x0D, kPointer = 0x0F, kReference = 0x10,
+  kArray = 0x01, kClass = 0x02, kEnumeration = 0x04, kFormalParameter = 0x05, kMember = 0x0D, kPointer = 0x0F, kReference = 0x10,
   kCompileUnit = 0x11, kStructure = 0x13, kSubroutineType = 0x15, kTypedef = 0x16, kUnion = 0x17,
+  kUnspecifiedParameters = 0x18,
   kInheritance = 0x1C, kPointerToMember = 0x1F, kSubrange = 0x21, kBaseType = 0x24, kConst = 0x26,
-  kEnumerator = 0x28, kVariable = 0x34, kVolatile = 0x35, kRestrict = 0x37, kRvalueReference = 0x42, kAtomic = 0x47,
+  kEnumerator = 0x28, kSubprogram = 0x2E, kVariable = 0x34, kVolatile = 0x35, kRestrict = 0x37, kRvalueReference = 0x42, kAtomic = 0x47,
 };
 
 enum Attribute : uint64_t {
-  kLocation = 0x02, kName = 0x03, kByteSize = 0x0B, kBitOffset = 0x0C, kBitSize = 0x0D, kConstValue = 0x1C,
+  kLocation = 0x02, kName = 0x03, kByteSize = 0x0B, kBitOffset = 0x0C, kBitSize = 0x0D, kLowPc = 0x11, kConstValue = 0x1C,
   kUpperBound = 0x2F, kAbstractOrigin = 0x31, kCount = 0x37, kMemberLocation = 0x38, kDeclaration = 0x3C,
   kEncoding = 0x3E, kSpecification = 0x47, kType = 0x49, kDataBitOffset = 0x6B, kStringOffsetsBase = 0x72,
 };
@@ -130,6 +131,28 @@ class DebugTypes::Reader {
     return Variable{std::string(name), units_[the.unit].file, the.address, type_at(the.type)};
   }
   bool empty() const { return variables_.empty(); }
+
+  std::optional<Function> function(uint64_t address) {
+    const auto found = functions_.find(address);
+    if (found == functions_.end()) return std::nullopt;
+    const Unit& unit = unit_of(found->second);
+    Cursor at = cursor(unit, found->second);
+    const Entry definition = read_entry(at, unit);
+    const Entry entry = with_origins(definition);
+    Function function{.name = entry.name(), .result = type_at(entry.number(kType)), .parameters = {}};
+    if (!definition.has_children) return function;
+    for (int depth = 0; !at.done();) {
+      const Entry child = read_entry(at, unit);
+      if (child.tag == 0 && depth-- == 0) break;
+      if (depth == 0 && child.tag == kFormalParameter) {
+        const Entry parameter = with_origins(child);
+        function.parameters.push_back({parameter.name(), type_at(parameter.number(kType))});
+      }
+      if (depth == 0 && child.tag == kUnspecifiedParameters) function.variadic = true;
+      if (child.has_children) ++depth;
+    }
+    return function;
+  }
 
  private:
   struct Unit {
@@ -196,7 +219,7 @@ class DebugTypes::Reader {
       if (s.type != kNoBits) s.bytes = Cursor(file, name_, from).take(length);
       return s;
     };
-    if (names_index >= count) return;
+    if (names_index == 0 || names_index >= count) return;  // 0: sections have no names
     const Bytes names = section(names_index).bytes;
     for (uint64_t i = 0; i < count; ++i) {
       const Section s = section(i);
@@ -341,28 +364,34 @@ class DebugTypes::Reader {
       if ((entry.tag == kStructure || entry.tag == kClass || entry.tag == kUnion || entry.tag == kEnumeration) && !declares) {
         if (const std::string name = entry.name(); !name.empty()) definitions_.try_emplace(name, offset);
       }
+      if (entry.tag == kSubprogram && entry.get(kLowPc) != nullptr) functions_.try_emplace(entry.number(kLowPc), offset);
       if (entry.tag != kVariable) continue;
       constexpr uint8_t kAddress = 0x03;
       const Value* location = entry.get(kLocation);
       if (location == nullptr || location->block.size() != 1 + unit.address_size || location->block[0] != kAddress) continue;
       const uint64_t address = Cursor(location->block, name_, 1).number(unit.address_size);
-      // A definition can leave its name and type to a declaration before it.
-      Entry named = entry;
-      for (int hops = 0; hops < 4 && (named.get(kName) == nullptr || named.get(kType) == nullptr); ++hops) {
-        const uint64_t other = named.number(kSpecification, named.number(kAbstractOrigin));
-        if (other == 0) break;
-        const Unit& there = unit_of(other);
-        Cursor from = cursor(there, other);
-        const Entry before = read_entry(from, there);
-        named.values.insert(named.values.end(), before.values.begin(), before.values.end());
-        std::erase_if(named.values, [&, first = true](const auto& value) mutable {
-          const bool followed = first && (value.first == kSpecification || value.first == kAbstractOrigin);
-          if (followed) first = false;
-          return followed;
-        });
-      }
+      const Entry named = with_origins(entry);
       if (const std::string name = named.name(); !name.empty()) variables_.emplace(name, Found{index, address, named.number(kType)});
     }
+  }
+
+  // A definition can leave its name and type to a declaration before it.
+  Entry with_origins(const Entry& entry) const {
+    Entry named = entry;
+    for (int hops = 0; hops < 4 && (named.get(kName) == nullptr || named.get(kType) == nullptr); ++hops) {
+      const uint64_t other = named.number(kSpecification, named.number(kAbstractOrigin));
+      if (other == 0) break;
+      const Unit& there = unit_of(other);
+      Cursor from = cursor(there, other);
+      const Entry before = read_entry(from, there);
+      named.values.insert(named.values.end(), before.values.begin(), before.values.end());
+      std::erase_if(named.values, [&, first = true](const auto& value) mutable {
+        const bool followed = first && (value.first == kSpecification || value.first == kAbstractOrigin);
+        if (followed) first = false;
+        return followed;
+      });
+    }
+    return named;
   }
 
   const Unit& unit_of(uint64_t offset) const {
@@ -526,6 +555,7 @@ class DebugTypes::Reader {
   std::map<uint64_t, std::unordered_map<uint64_t, Unit::Abbreviation>> abbreviation_tables_;  // by offset
   std::vector<Unit> units_;                                                                   // by offset
   std::multimap<std::string, Found> variables_;
+  std::unordered_map<uint64_t, uint64_t> functions_;  // where each starts → its entry
   std::unordered_map<std::string, uint64_t> definitions_;  // of structs, by name
   std::unordered_map<uint64_t, std::unique_ptr<DataType>> types_;
   std::vector<std::unique_ptr<DataType>> parts_;  // of arrays of several dimensions
@@ -534,6 +564,7 @@ class DebugTypes::Reader {
 DebugTypes::DebugTypes(const std::filesystem::path& file) : reader_(std::make_unique<Reader>(file)) {}
 DebugTypes::~DebugTypes() = default;
 std::optional<DebugTypes::Variable> DebugTypes::variable(std::string_view name) const { return reader_->variable(name); }
+std::optional<DebugTypes::Function> DebugTypes::function(uint64_t address) const { return reader_->function(address); }
 bool DebugTypes::empty() const { return reader_->empty(); }
 
 // ── Expressions ───────────────────────────────────────────────────────

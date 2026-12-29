@@ -1,6 +1,7 @@
 // Board files: what they hold, how they include and override, and errors.
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -221,4 +222,38 @@ TEST_CASE("costar's own boards are found by name") {
   for (const char* name : {"stm32f4_disco", "nucleo_f401re", "nucleo_f411re", "nucleo_f429zi", "nucleo_f446re"}) {
     CHECK(load_board(find_board(name, {})).name == name);
   }
+}
+
+TEST_CASE("a board file describes stubs, and what to do about registers without a model") {
+  Files files;
+  files.write("chip.svd", "<device><peripherals><peripheral><name>CAM</name><baseAddress>0x50050000</baseAddress><registers><register>"
+                          "<name>CR</name><addressOffset>0</addressOffset></register></registers></peripheral></peripherals></device>");
+  const std::string stub = kChip + R"(
+[peripheral.hub]
+type = "stub"
+base = 0x40020000
+size = 0x400
+registers = [
+  { name = "ID", offset = 0, value = 0x1234, writable = 0 },
+  { offset = 8, set = 1, after_us = 50, after_write = "ID" },
+]
+others = "zero"
+)";
+  const BoardSpec board = load_board(files.write("stubbed.toml", "svd = \"chip.svd\"\nunmodelled = \"svd\"\n" + stub));
+  REQUIRE(board.svd != nullptr);
+  CHECK(board.svd->at(0x5005'0000)->full_name() == "CAM.CR");
+  CHECK(board.unmodelled == Unmodelled::Svd);
+  const auto hub = std::ranges::find(board.peripherals, "hub", &PeripheralSpec::name);
+  REQUIRE(hub != board.peripherals.end());
+  REQUIRE(hub->registers.size() == 2);
+  CHECK(hub->registers[0].value == 0x1234);
+  CHECK(hub->registers[0].writable == 0);
+  CHECK(hub->registers[1].after == 50'000);
+  CHECK(hub->registers[1].after_write == "ID");
+
+  CHECK(files.error("unmodelled = \"maybe\"\n" + kChip).find("unmodelled must be") != std::string::npos);
+  CHECK(files.error("svd = \"none.svd\"\n" + kChip).find("none.svd") != std::string::npos);
+  CHECK(files.error(kChip + "registers = [{ offset = 0 }]\n").find("registers are for type \"stub\"") != std::string::npos);
+  CHECK(files.error(stub + "\n[peripheral.more]\ntype = \"stub\"\nbase = 0x40030000\nsize = 0x400\nregisters = [{ offest = 0 }]\n")
+            .find("offest") != std::string::npos);
 }

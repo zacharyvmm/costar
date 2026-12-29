@@ -904,7 +904,35 @@ board = "stm32f4_disco"               # a board's name, or a file; its devices a
 translate = "auto"                    # optional: "auto", "wait" or "off" (§15, Translated code)
 devices = [{ name = "console", board_device = "usart2" }]   # optional: other names for some
 
+[[machine]]                           # a target binary of several files (§15, Images)
+name = "gateway"
+images = ["mcuboot.hex",              # instead of image: ELF, Intel HEX, S-record, UF2, uImage,
+          { file = "app.signed.bin", address = 0xc000 }]   # or a raw binary, with its address
+symbols = [{ file = "boot/zephyr.elf", name = "boot" },    # ELF files for their symbols only
+           { file = "app/zephyr.elf", name = "app" }]      # name: tells "app:main" from "boot:main"
+board = "nrf52840dk"
+
+svd = "nrf52840.svd"                  # optional: names, reset values and fields of registers, and
+unmodelled = "svd"                    #   what those do that no model has: "stop" (default), "warn"
+                                      #   or "svd" (§15, Registers without a model)
+log_calls = ["bt_*", "k_malloc"]      # optional: these functions' calls in the trace, with their
+log_returns = "i2c_transfer"          #   arguments; and what they return; and accesses to
+log_accesses = ["uart0", "twi0.SHORTS"]   # peripherals, or registers of one (§15, Hooks)
+
 # A machine may have a [machine.qemu] table instead of an image: §17.
+
+[[hook]]                              # when firmware comes somewhere (§15, Hooks)
+machine = "gateway"                   # optional if only one runs a target binary
+call = "k_malloc"                     # or a list; or at = "main+0x10", watch = "counter",
+                                      #   interrupt = "usart2" or access = "twi0.SHORTS"
+name = "no memory"                    # optional: its records' text starts with this
+arguments = { size = 64 }             # optional, for call: only with these
+skip = 2                              # optional: not the first two that match,
+times = 1                             #   and then only one; also from_*, until_*
+return = 0                            # optional, for call: it isn't executed but returns this
+                                      # also log_return = true (call), registers = { r0 = 5 }
+                                      #   (call, at), accesses = "read" or "write" and
+                                      #   bytes = 4 (watch, access), log = false
 
 [[wire]]
 endpoints = ["initiator.link", "responder.link"]
@@ -976,6 +1004,19 @@ machine = "responder"                 # optional: any machine
 label = "got_ping"
 value = 3                             # optional: the record's value (a frame's size for rx/tx), or text = "..."
 before_ms = 22                        # optional window: after_*, before_* (inclusive)
+
+[[expect.call]]                       # a function that must be called (§15, Hooks)
+machine = "gateway"
+function = "led_set"                  # or with * and ?
+arguments = { on = true }             # optional: some of its arguments, by name or number
+returns = 0                           # optional: only a call that returns this counts, once it does
+times = 3                             # optional: exactly; 0: never; omitted: at least once
+before_ms = 22                        # optional window, as above
+
+[profile]                             # optional: where target binaries' time goes (§15, Profiles)
+file = ["cpu.folded", "cpu.json"]     # one or several, next to the scenario
+from_ms = 10                          # optional: only this window of time
+until_ms = 20
 
 [[expect.no]]                         # a record that must not appear
 label = "got_ping"
@@ -1194,6 +1235,11 @@ costar run  <scenario.toml> [--images DIR]... [--set KEY=VALUE]... [--until-ms N
             [--break-at-ms N] [--break-on [MACHINE:]LABEL[=VALUE]]...
             [--pcap FILE] [--record FILE]
             [--gdb PORT [--gdb-machine NAME]] [--coverage FILE] [--execution-trace FILE]
+            [--profile FILE.folded|FILE.json|FILE.txt]... [--profile-from-ms N] [--profile-until-ms N]
+            [--profile-shortest-us N]
+            [--log-calls [MACHINE:]PATTERN]... [--log-returns [MACHINE:]PATTERN]...
+            [--log-accesses [MACHINE:]PATTERN]...
+            [--save-state FILE] [--from-state FILE]
 costar test <scenario.toml | DIR>... [--images DIR]... [--set KEY=VALUE]... [-j N] [--update]
             [--timeout-s N] [--artifacts DIR [--all-artifacts]] [--junit FILE] [--coverage FILE]
 ```
@@ -1263,6 +1309,16 @@ be debugged and measured in any scenario:
 - **`--execution-trace FILE`** writes what the machine executed, starting again
   with a line at each power-on. Several machines give a file each
   (`firmware-<machine>.txt`).
+- **`--profile FILE`** measures where the time goes: collapsed stacks for a flame
+  graph (`.folded`), a timeline for Perfetto (`.json`) or tables (anything else).
+  `--profile-from-ms` and `--profile-until-ms` narrow it down. The scenario's
+  `[profile]` does the same; `test` writes its files into the scenario's artifacts,
+  if it keeps any. Neither goes with `--gdb`, which can execute instructions again.
+- **`--log-calls`**, **`--log-returns`** and **`--log-accesses`** put the calls of
+  functions and accesses to peripherals in the trace, for the machine named before
+  the colon or for all. A pattern for all has to match something on one of them. They
+  are in a state that `--save-state` writes: a run from there goes on logging, and
+  doesn't log twice what its own options ask for again.
 
 An image built for the host doesn't have these: it is debugged in costar's own
 process ([DEBUGGING.md](DEBUGGING.md)), and gcov measures it (`COSTAR_COVERAGE`).
@@ -1284,6 +1340,34 @@ ran, without its bridges, and the trace beside it as its golden. `costar test
 FILE` then repeats the session, in virtual time. Frames keep the times they had,
 and those that arrived together keep their order. FILE can't be the scenario that runs,
 nor end in `.trace`, where the trace goes.
+
+**A run can go on from a file** (`saved_state.*`). `--save-state FILE` keeps the
+whole world as it was when the run ended, and the trace so far. `--from-state
+FILE`, with the same scenario, begins there: with a later `--until-ms` it goes on
+as if it had never stopped, and with `--gdb` it lets you look around first. This is
+what `test --artifacts` leaves of a scenario that failed.
+
+- It needs every machine with firmware to run a target binary. The state of an
+  image built for the host is in its threads' stacks, which can't move to another
+  process; seek and clones replay it instead (§8). Real-time runs with bridges
+  can't be saved either, since the other end isn't in the file.
+- The file is for the costar that wrote it, on the same kind of computer: it has the
+  version of its format (4) and of costar, the byte order and word size, and a
+  checksum. Another's is an error.
+- It is for a run that would have come to the same point and goes on the same way.
+  `fingerprint.*` says what that depends on, and the file has a digest of each part:
+  for each machine its devices, its board with all parameters, stubs and SVD
+  registers, its firmware as it was loaded (not what the ELF file has by now), and its
+  hooks, with those of `log_calls` and `[[expect.call]]`; then the wires, models,
+  plants, inputs and quantum. If one differs, the error names it. A digest of each
+  machine at power-on finds models of costar that have changed.
+- What changes nothing of that isn't in it: names of machines, boards and files,
+  `translate`, `protocol`, the duration, expectations, goldens, captures and profiles.
+  They may differ. Nor is the debug information of the firmware, by which hooks read
+  arguments.
+- A session's inputs go along (§10), also when a run that began from a file is saved
+  again. A debugger's break (`--break-at-ms`) is no part of the state.
+- Overrides are in the file, for the message.
 
 `test` runs each scenario that has a golden trace or expectations. It
 compares the trace with the golden file and checks every expectation.
@@ -1393,6 +1477,7 @@ afterwards.
   | `<machine>.console.txt` | each machine's console text (its `log` records, one per line) |
   | `actual.trace` | what the golden would be, filtered: copy it over the golden to accept a change |
   | `diff.txt` | the whole golden diff |
+  | `state.costar` | how a failed run ended, for `costar run --from-state`; only where that works (above) |
   | `summary.txt` | the result and every problem: diff, expectations, stalls, stack overruns, or a timeout |
 
   The traces and console text are written as the run goes. When
@@ -1522,7 +1607,9 @@ What this guarantees:
 machines ran ahead. A `Position` (steps, time, how far ahead) names a point
 exactly, and `run_to(position)` finds it again. `run_to_breakpoint()` stops
 where one machine is about to execute an address, with no other machine that
-runs ahead past that time.
+runs ahead past that time. Such a stop is part of the position until that machine
+goes on: hooks there have been told, so an input given at the stop finds them the
+same way when the run is replayed.
 
 **Snapshots.** `World::save()` holds the clock, wires, plants, models,
 devices, held-back records and every CPU's state. It works if each part can
@@ -1610,10 +1697,13 @@ src/costar/                         the engine (namespace costar)
               tools for target binaries, cli_process_<os>.*
               runs `test`'s scenarios in processes of their own, cli_report.*
               writes what they leave (trace outputs, goldens, artifacts, JUnit)
+  saved_state.*  a point of a run in a file: --save-state, --from-state
+  fingerprint.*  what a run depends on, to tell whether a saved state is of it
   debug.*     costar_debug_worlds and breaks, for debuggers
   target/     binaries built for a microcontroller, on a simulated chip (§15)
     system.*, bus.*, elf.*, board.hpp, core.hpp, peripheral.hpp, catalog.cpp
     target_cpu.*   a System as a Cpu
+    image_file.*   the files that a machine's memories hold at first: ELF, HEX, S-record, UF2, uImage, raw
     board_file.*   TOML board file → BoardSpec (§16)
     arm/      the Cortex-M cores, and the Stellaris UART
     riscv/    the RV32 core, its interrupt controllers, SiFive's peripherals
@@ -1623,6 +1713,9 @@ src/costar/                         the engine (namespace costar)
               gate, warnings); rcc.* hands out clocks, resets and shared interrupts
     gdb.*, gdb_server.cpp, history.*, debug_target.hpp   GDB's protocol, over TCP, and going back in time
     coverage.*, line_table.*                coverage and traces of a binary
+    calls.*, hooks.*, interrupt_names.*     functions' calls and their arguments; what happens at them
+    profile.*, threads.*                    where the time goes; which thread of an RTOS runs
+    svd.*, unmodelled.*, stub.*             registers that no model has
   world_debug.*   GDB on one machine of a world
   debug_types.*   the types of a firmware's variables, from its DWARF
 src/costar_grpc/                    the gRPC service over sessions (optional)
@@ -1659,6 +1752,7 @@ firmware/                           test firmware (plain RTOS apps, and bare met
 tests/target/drivers/               runs Zephyr's driver tests and ST's examples on the boards
 tests/target/radio/                 Zephyr's and RIOT's radio firmware between boards (§18)
 tests/target/os/                    recipes of other operating systems for the boards (§19)
+tests/target/mcuboot/               a recipe: MCUboot swaps an application, and swaps it back (§15)
 tests/                              doctest tests; scenarios/ with golden traces
 third_party/FreeRTOS-Kernel         submodule (pinned)
 ```
@@ -1724,6 +1818,9 @@ depend on gRPC:
     at least 10 ms of virtual time apart; past 64, every other one goes and the
     spacing doubles. Neighbours share the 4 KiB pieces that didn't change. The
     result is the same as a replay from the start.
+  - A seek to the time of a symbol stop goes to just before that stop, whose hooks
+    haven't been told. From the stop itself, or from a state that was saved there, it
+    stays at the stop.
   - A seek that fails leaves the world and its history untouched.
 - **Images built for the host can't be saved**: their threads' stacks and data are
   the process' memory, full of addresses. But a process can be split in two.
@@ -1760,9 +1857,11 @@ depend on gRPC:
 | `CreateSession`, `DestroySession`, `ListSessions` | session lifecycle |
 | `CloneSession` | a new, paused session with the same history at the same time: a branch |
 | `Run`, `Pause`, `Status` | running; `Run` can `wait` for the run to stop, `stop_on` trace records, and `run_to` a symbol |
-| `Input`, `Seek` | changing the world and its history (inputs include power, and the firmware's variables and registers) |
+| `Input`, `Seek` | changing the world and its history (inputs include power, the firmware's variables and registers, hooks, and returning from a call) |
 | `SavePoint`, `RestorePoint` | exact points of the run to go back to |
-| `ReadVariable`, `FindVariable`, `ReadRegisters` | a machine's firmware: variables, with their types, and the CPU's registers |
+| `ReadVariable`, `FindVariable`, `ReadRegisters`, `ReadCall` | a machine's firmware: variables, with their types, the CPU's registers, and the call it is about to make |
+| `SaveState` | this point of the run in a file, which `CreateSession` can start from |
+| `StartProfile`, `StopProfile` | where the time of target binaries goes, in files |
 | `ReadTrace`, `CapturePackets` | the trace so far, in parts; the wires' frames as a pcapng file |
 | `Inspect` | machines, CPU states, devices, registers, memory, threads and their stack use |
 | `Watch` | the trace from an index, then live; ends with `ABORTED` after a seek |
@@ -1804,6 +1903,18 @@ API for scripts and tests:
   variable's type: numbers, enumerators' names, text, lists and dicts. A dict
   writes only the members it has. `run_to(machine, symbol, hits=)`,
   `count_calls()`, `run_until_return()` and `registers()` are for target binaries.
+- **Hooks** (§15), for target binaries: `hook("mcu", call="k_malloc", returns=0,
+  skip=2, times=1)` lets the third allocation fail. `hook()` also takes `at`,
+  `watch`, `interrupt` and `access`; its result has `wait()`, `records()` and
+  `remove()`, and `then=` is a function to call with each record, once the server has
+  stopped there. The server names a hook that has no name, `hook 3 of mcu`, after
+  the number of the session's inputs, so that names stay apart in clones and after
+  `state=`. A test that must decide during the call runs to it:
+  `run_to("mcu", "i2c_transfer")`, then `call("mcu")` for the arguments, and
+  `return_from_call("mcu", -5)`, or it goes on.
+- `save_state(file)` and `create_session(..., state=file)` are `--save-state` and
+  `--from-state` (§7), and `start_profile(*files)` and `stop_profile()` are
+  `--profile`.
 - **Consoles:** `console("mcu.uart0", prompt="> ")` has `wait_line(regex)`,
   `wait_text()`, `wait_prompt()`, `write_line()`, `command(line)`, which returns what
   the shell printed, and `expect_nothing(duration)`. Characters are typed one by one,
@@ -2029,8 +2140,8 @@ In costar_legacy:
   | TAP bridges | yes | no | no |
   | `tools/gdb/costar.py` | x86_64 | no | no |
 
-  **The same results on every host.** Traces, goldens, saved states and hashes
-  don't depend on the system or the processor costar runs on:
+  **The same results on every host.** Traces, goldens and hashes don't depend on
+  the system or the processor costar runs on, nor do saved states between 64-bit ones:
   - The engine's and the images' code is compiled with `-ffp-contract=off`
     (`costar_same_arithmetic_everywhere()`): compilers for arm64 otherwise fuse a
     multiplication with the addition behind it, which rounds differently.
@@ -2185,6 +2296,49 @@ owns the clock. One instruction takes one cycle, and a peripheral's deadline
 falls between two instructions, so the result is the same whatever slices the
 system is run in. Models reach the rest of the chip through `Chip` only. What
 firmware uses and a model doesn't have stops it with a message.
+
+### Images
+
+What is in a machine's memories when the power comes on is one file (`image`) or
+several (`images`). `image_file.*` tells the format from the contents:
+
+- **ELF** for Arm or RISC-V, loaded at its physical addresses.
+- **Intel HEX** and **S-records**, with their checksums, record counts and end record.
+- **UF2.** Blocks that aren't for the main flash are left out, but count when the
+  file says how many it has. If the file is for
+  several families of chips, `family = 0xe48bff56` says which.
+- **uImage**, as `mkimage -C none` makes it, at its load address: as U-Boot's
+  `bootm` would have left it. Compressed images and those of several files are
+  errors. For a U-Boot that runs on the machine itself, give the file as a raw
+  binary where U-Boot looks for it.
+- **A raw binary** needs an `address`, and `format = "binary"` if it could be
+  taken for one of the others.
+
+The core starts as the chip does. A Cortex-M reads its vector table where its
+reset does, and no file's entry point matters. A RISC-V core starts at the entry
+of the first file that has one. If the vector table is blank, the machine stops
+and says so: then the bootloader is missing, or the application was linked to run
+behind one.
+
+Files may not overlap, and all they hold must be in a memory of the board. The
+messages name both files, or the memories.
+
+Symbols come from every image that is an ELF. If it was stripped and has a
+`.gnu_debuglink`, they come from the file which that names, next to it or in
+`.debug/`, if its checksum is right. `symbols` lists ELF files that are there for
+their symbols and debug information only. The images must put all of their
+functions where they belong, or symbols of another build, or of a file that is cut
+short, would mislead: `check = false` allows it, for an update that isn't at its
+address yet. Where several files have a symbol of the same name, `app:main` says
+which. The part before the colon is `name`, or the file's name without `.elf`.
+Variables, `stop_at`, coverage and traces work with all of them; `costar run
+--gdb` prints a GDB command that loads them.
+
+[`tests/target/mcuboot/run_mcuboot.py`](../tests/target/mcuboot/run_mcuboot.py)
+builds MCUboot and signed applications for the nRF52840 DK, unmodified, and runs an
+update that is swapped in and, because it doesn't confirm itself, swapped back out;
+and one that confirms itself and stays. It isn't in ctest, since it needs Zephyr's
+modules and a compiler.
 
 ### The RISC-V core
 
@@ -2402,6 +2556,141 @@ scenario, and `costar test --coverage` for all of them together (§7).
 
 `observe()`, `set_watchpoint()` and `watch_hit()` are optional for a core. The
 defaults say that it can't; GDB then falls back to stepping for watchpoints.
+
+### Profiles
+
+`Profile` is an observer too, so its times are exact, not sampled: it sees every
+instruction, and follows the stack at every call and return. It needs symbols, but
+no frame pointers and no unwind tables. A call leaves a return address, and ends
+when execution comes back there with the stack pointer it began with. Another jump
+out of a function is a tail call: the new function takes the old one's place.
+
+Interrupts are kept apart from what they interrupted, and so are the threads of
+Zephyr and FreeRTOS, which `threads.*` finds in the RTOS's own variables. Their
+names are the RTOS's, if it keeps them (`CONFIG_THREAD_NAME`), or else the thread
+variable's; threads of one name are added up. This needs the RTOS's debug
+information; without it the threads share one stack, which then only shows the
+functions that called each other.
+
+| File | Contents |
+|---|---|
+| `*.folded` | `machine;thread;main;work 1234`: the nanoseconds in the last function itself, for each call stack; for `flamegraph.pl --countname ns`, inferno or speedscope |
+| `*.json` | a timeline for Perfetto: a process for each machine, with a track for each thread and interrupt and one for sleep; calls shorter than 1 µs aren't there (`--profile-shortest-us`) |
+| other | tables: time asleep, time by thread, interrupt and function, instructions by class, and each interrupt's latency, from pending to the handler's first instruction |
+
+Latency is known for interrupts that the core itself sees becoming pending. For lines
+that go through a RISC-V CLIC, only the time in handlers is. What interrupt the
+core sleeps through is in the latency, in nanoseconds of virtual time.
+
+A profiled run has the same trace as any other. It is slower, since every
+instruction is looked at, as with coverage.
+
+### Hooks
+
+A hook says what to do when firmware comes somewhere (`hooks.*`): a call of a
+function, an instruction, an access to a variable, the entry to an interrupt's
+handler, or an access to a peripheral's register. It is noted in the trace, and can
+be more: `return` has a function return a value without being executed, to let
+`k_malloc()` or a driver fail, and `registers` changes the CPU's.
+
+- Hooks take no virtual time. A run with hooks that only log is otherwise the run
+  without them, so they can be added to look at a failure.
+- Functions are given by name, with `*` and `?` as wildcards. With debug
+  information, records have the arguments' names and values by their types: `10`,
+  `MODE_RUNNING`, `"text"`. Without it they have the first four registers that
+  arguments are in, whatever they hold.
+- What the compiler inlined is not called, and so isn't seen.
+- `return` puts the result where the ABI has it, by the function's debug information:
+  an `int` in `a0` or `r0`, a `float` with a hard-float ABI in `fa0` or `s0`. Without
+  that information it can't tell on a hard-float chip, and says so, as for a struct.
+  What handles an exception can't return this way, as it has no caller. The same goes
+  for a client's `return_from_call()`.
+- Hooks act place by place, in an order that nothing else changes: not translated
+  code, how a run is cut into slices, a snapshot or a debugger.
+  1. The program is at an instruction that a hook waits for. The returns of calls
+     that end there come first, then the hooks of that instruction, in the order in
+     which they were added.
+  2. The first that leads the program elsewhere, by `return` or by setting `pc`, ends
+     that place. Hooks after it aren't told and count nothing. Where it leads is the
+     next place, if a hook waits there, with nothing executed between.
+  3. Once a place is over, what was added or removed meanwhile takes effect, also
+     for the next one. So the function that `Hooks` tells may add and remove hooks,
+     also the one it hears about: all that there were have that place first.
+  4. What that function does itself, such as reading a peripheral's register, isn't
+     an access of the firmware, and no hook is told.
+- A debugger's breakpoint at such a place stops there once, and so does a session's
+  `run_to()`. Hooks that only tell have told by then; the first that changes the
+  machine, and those after it, act when the program is let go on.
+- What a client does at such a stop comes before the instruction. A hook that it adds
+  there has this place too, after those that were there; one that it removes and that
+  hasn't been told isn't. After `return_from_call()` the program is where the call
+  returns to, and that is the next place.
+- With `returned` (and `log_return`) a hook waits for the call to return. If it sets
+  registers too, `returned` alone decides when: once the call has returned that.
+- If hooks lead in a circle in which nothing changes any more, neither registers nor
+  how often a hook with `skip` or `times` has seen its place, the machine stops with a
+  message that has two of the addresses. It also does after 10,000 places in a row
+  with nothing executed.
+- A hook on a variable shows the watched bytes that were accessed, to the end of
+  their word. So 3 bytes at an odd address are those three.
+- Accesses are named after the model's registers, or the SVD file's, with its
+  fields and the function that did it: `write uart0.CR1 = 0x200d (UE=1 RE=1 ...) in
+  uart_init`. One that repeats itself in a loop is noted once, and then after 10,
+  100, 1000 times. A register that nobody named is `uart0+0x8`, also in a pattern.
+- Each `[[hook]]` has the label `hook`, and its name (or `hook 1`) before the text.
+  `log_calls` and the command's options have the labels `call`, `return` and `access`.
+- `[[expect.call]]` is a hook with an expectation. It comes before every `[[hook]]`,
+  and so do `log_calls` and, first of all, the command's `--log-calls`: they see a call
+  that a hook then answers. With `returns`, what the hook answers is what the call
+  returned.
+- A jump to a function's first instruction is a call of it. So a function that begins
+  with a loop, such as `1: subs r0, #1; bne 1b`, is called again on every turn: nothing
+  tells such a turn from another call by the same caller. Its `times` and `skip` count
+  turns.
+- They are part of the machine's state, so save points, clones and state files have
+  them.
+
+They are breakpoints and watchpoints of the core (`System::set_breakpoint()`), of
+which each knows whether a hook or a debugger wants it, and stays while either does.
+`Hooks` counts how many hooks want each. After an instruction the core tells all
+accesses that it made to watched memory (`Core::watched()`), as a store of several
+registers makes. Accesses to a peripheral go through a `Peripheral` put in front of
+it. So nothing is checked while there are none.
+
+### Registers without a model
+
+Firmware that uses a peripheral which costar has no model of stops the machine
+(§16). To let it go on, a board file or a scenario's machine has `unmodelled`. It is
+about addresses where the board has nothing: a write to flash stays a bus error.
+
+| Value | An access to a register that no model has |
+|---|---|
+| `"stop"` | stops the machine, or is a bus error where the chip has nothing: the default |
+| `"warn"` | reads 0 until it is written, then what was written; the first read and write of each register is in the trace, as `unmodelled` |
+| `"svd"` | the same with the names and reset values of the chip's SVD file, `svd`; bits it calls read-only stay as they are. An address it doesn't have stops the machine |
+
+costar ships no SVD files, as their licences differ; the chip's vendor has them.
+With `svd` alone, only the names are used, in logs and messages.
+
+Firmware that waits for a flag needs more, and a stub in the board file can say it
+without code:
+
+```toml
+[peripheral.sensor_hub]
+type = "stub"
+base = 0x40020000
+size = 0x400
+registers = [
+  { name = "ID", offset = 0x0, value = 0x1234, writable = 0 },   # a constant
+  { name = "CTRL", offset = 0x4 },                               # reads what was written
+  { name = "STATUS", offset = 0x8, set = 0x1, after_reads = 3 }, # bit 0 is 1 from the 4th read on
+  { name = "READY", offset = 0xc, set = 0x80, after_us = 50, after_write = "CTRL" },
+]
+```
+
+`clear` is like `set` for bits that become 0. `after_write` starts the count at a
+write to another register. An offset that isn't listed stops the machine, unless the
+stub has `others = "zero"`.
 
 ### Tests
 

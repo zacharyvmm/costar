@@ -218,8 +218,7 @@ class Eth final : public Model {
   void on_state(StateIo& io) override {
     io(frame_, sending_, first_control_, sent_at_, delayed_interrupt_at_, mdio_done_at_, alarm_at_, transmit_, receive_,
        seconds_, subseconds_, addend_, clock_);
-    uint64_t waiting = fifo_.size();
-    io(waiting);
+    const size_t waiting = io.count(fifo_.size());
     if (io.restoring()) fifo_.assign(waiting, {});
     for (Frame& frame : fifo_) io(frame);
     phy_.state(io);

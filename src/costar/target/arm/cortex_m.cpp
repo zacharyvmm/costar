@@ -216,7 +216,11 @@ void CortexM::reset(uint32_t) {
   thumb_ = start & 1;
   context_changed();
   pending_changed();
-  if (!readable) lockup(std::format("the reset vector at 0x{:08x} can't be read", bank_[secure_].vtor));
+  if (!readable) {
+    lockup(std::format("the reset vector at 0x{:08x} can't be read", bank_[secure_].vtor));
+  } else if (stack == UINT32_MAX && start == UINT32_MAX) {  // it would fault, and find no handler either
+    lockup(std::format("the vector table at 0x{:08x} is blank: is there an image (a bootloader's?) missing", bank_[secure_].vtor));
+  }
 }
 
 // ── Running ───────────────────────────────────────────────────────────
@@ -226,6 +230,7 @@ void CortexM::run(uint64_t budget) {
   // The instruction a breakpoint stopped before is executed regardless of it.
   uint32_t resumed_at = std::exchange(at_breakpoint_, false) && !watch_hit_ ? s.r[15] : 1;
   watch_hit_.reset();
+  watched_.clear();
   const uint64_t end = budget > UINT64_MAX - cycles() ? UINT64_MAX : cycles() + budget;
 
   while (cycles() < end && !stopping_) {
@@ -280,6 +285,7 @@ uint64_t CortexM::idle_cycles() const {
 
 void CortexM::skip(uint64_t count) {
   slice_end_ += count;
+  if (exceptions_ != nullptr) exceptions_->slept(count);
   if (cycles() >= tick_due_) run_ticks();
 }
 
@@ -624,12 +630,11 @@ const CortexM::Watched* CortexM::find_watchpoint(uint32_t address, uint32_t size
   return nullptr;
 }
 
-// The first hit of an instruction is the one reported.
 void CortexM::check_watchpoints(uint32_t address, uint32_t size, bool write) {
-  if (watch_hit_) return;
   const Watched* watched = find_watchpoint(address, size, write);
   if (watched == nullptr) return;
-  watch_hit_ = std::max(address, watched->address);
+  watched_.push_back({address, size, write});
+  if (!watch_hit_) watch_hit_ = std::max(address, watched->address);
   cut();
 }
 
@@ -659,6 +664,7 @@ void CortexM::state(StateIo& io) {
   left_ = 0;
   at_breakpoint_ = false;
   watch_hit_.reset();
+  watched_.clear();
   active_count_ = 0;
   for (unsigned number = 2; number < kFirstIrq + config_.irq_lines; ++number) {
     active_count_ += is_active(number, false) + (isa_.security && is_active(number, true));

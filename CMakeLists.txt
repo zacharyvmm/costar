@@ -61,6 +61,8 @@ add_library(costar
   src/costar/part_script.cpp
   src/costar/pcap.cpp
   src/costar/radio.cpp
+  src/costar/fingerprint.cpp
+  src/costar/saved_state.cpp
   src/costar/scenario.cpp
   src/costar/session.cpp
   src/costar/session_engine.cpp
@@ -82,6 +84,7 @@ add_library(costar
   src/costar/target/gdb.cpp
   src/costar/target/gdb_server.cpp
   src/costar/target/history.cpp
+  src/costar/target/image_file.cpp
   src/costar/target/line_table.cpp
   src/costar/target/riscv/boards.cpp
   src/costar/target/riscv/clic.cpp
@@ -137,8 +140,16 @@ add_library(costar
   src/costar/target/stm32/types.cpp
   src/costar/target/stm32/usart.cpp
   src/costar/target/stm32/watchdog.cpp
+  src/costar/target/calls.cpp
+  src/costar/target/hooks.cpp
+  src/costar/target/interrupt_names.cpp
+  src/costar/target/profile.cpp
+  src/costar/target/threads.cpp
+  src/costar/target/stub.cpp
+  src/costar/target/svd.cpp
   src/costar/target/system.cpp
   src/costar/target/target_cpu.cpp
+  src/costar/target/unmodelled.cpp
   src/costar/target/translate/arm_frontend.cpp
   src/costar/target/translate/cache.cpp
   src/costar/target/translate/compiler.cpp
@@ -217,6 +228,7 @@ set_source_files_properties(src/costar/target/board_file.cpp PROPERTIES
                             COMPILE_DEFINITIONS COSTAR_BOARDS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/boards")
 set_source_files_properties(src/costar/part_file.cpp PROPERTIES
                             COMPILE_DEFINITIONS COSTAR_PARTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/parts")
+set_source_files_properties(src/costar/saved_state.cpp PROPERTIES COMPILE_DEFINITIONS COSTAR_VERSION="${PROJECT_VERSION}")
 costar_instrument(costar)
 
 # ── The QEMU plugin ───────────────────────────────────────────────────

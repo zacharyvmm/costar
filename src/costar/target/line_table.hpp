@@ -27,6 +27,8 @@ struct LineTable {
 
   // The row of `address`, else nullptr.
   const Row* at(uint32_t address) const;
+  // Those of another ELF file, whose code is elsewhere.
+  void add(const LineTable& other);
 };
 
 // Throws std::runtime_error naming the file if its debug information is

@@ -40,11 +40,30 @@ constexpr Time kDefaultQuantum = microseconds(1);
 
 // An exact point in a run: the same one however the run was sliced.
 struct Position {
+  // Where run_to_breakpoint() stopped a machine, which hasn't gone on since.  Its
+  // hooks have been told that it is there.
+  struct Stop {
+    static constexpr uint64_t kNone = ~uint64_t{0};
+    uint64_t machine = kNone;
+    uint64_t address = 0;
+    uint64_t steps = 0;  // taken by then
+    Time at = 0;
+
+    explicit operator bool() const { return machine != kNone; }
+    bool operator==(const Stop&) const = default;
+  };
+
   uint64_t steps = 0;
   Time now = 0;
   Time ahead_to = 0;  // machines that run ahead have executed everything before this
+  Stop stop = {};
 
   bool operator==(const Position&) const = default;
+  // Whether a run that is here still comes to `other`.
+  bool leads_to(const Position& other) const {
+    return steps <= other.steps && now <= other.now && ahead_to <= other.ahead_to &&
+           (!stop || stop == other.stop || ahead_to < other.ahead_to);
+  }
 };
 
 // Machines, the wires between them, and the plant around them, sharing one
@@ -90,6 +109,9 @@ class World {
   // The same, but `action` acts only on `machine`: the others needn't wait
   // for it.
   void at(Time when, uint32_t machine, std::function<void()> action);
+  // Run `stop`, a debugger's break, at `when`.  It is no part of the run: actions
+  // have the same numbers with and without it, and a restored state forgets it.
+  void break_at(Time when, std::function<void()> stop);
   // Connect a channel to the real host.  Not deterministic: see run_realtime().
   void bridge(Endpoint endpoint, std::unique_ptr<HostLink> link);
   // Firmware calls at one instant before a machine stops as stalled (see
@@ -125,11 +147,12 @@ class World {
   void idle_until(Time until);
   // Where the run is, and running to such a point, in a world built the same
   // way and given the same inputs at the same points.
-  Position position() const { return {steps_, now_, ahead_to_}; }
+  Position position() const { return {steps_, now_, ahead_to_, stop_.at == ahead_to_ ? stop_ : Position::Stop{}}; }
   void run_to(const Position& position);
   // Run until `machine` is about to execute the instruction at `address`:
   // true, with every machine that runs ahead stopped at that time.  False:
-  // that didn't happen by `until`, where time now is.  Throws if the machine
+  // that didn't happen by `until`, where time now is.  From such a stop it goes
+  // on, to the next time.  Throws if the machine
   // can't stop there (an image built for the host).
   bool run_to_breakpoint(uint32_t machine, uint64_t address, Time until);
   // For debuggers: do everything that starts before `limit`, and what the
@@ -187,11 +210,12 @@ class World {
   Saved save();
   // Go to a saved point, in a world built the same way and given the same
   // inputs (at()) in the same order, that hasn't run yet.  An action that
-  // was skipped (skip_action()) is dropped from what is left to happen.
+  // was skipped (skip_action()) is dropped from what is left to happen; without
+  // any other that is, it throws std::runtime_error.
   // `before` is the trace until that point.
   void restore(const Saved& saved, std::vector<TraceRecord> before);
   // Leave out one at(), so that those after it are still the same ones.
-  void skip_action() { ++actions_; }
+  void skip_action();
   // From now on, before running, remember host actions once they have run, so
   // that rewind() can go back to before them.
   void remember_actions();
@@ -214,6 +238,8 @@ class World {
   // Do everything that starts before `limit`, in at most `count` steps.
   // Returns the limit, or the time run_to_breakpoint()'s machine stopped at.
   Time advance(Time limit, uint64_t count = ~uint64_t{0});
+  // The same, until `machine` is about to execute the instruction at `address`.
+  Time advance_to_breakpoint(uint32_t machine, uint64_t address, Time limit, uint64_t count = ~uint64_t{0});
   // Whether the world itself has something to do at `at`, the time of the next
   // event, before machines that run ahead go on from there.
   bool instant_due(Time at) const;
@@ -251,12 +277,15 @@ class World {
   Time now_ = 0;
   uint64_t steps_ = 0;
   Time ahead_to_ = 0;
+  Position::Stop stop_;  // the last one, if its machine hasn't run since
   Time quantum_ = kDefaultQuantum;
   uint64_t stall_limit_ = kDefaultStallLimit;
   StackCheck stack_check_;
   Trace trace_;
   EventQueue events_;
   uint64_t actions_ = 0;       // scheduled so far
+  std::set<uint64_t> skipped_;  // of these
+  uint64_t breaks_ = 0;
   bool in_step_ = false;
   bool actions_nest_ = false;  // one scheduled another
   bool remembers_actions_ = false;

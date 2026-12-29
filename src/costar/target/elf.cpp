@@ -13,6 +13,7 @@ constexpr uint16_t kExecutable = 2;     // ET_EXEC
 constexpr uint32_t kLoad = 1;           // PT_LOAD
 constexpr uint32_t kSymbolTable = 2;    // SHT_SYMTAB
 constexpr uint32_t kFlagExecute = 1;    // PF_X
+constexpr uint32_t kSectionCode = 4;    // SHF_EXECINSTR
 constexpr size_t kHeaderSize = 52;
 constexpr size_t kSymbolSize = 16;
 
@@ -89,7 +90,13 @@ void read_symbols(const Reader& file, ElfImage& image) {
                                     : ElfImage::Symbol::Kind::Other;
       uint32_t address = file.word(symbol + 4);
       if (kind == ElfImage::Symbol::Kind::Function && image.machine == ElfImage::kArm) address &= ~1u;
-      image.symbols.push_back({std::move(name), address, file.word(symbol + 8), kind});
+      uint32_t code_end = 0;
+      const uint16_t section = file.half(symbol + 14);
+      if (const bool global = file.byte(symbol + 12) >> 4 != 0; global && section < count) {
+        const uint64_t its = uint64_t{sections} + uint64_t{section} * size;
+        if ((file.word(its + 8) & kSectionCode) != 0) code_end = file.word(its + 12) + file.word(its + 20);
+      }
+      image.symbols.push_back({std::move(name), address, file.word(symbol + 8), kind, 0, code_end});
     }
   }
   std::ranges::stable_sort(image.symbols, {}, &ElfImage::Symbol::address);
@@ -100,6 +107,13 @@ void read_symbols(const Reader& file, ElfImage& image) {
 const ElfImage::Symbol* ElfImage::find(std::string_view name) const {
   const auto it = std::ranges::find(symbols, name, &Symbol::name);
   return it == symbols.end() ? nullptr : &*it;
+}
+
+ElfImage::Qualified ElfImage::qualified(std::string_view name) const {
+  const size_t colon = name.find(':');
+  const auto module = colon == std::string_view::npos ? modules.end() : std::ranges::find(modules, name.substr(0, colon));
+  if (module == modules.end()) return {std::nullopt, name};
+  return {static_cast<uint16_t>(module - modules.begin()), name.substr(colon + 1)};
 }
 
 const ElfImage::Symbol* ElfImage::at(uint32_t address) const {
@@ -137,6 +151,26 @@ ElfImage parse_elf(std::span<const uint8_t> bytes, const std::string& name) {
   read_segments(file, image);
   read_symbols(file, image);
   return image;
+}
+
+std::optional<DebugLink> debug_link(std::span<const uint8_t> elf, const std::string& name) {
+  const Reader file(elf, name);
+  const uint32_t sections = file.word(32);
+  const uint16_t size = file.half(46), count = file.half(48), names_section = file.half(50);
+  if (names_section >= count) return std::nullopt;
+  const uint64_t names_header = uint64_t{sections} + uint64_t{names_section} * size;
+  const auto names = file.range(file.word(names_header + 16), file.word(names_header + 20));
+  for (uint16_t i = 0; i < count; ++i) {
+    const uint64_t header = uint64_t{sections} + uint64_t{i} * size;
+    if (Reader::text(names, file.word(header)) != ".gnu_debuglink") continue;
+    // The name, padded to 4 bytes, and the CRC.
+    const uint32_t from = file.word(header + 16), bytes = file.word(header + 20);
+    std::string linked = Reader::text(file.range(from, bytes), 0);
+    const uint64_t crc = (linked.size() + 4) / 4 * 4;
+    if (linked.empty() || crc + 4 > bytes) file.fail("has a malformed .gnu_debuglink");
+    return DebugLink{std::move(linked), file.word(from + crc)};
+  }
+  return std::nullopt;
 }
 
 }  // namespace costar::target

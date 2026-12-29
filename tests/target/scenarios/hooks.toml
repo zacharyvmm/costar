@@ -1,0 +1,36 @@
+# What the STM32's firmware of stm32_and_freertos.toml does to its serial port
+# and its button, without its source or symbols: accesses with registers' names,
+# interrupts, and the first word of its list of boots in flash.  svd names fields too.
+name = "hooks"
+duration_ms = 5
+
+[[machine]]
+name = "mcu"
+image = "stm32_boots.elf"
+board = "nucleo_f401re"
+svd = "exti.svd"
+log_accesses = ["usart1.CR1", "exti"]
+
+[[hook]]
+name = "button"
+interrupt = "exti"
+
+[[hook]]
+name = "count"
+watch = "0x08060000"
+accesses = "write"
+
+[[input]]                # the button, PC13
+at_ms = 3
+target = "mcu.gpioc"
+register = 29
+value = 0
+
+[expect]
+trace = "hooks.trace"
+trace_labels = ["access", "hook"]
+
+[[expect.event]]
+label = "hook"
+text = "button: exti (56), 0x8000194"
+after_ms = 3

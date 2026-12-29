@@ -25,6 +25,7 @@
 #include "costar/plant.hpp"
 #include "costar/session.hpp"
 #include "costar/session_engine.hpp"
+#include "costar/target/hooks.hpp"
 #include "costar/world.hpp"
 
 using costar::ForkServer;
@@ -292,6 +293,89 @@ TEST_CASE("runs stop at records, and pause") {
   const costar::SessionStatus paused = session->pause();
   CHECK_FALSE(paused.running);
   CHECK(session->status().now == paused.now);
+}
+
+TEST_CASE("what is done where a run came to a symbol is part of that point") {
+  // A target binary beside an image whose state is only in its process.
+  const std::string mixed = kRoom + "[[machine]]\nname = \"mcu\"\nboard = \"hifive1\"\nimage = \"" TOOLING_ELF "\"\nlog_calls = \"print\"\n";
+  same_on_both(mixed, [](Session& s, std::vector<std::string>& log) {
+    const auto run_to = [&](const char* symbol) {
+      s.run_to(1, symbol, milliseconds(100));
+      const costar::SessionStatus status = s.stopped().get();
+      CHECK(status.at_symbol);
+      log.push_back(seen(s));
+      return status.now;
+    };
+    const auto print = [](const char* name) {
+      costar::target::Hook hook{.what = {"print"}, .name = name};
+      return Input{.kind = Input::Kind::AddHook, .at = 0, .target = {1, ""}, .hook = std::make_shared<const costar::target::Hook>(hook)};
+    };
+    const Time first = run_to("print");
+    run(s, first);  // there already
+    const uint64_t before = s.save_point();
+    s.input(print("one"));
+    const uint64_t early = s.save_point();
+    run(s, first + 1000);
+    run(s, milliseconds(20));
+    s.save_point();
+    for (const uint64_t point : {early, before}) {
+      s.restore_point(point);
+      CHECK(s.status().at_symbol);
+      log.push_back(seen(s));
+      s.input(print("two"));
+      run(s, milliseconds(21));
+      log.push_back(seen(s));
+      s.restore_point(point);
+      s.seek(s.status().now);
+      CHECK(s.status().at_symbol);
+      s.input({.kind = Input::Kind::ReturnFromCall, .at = 0, .target = {1, ""}, .result = 3});
+      run(s, milliseconds(21));
+      log.push_back(seen(s));
+    }
+  });
+}
+
+TEST_CASE("the time of a stop is before that stop, in every branch of a run") {
+  const std::string mixed = kRoom + "[[machine]]\nname = \"mcu\"\nboard = \"hifive1\"\nimage = \"" TOOLING_ELF "\"\n"
+                                    "[[hook]]\nmachine = \"mcu\"\ncall = \"print\"\nname = \"there\"\n";
+  same_on_both(mixed, [](Session& s, std::vector<std::string>& log) {
+    const auto run_to_print = [&] {
+      s.run_to(1, "print", milliseconds(100));
+      const costar::SessionStatus status = s.stopped().get();
+      CHECK(status.at_symbol);
+      log.push_back(seen(s));
+      return status.now;
+    };
+    const auto told = [&] {  // a record shows once time has passed it
+      run(s, s.status().now + 1000);
+      log.push_back(seen(s));
+      return log.back().find("there: print") != std::string::npos;
+    };
+    const uint64_t start = s.save_point();
+    const Time stop = run_to_print();
+    const uint64_t there = s.save_point();
+    CHECK(told());
+    s.seek(stop);
+    CHECK_FALSE(s.status().at_symbol);
+    s.input({.kind = Input::Kind::RemoveHook, .at = 0, .target = {1, ""}, .symbol = "there"});
+    run_to_print();
+    const uint64_t without = s.save_point();
+    CHECK_FALSE(told());
+    const uint64_t later = s.save_point();
+    s.restore_point(start);  // and to the stop in another branch, which had no input just before it
+    run_to_print();
+    const uint64_t other = s.save_point();
+    CHECK(told());
+    s.restore_point(without);
+    CHECK(s.status().at_symbol);
+    CHECK_FALSE(told());
+    s.restore_point(other);
+    s.restore_point(later);
+    CHECK_FALSE(told());
+    s.restore_point(there);
+    CHECK(s.status().at_symbol);
+    CHECK(told());
+  });
 }
 
 TEST_CASE("variables are read and changed") {

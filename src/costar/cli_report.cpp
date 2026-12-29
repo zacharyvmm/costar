@@ -168,15 +168,16 @@ void Output::sync() {
   flush();
 }
 
-void Output::commit() {
-  if (try_commit()) return;
+void Output::commit(std::string_view last) {
+  if (try_commit(last)) return;
   throw std::runtime_error(file_ ? "cannot write " + file_->string() : "cannot write to standard output");
 }
 
-bool Output::try_commit() noexcept {
+bool Output::try_commit(std::string_view last) noexcept {
   const std::lock_guard lock(mutex_);
   if (committed_) return ok_;
   committed_ = true;
+  buffer_ += last;
   flush();
   return finish();
 }
@@ -236,15 +237,14 @@ void TraceOutputs::record(const TraceRecord& r) {
 }
 
 void TraceOutputs::commit() {
-  if (perfetto_file_) perfetto_file_->append(PerfettoTrace::end());
   if (trace_) trace_->commit();
-  if (perfetto_file_) perfetto_file_->commit();
+  if (perfetto_file_) perfetto_file_->commit(PerfettoTrace::end());
   if (pcap_file_) pcap_file_->commit();
 }
 
 void TraceOutputs::try_commit() noexcept {
   if (trace_) trace_->try_commit();
-  if (perfetto_file_) perfetto_file_->try_commit();
+  if (perfetto_file_) perfetto_file_->try_commit(PerfettoTrace::end());
   if (pcap_file_) pcap_file_->try_commit();
 }
 
@@ -354,12 +354,13 @@ void Artifacts::record(const TraceRecord& r) {
   }
 }
 
-void Artifacts::finish(const std::vector<std::string>& problems, const Run& run, const GoldenCheck& golden) {
+void Artifacts::finish(const std::vector<std::string>& problems, const Run& run, const GoldenCheck& golden,
+                       const std::string& state) {
   const std::lock_guard lock(mutex_);
   const bool failed = !problems.empty();
   if (!failed && !keep_passing_) return;
   commit(failed ? "FAIL" : "PASS", problems,
-         std::format("virtual time: {} ns\nrecords: {} (trace.txt)\n", run.end, run.trace.records().size()));
+         std::format("virtual time: {} ns\nrecords: {} (trace.txt)\n", run.end, run.trace.records().size()) + state);
   if (golden.actual) write_file(dir_ / "actual.trace", *golden.actual);
   if (!golden.full_diff.empty()) write_file(dir_ / "diff.txt", golden.full_diff);
 }

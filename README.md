@@ -254,8 +254,14 @@ own, in any scenario. While GDB holds it, time stands still for all machines:
 costar run scenario.toml --gdb 3333 --gdb-machine mcu     # then: target remote :3333
 costar run scenario.toml --coverage firmware.info         # lcov; also `costar test --coverage`
 costar run scenario.toml --execution-trace firmware.txt   # functions and lines, as they ran
+costar run scenario.toml --profile cpu.folded             # where the time goes: flame graph, or Perfetto (.json)
+costar run scenario.toml --log-calls 'i2c_*' --log-accesses twi0   # calls with their arguments; registers and fields
+costar run scenario.toml --from-state state.costar --gdb 3333   # look at how a failed `costar test --artifacts` ended
 costar run scenario.toml --pcap wires.pcapng              # any machine's wires, for Wireshark
 ```
+
+A scenario can demand that a function is called (`[[expect.call]]`), or have one fail
+(`[[hook]]`), such as the third `k_malloc()`.
 
 ## 32-bit builds
 
@@ -382,6 +388,9 @@ def test_echo(costar_session):
   their types from the debug information. For a target binary, `registers()` has the
   CPU's, and `run_to(machine, symbol)` stops where the firmware is about to execute
   a function.
+- **Hooks**, for target binaries: `session.hook("mcu", call="k_malloc", returns=0,
+  skip=2)` lets allocations fail after the second; others note calls, accesses to
+  variables and peripherals, and interrupts.
 - **Pins:** `session.led("mcu.gpioa", 5).expect_blinking(period=ms(500))`, buttons,
   pulses and PWM outputs.
 - **Buses:** expect I2C and SPI transactions; send and receive CAN frames, ISO-TP

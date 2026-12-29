@@ -384,8 +384,8 @@ void Trace::hold(TraceRecord record) {
 }
 
 void Trace::state(target::StateIo& io) {
-  uint64_t count = held_.size();
-  io(count, held_so_far_);
+  const size_t count = io.count(held_.size());
+  io(held_so_far_);
   if (io.restoring()) held_.resize(count);
   for (auto& [record, sequence] : held_) {
     io(record.at, record.machine, record.label, record.value, sequence);

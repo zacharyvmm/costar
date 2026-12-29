@@ -89,6 +89,7 @@ void CortexM::set_pending(unsigned number, bool secure, bool on) {
   const uint32_t bit = 1u << (number >= kFirstIrq ? (number - kFirstIrq) % 32 : number);
   const bool newly = on && (word & bit) == 0;
   word = on ? word | bit : word & ~bit;
+  if (newly && exceptions_ != nullptr) exceptions_->pended(number);
   if (newly && (bank_[targets_secure(number, secure)].scr & 0x10) != 0) event_ = true;  // SEVONPEND
   if (number == kSysTick) ticks_changed();
   pending_changed();
@@ -530,6 +531,7 @@ CortexM::Raised CortexM::enter(unsigned number, bool tail_chained, bool secure, 
   activate(number, secure);
   thumb_ = vector & 1;
   s.r[15] = vector & ~1u;
+  if (exceptions_ != nullptr) exceptions_->entered(number, s.r[15]);
   return {};
 }
 
@@ -618,6 +620,7 @@ void CortexM::pend_again(unsigned number) {
   const unsigned waiting = next_;
   const bool waiting_secure = next_secure_;
   irq_pending_[line / 32] |= high;
+  if (exceptions_ != nullptr) exceptions_->pended(number);
   pending_changed();
   const bool same_priority = one_waits && next_ == number &&
                              priority_of(waiting, waiting_secure, false) == priority_of(number, next_secure_, false);
@@ -653,6 +656,7 @@ CortexM::Raised CortexM::end_exception(uint32_t& exc_return) {
 
   park_sp();
   deactivate(number, secure);
+  if (exceptions_ != nullptr) exceptions_->returned();
   bank_[secure].process_stack = exc_return >> 2 & 1;
   if (!isa_.v8 && (exc_return & kReturnThread) == 0) bank_[0].process_stack = 0;
   if (secure_status != 0) return secure_fault(secure_status);

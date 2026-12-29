@@ -42,6 +42,16 @@ class StateIo {
     (field(fields), ...);
   }
 
+  // Before that many items, of at least `least` bytes each, which the caller names
+  // one by one.  Restoring, it is how many there are to come: never more than
+  // there are bytes for, so that a damaged snapshot doesn't ask for all of the memory.
+  size_t count(size_t items, size_t least = 1) {
+    uint64_t number = items;
+    field(number);
+    if (restoring_ && number > saved_.size() / least) throw std::runtime_error("snapshot: too short for this board");
+    return static_cast<size_t>(number);
+  }
+
   void raw(void* data, size_t size) {
     if (size == 0) return;
     if (!restoring_) {
@@ -80,9 +90,8 @@ class StateIo {
   template <class T>
   void field(std::vector<T>& items) {
     if constexpr (kCopied<T>) {
-      uint64_t count = items.size();
-      field(count);
-      if (restoring_) items.resize(count);
+      const size_t saved = count(items.size(), sizeof(T));
+      if (restoring_) items.resize(saved);
       raw(items.data(), items.size() * sizeof(T));
     } else {
       sequence(items);
@@ -94,8 +103,7 @@ class StateIo {
   }
   template <class Key, class Value>
   void field(std::map<Key, Value>& items) {
-    uint64_t count = items.size();
-    field(count);
+    const size_t saved = count(items.size());
     if (!restoring_) {
       for (auto& [key, value] : items) {
         Key saved_key = key;
@@ -105,7 +113,7 @@ class StateIo {
       return;
     }
     items.clear();
-    for (uint64_t i = 0; i < count; ++i) {
+    for (size_t i = 0; i < saved; ++i) {
       Key key{};
       field(key);
       field(items[key]);
@@ -113,9 +121,8 @@ class StateIo {
   }
   template <class Items>
   void sequence(Items& items) {
-    uint64_t count = items.size();
-    field(count);
-    if (restoring_) items.resize(count);
+    const size_t saved = count(items.size());
+    if (restoring_) items.resize(saved);
     for (auto& item : items) field(item);
   }
 

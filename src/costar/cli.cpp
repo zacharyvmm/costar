@@ -39,12 +39,17 @@ constexpr const char* kUsage =
     "              [--break-at-ms N] [--break-on [MACHINE:]LABEL[=VALUE]]... [--translate off|auto|wait]\n"
     "              [--pcap FILE] [--record FILE]\n"
     "              [--gdb PORT [--gdb-machine NAME]] [--coverage FILE] [--execution-trace FILE]\n"
+    "              [--save-state FILE] [--from-state FILE]\n"
+    "              [--profile FILE.folded|FILE.json|FILE.txt]... [--profile-from-ms N] [--profile-until-ms N]\n"
+    "              [--profile-shortest-us N]\n"
+    "              [--log-calls [MACHINE:]PATTERN]... [--log-returns [MACHINE:]PATTERN]...\n"
+    "              [--log-accesses [MACHINE:]PERIPHERAL[.REGISTER]]...\n"
     "  costar test <scenario.toml | DIR>... [--images DIR]... [--set KEY=VALUE]... [-j N] [--update]\n"
     "              [--timeout-s N] [--artifacts DIR [--all-artifacts]] [--junit FILE] [--coverage FILE]\n"
     "              [--translate off|auto|wait]\n"
     "  costar translate <scenario.toml | DIR>... [--images DIR]... [--set KEY=VALUE]...\n"
-    "--gdb, --coverage and --execution-trace are for machines that run target binaries (ELF files for Arm or\n"
-    "RISC-V).  For images built for the host: run costar itself under GDB, with --break-at-ms or --break-on; and\n"
+    "--gdb, --coverage, --execution-trace, --profile and --log-... are for machines that run target binaries (ELF\n"
+    "files for Arm or RISC-V).  For images built for the host: run costar itself under GDB, with --break-at-ms or --break-on; and\n"
     "build them with COSTAR_COVERAGE for gcov.\n";
 
 // A problem with the command line itself.
@@ -81,8 +86,13 @@ struct Options {
   std::optional<std::string> gdb_machine = {};
   std::optional<fs::path> coverage_file = {};         // of target binaries
   std::optional<fs::path> execution_trace_file = {};  // ... each instruction
+  std::vector<fs::path> profile_files = {};           // ... where their time goes
+  std::optional<Time> profile_from = {}, profile_until = {}, profile_shortest = {};
+  std::vector<std::string> log_calls = {}, log_returns = {}, log_accesses = {};  // "[machine:]pattern"
   std::optional<fs::path> pcap_file = {};
   std::optional<fs::path> record_file = {};  // what came from the host, as a scenario
+  std::optional<fs::path> save_state = {};   // the world at the end of the run
+  std::optional<fs::path> from_state = {};   // where to start
 };
 
 // A whole number between `min` and `max`, for `option`.
@@ -172,6 +182,24 @@ Options parse_args(int argc, char** argv) {
       options.coverage_file = value();
     } else if (arg == "--execution-trace") {
       options.execution_trace_file = value();
+    } else if (arg == "--profile") {
+      options.profile_files.emplace_back(value());
+    } else if (arg == "--profile-from-ms") {
+      options.profile_from = milliseconds(parse_whole(value(), arg, 0, kNever / 1'000'000, "milliseconds"));
+    } else if (arg == "--profile-until-ms") {
+      options.profile_until = milliseconds(parse_whole(value(), arg, 0, kNever / 1'000'000, "milliseconds"));
+    } else if (arg == "--profile-shortest-us") {
+      options.profile_shortest = 1000 * parse_whole(value(), arg, 0, kNever / 1'000'000, "microseconds");
+    } else if (arg == "--log-calls") {
+      options.log_calls.push_back(value());
+    } else if (arg == "--log-returns") {
+      options.log_returns.push_back(value());
+    } else if (arg == "--log-accesses") {
+      options.log_accesses.push_back(value());
+    } else if (arg == "--save-state") {
+      options.save_state = value();
+    } else if (arg == "--from-state") {
+      options.from_state = value();
     } else if (arg == "--pcap") {
       options.pcap_file = value();
     } else if (arg == "--record") {
@@ -195,7 +223,13 @@ Options parse_args(int argc, char** argv) {
                                         {options.gdb_port.has_value(), "--gdb"},
                                         {options.gdb_machine.has_value(), "--gdb-machine"},
                                         {options.execution_trace_file.has_value(), "--execution-trace"},
+                                        {!options.profile_files.empty(), "--profile"},
+                                        {!options.log_calls.empty(), "--log-calls"},
+                                        {!options.log_returns.empty(), "--log-returns"},
+                                        {!options.log_accesses.empty(), "--log-accesses"},
                                         {options.pcap_file.has_value(), "--pcap"},
+                                        {options.save_state.has_value(), "--save-state"},
+                                        {options.from_state.has_value(), "--from-state"},
                                         {options.record_file.has_value(), "--record"}}) {
       if (given) throw UsageError(std::string(option) + " goes with run");
     }
@@ -213,8 +247,59 @@ Options parse_args(int argc, char** argv) {
   if (options.gdb_port && (options.coverage_file || options.execution_trace_file)) {
     throw UsageError("--gdb can go back and execute instructions again: not with --coverage or --execution-trace");
   }
+  if (options.from_state && options.record_file) {
+    throw UsageError("--from-state starts in the middle, and a --record'ed scenario runs from the start");
+  }
   if (options.gdb_port && options.timeout) throw UsageError("--gdb waits for a person: not with --timeout-s");
   return options;
+}
+
+// What --profile asks for, or else the scenario's [profile].
+std::optional<ProfileSpec> profile_of(const Options& options, const Scenario& scenario) {
+  std::optional<ProfileSpec> profile = scenario.profile;
+  if (!options.profile_files.empty()) {
+    if (!profile) profile.emplace();
+    profile->files = options.profile_files;
+  }
+  if (!profile) {
+    if (options.profile_from || options.profile_until || options.profile_shortest) {
+      throw UsageError("--profile-from-ms, --profile-until-ms and --profile-shortest-us go with --profile FILE");
+    }
+    return std::nullopt;
+  }
+  profile->from = options.profile_from.value_or(profile->from);
+  profile->until = options.profile_until.value_or(profile->until);
+  profile->shortest = options.profile_shortest.value_or(profile->shortest);
+  return profile;
+}
+
+// --log-calls, --log-returns and --log-accesses.
+std::vector<LogOption> log_options(const Options& options, const Scenario& scenario) {
+  std::vector<LogOption> logs;
+  const std::vector<uint32_t> machines = target_machines(scenario);
+  const auto add = [&](const std::vector<std::string>& wanted, const char* option, const target::Hook& kind) {
+    if (wanted.empty()) return;
+    if (machines.empty()) {
+      throw std::runtime_error(std::string(option) + " needs a machine that runs a target binary, and " + scenario.name + " has none");
+    }
+    LogOption log{.option = option, .kind = kind, .machines = machines};
+    for (const std::string& text : wanted) {
+      // "node:main", but also "mcuboot:main", which is one of an ELF's.
+      const size_t colon = text.find(':');
+      const auto named = std::ranges::find(machines, text.substr(0, colon), [&](uint32_t id) { return scenario.machines[id].name; });
+      if (colon != std::string::npos && named != machines.end()) {
+        log.patterns.push_back({text.substr(colon + 1), *named});
+      } else {
+        log.patterns.push_back({text, std::nullopt});
+      }
+    }
+    logs.push_back(std::move(log));
+  };
+  using On = target::Hook::On;
+  add(options.log_calls, "--log-calls", {.on = On::Call});
+  add(options.log_returns, "--log-returns", {.on = On::Call, .log_return = true});
+  add(options.log_accesses, "--log-accesses", {.on = On::Access});
+  return logs;
 }
 
 // "[MACHINE:]LABEL[=VALUE]": trace records to break at.
@@ -298,6 +383,33 @@ std::optional<std::string> skip_reason(const Scenario& scenario) {
   return std::nullopt;
 }
 
+bool same_file(const fs::path& a, const fs::path& b) {
+  std::error_code error;
+  if (fs::equivalent(a, b, error)) return fs::is_regular_file(a, error);  // /dev/null has room for both
+  return !fs::exists(a, error) && fs::weakly_canonical(a, error) == fs::weakly_canonical(b, error);
+}
+
+// Before anything is written: nothing goes over a scenario that is read, nor over another output.
+void check_outputs(const Options& options, const std::vector<fs::path>& scenarios, const std::vector<fs::path>& profiles) {
+  std::vector<std::pair<std::string, fs::path>> outputs;
+  for (const auto& [option, file] : {std::pair{"--trace", &options.trace_file}, std::pair{"--perfetto", &options.perfetto_file},
+                                     std::pair{"--pcap", &options.pcap_file}, std::pair{"--record", &options.record_file},
+                                     std::pair{"--execution-trace", &options.execution_trace_file},
+                                     std::pair{"--coverage", &options.coverage_file}, std::pair{"--junit", &options.junit_file},
+                                     std::pair{"--save-state", &options.save_state}}) {
+    if (*file) outputs.emplace_back(option, **file);
+  }
+  for (const fs::path& file : profiles) outputs.emplace_back("the profile", file);
+  for (auto output = outputs.begin(); output != outputs.end(); ++output) {
+    const auto& [option, file] = *output;
+    if (std::ranges::any_of(scenarios, [&](const fs::path& scenario) { return same_file(file, scenario); })) {
+      throw UsageError(option + ": " + file.string() + " is the scenario that runs: name another file");
+    }
+    const auto other = std::find_if(outputs.begin(), output, [&](const auto& before) { return same_file(before.second, file); });
+    if (other != output) throw UsageError(other->first + " and " + option + " are the same file, " + file.string());
+  }
+}
+
 // ── costar run ────────────────────────────────────────────────────────
 
 // The trace goes out as the run goes.  A run that fails or times out still
@@ -306,12 +418,22 @@ std::optional<std::string> skip_reason(const Scenario& scenario) {
 // against the whole trace, whatever the filter.
 int run_command(const Options& options, const PlantFactories& plants, const BoardSource& boards) {
   const Scenario scenario = load(options, options.paths.front(), options.overrides, boards);
+  const std::optional<ProfileSpec> profile = profile_of(options, scenario);
+  if (options.gdb_port && profile) {
+    throw UsageError(options.profile_files.empty()
+                         ? "--gdb can go back and execute instructions again: not with " + scenario.name + "'s [profile]"
+                         : "--gdb can go back and execute instructions again: not with --profile");
+  }
   std::optional<Debugger> gdb;
   if (options.gdb_port) {
     const uint32_t machine = gdb_machine(scenario, options.gdb_machine);
     gdb = Debugger{.port = *options.gdb_port, .machine = machine, .waiting = [&scenario, machine](uint16_t port) {
                      const MachineSpec& spec = scenario.machines[machine];
-                     std::cerr << "costar: waiting for GDB on machine " << spec.name << ": gdb " << spec.image->string()
+                     std::string symbols;
+                     for (const fs::path& elf : target::load_firmware(*spec.image, *spec.target).elfs) {
+                       symbols += symbols.empty() ? " " + elf.string() : " -ex 'add-symbol-file " + elf.string() + "'";
+                     }
+                     std::cerr << "costar: waiting for GDB on machine " << spec.name << ": gdb" << symbols
                                << " -ex 'target remote :" << port << "'\n";
                    }};
   }
@@ -323,15 +445,12 @@ int run_command(const Options& options, const PlantFactories& plants, const Boar
     throw std::runtime_error("--record: nothing comes from the host in " + scenario.name + " (no [[bridge]], no --console)");
   }
   if (options.record_file) {
-    std::error_code error;  // the file may not exist yet
     if (HostRecording::golden_of(*options.record_file) == *options.record_file) {
       throw UsageError("--record: " + options.record_file->string() +
                        " is where the trace would go: name the scenario something else, like session.toml");
     }
-    if (fs::equivalent(*options.record_file, scenario.file, error)) {
-      throw UsageError("--record: " + options.record_file->string() + " is the scenario that runs: name another file");
-    }
   }
+  check_outputs(options, {scenario.file}, profile ? profile->files : std::vector<fs::path>{});
   std::optional<HostRecording> recording;
   if (options.record_file) recording.emplace(*options.record_file, scenario, options.overrides);
   TraceOutputs outputs(scenario, trace_filter(scenario, options), options.format,
@@ -351,7 +470,23 @@ int run_command(const Options& options, const PlantFactories& plants, const Boar
                        .before_break = [&outputs] { outputs.sync(); },
                        .gdb = std::move(gdb),
                        .observe = {.coverage = options.coverage_file.has_value(),
-                                   .execution_trace = options.execution_trace_file}};
+                                   .execution_trace = options.execution_trace_file,
+                                   .profile = profile},
+                       .logs = log_options(options, scenario)};
+  std::optional<SavedState> state;
+  if (options.from_state) {
+    state = read_state(*options.from_state);
+    settings.from_state = &*state;
+    std::cerr << std::format("costar: {} is at {} ns\n", options.from_state->string(), state->at);
+  }
+  if (options.save_state) {
+    settings.at_end = [&](World& world, const Run&) {
+      if (const auto why = why_unsaved(scenario, world)) throw std::runtime_error("--save-state: " + *why);
+      // A session's inputs before the state that this run started from may be still to come.
+      const auto inputs = state ? state->inputs : std::vector<LocalEngine::RecordedInput>{};
+      write_state(*options.save_state, state_of(world, scenario, plants, inputs));
+    };
+  }
   if (recording) {
     settings.host_sink = [&recording](Time at, const Endpoint& endpoint, const Frame& frame) {
       recording->add(at, endpoint, frame);
@@ -520,6 +655,18 @@ struct CaseReport {
   }
 };
 
+// Keep a failure's world, for whoever looks into it: a line for summary.txt.
+std::string save_failure(World& world, const TestCase& test, const Options& options, const PlantFactories& plants) {
+  const Scenario& scenario = *test.scenario;
+  if (const auto why = why_unsaved(scenario, world)) return "state: none, as " + *why + "\n";
+  const fs::path file = *test.artifacts / "state.costar";
+  write_state(file, state_of(world, scenario, plants));
+  const bool debugged = std::ranges::any_of(scenario.machines, [](const MachineSpec& m) { return m.target.has_value(); });
+  return std::format("state: state.costar, at {} ns.  To look at it, and go on with a later --until-ms:\n  {} --from-state {}{}\n",
+                     world.now(), reproduce_command(options, test.file, scenario.overrides), shell_word(file.string()),
+                     debugged ? " --gdb 3333" : "");
+}
+
 // Whether the host had no thread or memory left to give.
 bool no_room(const std::exception& error) {
   if (dynamic_cast<const std::bad_alloc*>(&error) != nullptr) return true;
@@ -563,23 +710,30 @@ CaseReport run_case(const TestCase& test, const Options& options, const PlantFac
     RunSettings settings;
     if (artifacts) settings.sink = [&artifacts](const TraceRecord& r) { artifacts->record(r); };
     settings.observe.coverage = options.coverage_file.has_value();
-    const Run run = run_scenario(scenario, plants, settings);
-    if (!run.coverage.empty()) report.coverage = pack(run.coverage);
-
-    std::vector<std::string> problems = run_failures(scenario, run);
-    if (!problems.empty()) report.headline = problems.front();
-    GoldenCheck golden;
-    if (test.golden && scenario.expected_trace && options.update) {
-      golden.actual = report.golden = run.trace.format(scenario.golden_filter);
-    } else if (test.golden) {
-      golden = check_golden(scenario, run.trace, artifacts.has_value());
+    if (scenario.profile && test.artifacts) {  // there, not where runs at the same time would write the same file
+      settings.observe.profile = scenario.profile;
+      for (fs::path& file : settings.observe.profile->files) file = *test.artifacts / file.filename();
     }
-    if (!golden.problem.empty()) {
-      problems.insert(problems.begin(), golden.problem);
-      report.headline = golden.headline;
-    }
-    report.problems = with_reproduce(std::move(problems));
-    if (artifacts) artifacts->finish(report.problems, run, golden);
+    settings.at_end = [&](World& world, const Run& run) {
+      if (!run.coverage.empty()) report.coverage = pack(run.coverage);
+      std::vector<std::string> problems = run_failures(scenario, run);
+      if (!problems.empty()) report.headline = problems.front();
+      GoldenCheck golden;
+      if (test.golden && scenario.expected_trace && options.update) {
+        golden.actual = report.golden = run.trace.format(scenario.golden_filter);
+      } else if (test.golden) {
+        golden = check_golden(scenario, run.trace, artifacts.has_value());
+      }
+      if (!golden.problem.empty()) {
+        problems.insert(problems.begin(), golden.problem);
+        report.headline = golden.headline;
+      }
+      report.problems = with_reproduce(std::move(problems));
+      if (!artifacts) return;
+      const std::string state = report.problems.empty() ? "" : save_failure(world, test, options, plants);
+      artifacts->finish(report.problems, run, golden, state);
+    };
+    run_scenario(scenario, plants, settings);
   } catch (const std::exception& error) {
     report = {.problems = with_reproduce({error.what()}), .headline = error.what(), .starved = no_room(error)};
     if (artifacts) artifacts->abandon("FAIL", report.problems);
@@ -658,6 +812,7 @@ int test_command(const Options& options, const PlantFactories& plants, const Boa
       send(run_case(test, options, plants, /*isolated=*/true, send).pack());
     });
   }
+  check_outputs(options, scenario_files(options.paths), {});
   std::vector<WorkResult> works(cases.size());  // of finished cases, until reported
   std::vector<Result> results;
   CoverageByFile coverage;

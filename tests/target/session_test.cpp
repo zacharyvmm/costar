@@ -4,11 +4,24 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <functional>
 #include <future>
+#include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "costar/cli.hpp"
+#include "costar/cli_firmware.hpp"
+#include "costar/saved_state.hpp"
 #include "costar/session.hpp"
+#include "costar/session_engine.hpp"
+#include "costar/target/state_io.hpp"
+#include "costar/target/translate/digest.hpp"
 #include "toy.hpp"
 
 using namespace costar;
@@ -25,6 +38,27 @@ const BoardSource& toy_boards() {
   return boards;
 }
 
+// The same with a stub, whose bit 0 is set once it was read.
+const BoardSource& boards_with_a_stub() {
+  static const target::Catalog types = [] {
+    target::Catalog all = toy::types();
+    all.peripherals["stub"] = target::catalog().peripherals.at("stub");
+    return all;
+  }();
+  static const BoardSource boards{.load =
+                                      [](const std::string& name, const std::vector<std::filesystem::path>& dirs) {
+                                        target::BoardSpec board = toy_boards().load(name, dirs);
+                                        board.peripherals.push_back({.type = "stub",
+                                                                     .name = "clocks",
+                                                                     .base = 0x4000'4000,
+                                                                     .size = 0x20,
+                                                                     .registers = {{.name = "ready", .offset = 0, .set = 1, .after_reads = 1}}});
+                                        return board;
+                                      },
+                                  .types = &types};
+  return boards;
+}
+
 Scenario parse(const std::string& text) { return parse_scenario(text, "test.toml", {}, {}, toy_boards()); }
 
 std::string quoted(const std::filesystem::path& file) { return "\"" + file.generic_string() + "\""; }
@@ -35,7 +69,7 @@ std::string target_machine(const std::string& name, const std::filesystem::path&
 
 // A ticker whose frames go to a machine without firmware, which can answer; a
 // counter that never sleeps; and an EEPROM on a passive machine.
-Scenario world_scenario() {
+const std::string& world_text() {
   static const std::string text =
       target_machine("ticker", toy::ticker(50'000).write("session_ticker"),
                      "devices = [{ name = \"console\", board_device = \"uart\" }]") +
@@ -53,8 +87,9 @@ target = "ticker.pins"
 register = 1
 value = 5
 )";
-  return parse(text);
+  return text;
 }
+Scenario world_scenario() { return parse(world_text()); }
 
 Input deliver(Time at, uint32_t machine, const char* device, uint8_t byte) {
   return {.kind = Input::Kind::Deliver, .at = at, .target = {machine, device}, .data = {byte}};
@@ -106,6 +141,21 @@ TEST_CASE("a scenario's target machines have their board's devices, under names 
   CHECK(trace.find("4000000 m0 set pins[1]=5\n") != std::string::npos);
 }
 
+TEST_CASE("a machine's memories hold several files, and each ELF's variables have its name") {
+  toy::Program boot, app;
+  boot.label("start").jump("start").variable("counter", toy::kRam);
+  app.label("start").jump("start").variable("counter", toy::kRam + 8);
+  const auto boot_file = boot.write("session_boot"), app_file = app.write("session_app");
+  const Scenario s = parse("[[machine]]\nname = \"m\"\nboard = \"toy\"\nimages = [{ file = " + quoted(boot_file) +
+                           ", name = \"boot\" }]\nsymbols = [{ file = " + quoted(app_file) + ", check = false }]\n");
+  CHECK(s.machines[0].image == boot_file);
+  Session session(s, {});
+  CHECK(session.find_variable(0, "boot:counter").address == toy::kRam);
+  CHECK(session.find_variable(0, "session_app:counter").address == toy::kRam + 8);
+  CHECK_THROWS_WITH_AS(session.find_variable(0, "counter"), doctest::Contains("use boot:counter or session_app:counter"),
+                       std::invalid_argument);
+}
+
 TEST_CASE("a scenario with a target machine that can't be is an error that says why") {
   const auto file = toy::counter().write("errors");
   const auto check = [](const std::string& text, const char* why) {
@@ -121,6 +171,12 @@ TEST_CASE("a scenario with a target machine that can't be is an error that says 
   check(machine + "board = \"toy\"\ndevices = [{ name = \"x\", board_device = \"y\" }]", "board toy has no device \"y\"");
   check(machine + "board = \"toy\"\ndevices = [{ name = \"pins\", board_device = \"uart\" }]", "two devices are named 'pins'");
   check("[[machine]]\nname = \"m\"\nboard = \"toy\"", "a board goes with a target binary");
+  check(machine + "images = [\"x\"]", "give either image or images");
+  check(machine + "board = \"toy\"\nsymbols = \"x\"", "symbols must be an array of ELF files");
+  const std::string images = "[[machine]]\nname = \"m\"\nboard = \"toy\"\nimages = [{ file = " + quoted(file);
+  check(images + ", at = 1 }]", "images, file 1: unknown key 'at'");
+  check(images + ", format = \"exe\" }]", "format must be elf, hex, srec, uf2, uimage or binary");
+  check(images + ", name = \"a:b\" }]", "a name can't have a colon");
   check("quantum_us = 0", "the quantum must be positive");
   check(target_machine("m", file) + "[[input]]\ntarget = \"m.uart\"\nsymbol = \"count\"\nwrite = \"x\"", "is a machine");
   check(target_machine("m", file) + "[[input]]\ntarget = \"m\"\nsymbol = \"count\"\nregister = 1", "symbol goes with write");
@@ -133,6 +189,76 @@ TEST_CASE("a scenario with a target machine that can't be is an error that says 
                        std::invalid_argument);
   CHECK_THROWS_WITH_AS(world.add_machine(file, target::TargetSpec{.board = {.name = "b", .core = {.type = "rv32imac"}}}),
                        doctest::Contains("is for Arm, and board b has a rv32imac"), std::invalid_argument);
+}
+
+TEST_CASE("a scenario has hooks, calls that it expects, and a profile") {
+  const std::string machine = target_machine("m", toy::counter().write("hooked"), "log_calls = [\"a\", \"b*\"]\nlog_accesses = \"uart\"");
+  const Scenario s = parse(machine + R"(
+[[hook]]
+name = "failing"
+call = ["alloc", "calloc"]
+arguments = { size = 64, 1 = "x", zero = true }
+skip = 2
+times = 1
+return = -12
+from_ms = 1
+[[hook]]
+watch = "counter"
+accesses = "write"
+bytes = 2
+[[expect.call]]
+function = "led_set"
+arguments = { on = true }
+returns = 0
+times = 3
+before_ms = 7
+[[expect.call]]
+machine = "m"
+function = "panic"
+times = 0
+[profile]
+file = "cpu.folded"
+from_ms = 2
+)");
+  using target::Hook;
+  const std::vector<Hook>& hooks = s.machines[0].target->hooks;
+  REQUIRE(hooks.size() == 6);
+  CHECK(hooks[0].what == std::vector<std::string>{"a", "b*"});
+  CHECK(hooks[0].name.empty());
+  CHECK(hooks[1].on == Hook::On::Access);
+  CHECK(hooks[2].returned == "0");  // what is only looked at comes before what may answer a call
+  CHECK(hooks[2].until == milliseconds(7));
+  CHECK(hooks[3].what == std::vector<std::string>{"panic"});
+  CHECK(hooks[4].name == "failing");
+  CHECK(hooks[4].what == std::vector<std::string>{"alloc", "calloc"});
+  CHECK(std::ranges::is_permutation(hooks[4].arguments, std::vector<Hook::Named>{{"size", "64"}, {"1", "x"}, {"zero", "true"}}));
+  CHECK((hooks[4].after == 2 && hooks[4].times == 1 && hooks[4].from == milliseconds(1)));
+  CHECK(hooks[4].result == -12);
+  CHECK((hooks[5].on == Hook::On::Watch && hooks[5].size == 2 && !hooks[5].reads && hooks[5].writes));
+  REQUIRE(s.expectations.size() == 2);
+  CHECK(s.expectations[0].times == 3);
+  CHECK(s.expectations[0].call == "led_set(on=true) returning 0");
+  CHECK_FALSE(s.expectations[1].present);
+  REQUIRE(s.profile.has_value());
+  CHECK(s.profile->from == milliseconds(2));
+
+  const auto refused = [&](const std::string& text, const char* why) {
+    CHECK_THROWS_WITH_AS(parse(machine + text), doctest::Contains(why), std::runtime_error);
+  };
+  refused("[[hook]]\nname = \"x\"", "hook 1 needs one of call, at, watch, interrupt and access");
+  refused("[[hook]]\ncall = \"x\"\nat = \"y\"", "needs one of call");
+  refused("[[hook]]\nwatch = \"x\"\nreturn = 1", "return goes with call");
+  refused("[[hook]]\ninterrupt = \"x\"\nregisters = { r0 = 1 }", "registers goes with call or at");
+  refused("[[hook]]\ncall = \"x\"\naccesses = \"write\"", "accesses goes with watch or access");
+  refused("[[hook]]\nmachine = \"n\"\ncall = \"x\"", "n");
+  refused("[[expect.call]]\nmachine = \"m\"", "function");
+  refused("[profile]\nfrom_ms = 1", "needs a file");
+  refused(target_machine("other", toy::counter().write("hooked")) + "[[hook]]\ncall = \"x\"", "needs a machine: several run target binaries");
+  CHECK_THROWS_WITH_AS(parse("[[machine]]\nname = \"p\"\n[[hook]]\ncall = \"x\""), doctest::Contains("runs a target binary"), std::runtime_error);
+
+  // Whether the firmware has them is known once it is there.
+  World world;
+  CHECK_THROWS_WITH_AS(build_world(s, world), doctest::Contains("a"), std::invalid_argument);
 }
 
 TEST_CASE("an input can write a variable of the firmware") {
@@ -229,6 +355,229 @@ TEST_CASE("a clone of target machines goes on from the same point") {
   copy->seek(milliseconds(19));
   session.seek(milliseconds(19));
   check_same(session, *copy);
+}
+
+TEST_CASE("a session goes on from another's state in a file") {
+  const Scenario s = world_scenario();
+  const auto file = toy::ticker(50'000).write("session_state").replace_extension(".costar");
+  Session session(s, {});
+  run(session, milliseconds(2));
+  session.input(deliver(milliseconds(3), 1, "uart", 7));  // still to come
+  run(session, milliseconds(2) + 500);
+  session.save_state(file);
+  const auto setup = std::make_shared<const SessionSetup>(
+      SessionSetup{.scenario = s, .plants = {}, .state = std::make_shared<const SavedState>(read_state(file))});
+  Session again(setup);
+  CHECK(again.status().now == milliseconds(2) + 500);
+  check_same(session, again);
+  run(session, milliseconds(400));
+  run(again, milliseconds(400));  // long enough to drop keyframes
+  check_same(session, again);
+  again.seek(milliseconds(5));
+  session.seek(milliseconds(5));
+  check_same(session, again);
+  const std::unique_ptr<Session> copy = again.clone();
+  check_same(session, *copy);
+  CHECK_THROWS_WITH_AS(again.seek(milliseconds(2)), doctest::Contains("started from a state at 2000500 ns"), std::invalid_argument);
+}
+
+TEST_CASE("a saved state goes on only with what its run depends on") {
+  const auto scenario = [](const std::string& text) { return parse_scenario(text, "test.toml", {}, {}, boards_with_a_stub()); };
+  const std::string text = world_text() + "[[hook]]\nmachine = \"ticker\"\nname = \"told\"\nat = \"0x20\"\nskip = 3\n";
+  const Scenario s = scenario(text);
+  World world;
+  build_world(s, world);
+  world.run_until(milliseconds(2));
+  const SavedState saved = state_of(world, s, {});
+  const auto refused = [&](const Scenario& other, const char* why) {
+    CAPTURE(why);
+    World again;
+    build_world(other, again);
+    CHECK_THROWS_WITH_AS(go_to_state(again, other, saved), doctest::Contains(why), std::runtime_error);
+  };
+  const auto goes_on = [&](const Scenario& other) {
+    World again;
+    build_world(other, again);
+    CHECK_NOTHROW(go_to_state(again, other, saved));
+    CHECK(again.trace().records() == world.trace().records());
+  };
+  goes_on(s);
+
+  // None of these shows in the state at power-on, or in this one.
+  Scenario other = s;
+  other.inputs[0].value = 6;
+  refused(other, "it has other inputs");
+  other = s;
+  other.inputs[0].at += 1;
+  refused(other, "it has other inputs");
+  other = s;
+  other.machines[0].target->board.peripherals.back().registers[0].set = 2;
+  refused(other, "machine 'ticker' has another board");
+  other = s;
+  other.machines[1].target->board.unmodelled = target::Unmodelled::Warn;
+  refused(other, "machine 'counter' has another board");
+  other = s;
+  other.machines[0].target->hooks[0].name = "said";
+  refused(other, "machine 'ticker' has other hooks");
+  other = s;
+  other.wires[0].latency += 1;
+  refused(other, "it has other wires");
+  other = s;
+  other.quantum = microseconds(7);
+  refused(other, "it has another quantum");
+
+  // These don't matter to what comes.
+  other = s;
+  other.name = "another", other.duration = milliseconds(9), other.stall_limit = 12345;
+  other.wires[0].protocol = "uart";
+  other.machines[0].target->translate = target::translate::Mode::Off;
+  other.profile = ProfileSpec{.files = {"cpu.folded"}};
+  goes_on(other);
+}
+
+TEST_CASE("a saved state is of the firmware that ran, not of what its file holds since") {
+  const auto file = toy::counter().write("session_rebuilt");
+  const Scenario s = parse(target_machine("m", file));
+  World world;
+  build_world(s, world);
+  world.run_until(milliseconds(1));
+  toy::ticker(50'000).write("session_rebuilt");
+  const SavedState saved = state_of(world, s, {});
+  World rebuilt;
+  build_world(s, rebuilt);
+  CHECK_THROWS_WITH_AS(go_to_state(rebuilt, s, saved), doctest::Contains("machine 'm' has other firmware"), std::runtime_error);
+  toy::counter().write("session_rebuilt");
+  World same;
+  build_world(s, same);
+  CHECK_NOTHROW(go_to_state(same, s, saved));
+}
+
+TEST_CASE("a debugger's break changes no saved state, and leaves it") {
+  const Scenario s = world_scenario();
+  const auto run_to = [&](World& world, bool breaks) {
+    if (breaks) world.break_at(milliseconds(3), [] {});  // still to come, as the input is
+    build_world(s, world);
+    world.run_until(milliseconds(2));
+  };
+  World plain, broken;
+  run_to(plain, false), run_to(broken, true);
+  for (World* from : {&plain, &broken}) {
+    const SavedState saved = state_of(*from, s, {});
+    for (const bool breaks : {false, true}) {
+      World again;
+      int stops = 0;
+      build_world(s, again);
+      go_to_state(again, s, saved);
+      if (breaks) again.break_at(milliseconds(5), [&] { ++stops; });
+      again.run_until(milliseconds(8));
+      World whole;
+      build_world(s, whole);
+      whole.run_until(milliseconds(8));
+      CHECK(again.trace().records() == whole.trace().records());
+      CHECK(whole.trace().format().find("4000000 m0 set pins[1]=5") != std::string::npos);
+      CHECK(stops == (breaks ? 1 : 0));
+    }
+  }
+}
+
+TEST_CASE("the command line saves a session's inputs again") {
+  const auto scenario_file = toy::ticker(50'000).write("resaved").replace_extension(".toml");
+  std::ofstream(scenario_file) << world_text();
+  const Scenario s = load_scenario(scenario_file, {}, {}, toy_boards());
+  const auto first = std::filesystem::path(scenario_file).replace_extension(".1.costar");
+  const auto second = std::filesystem::path(scenario_file).replace_extension(".2.costar");
+  Session session(s, {});
+  run(session, milliseconds(2));
+  session.input(deliver(milliseconds(6), 1, "uart", 7));
+  run(session, milliseconds(2) + 500);
+  session.save_state(first);
+
+  std::vector<std::string> words{"costar", "run", scenario_file.string(), "--from-state", first.string(), "--until-ms", "3",
+                                 "--save-state", second.string()};
+  std::vector<char*> args;
+  for (std::string& word : words) args.push_back(word.data());
+  REQUIRE(cli::main(static_cast<int>(args.size()), args.data(), {}, toy_boards()) == 0);
+
+  Session again(std::make_shared<const SessionSetup>(
+      SessionSetup{.scenario = s, .plants = {}, .state = std::make_shared<const SavedState>(read_state(second))}));
+  run(session, milliseconds(9));
+  run(again, milliseconds(9));
+  check_same(session, again);
+}
+
+TEST_CASE("a state that lacks an input that it waits for is refused") {
+  const Scenario s = world_scenario();
+  Session session(s, {});
+  run(session, milliseconds(2));
+  session.input(deliver(milliseconds(6), 1, "uart", 7));
+  run(session, milliseconds(2) + 500);
+  const auto file = toy::ticker(50'000).write("session_lacks").replace_extension(".costar");
+  session.save_state(file);
+  SavedState state = read_state(file);
+  REQUIRE(state.inputs.size() == 1);
+  state.inputs.clear();
+  World world;
+  build_world(s, world);
+  CHECK_THROWS_WITH_AS(go_to_state(world, s, state), doctest::Contains("waits for an input at 6000000 ns"), std::runtime_error);
+}
+
+TEST_CASE("a file with a state says what it is, and asks for no more memory than it has bytes") {
+  const Scenario s = world_scenario();
+  World world;
+  build_world(s, world);
+  const auto file = toy::ticker(50'000).write("session_layout").replace_extension(".costar");
+  write_state(file, state_of(world, s, {}));
+  std::ifstream in(file, std::ios::binary);
+  const std::string content{std::istreambuf_iterator<char>(in), {}};
+  const size_t line = content.find('\n') + 1, end = content.find('\n', line);
+  CHECK(content.substr(line, end - line).starts_with("format 4, costar "));
+
+  const auto refused = [&](std::string changed, const char* why) {
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << changed;
+    CHECK_THROWS_WITH_AS(read_state(file), doctest::Contains(why), std::runtime_error);
+  };
+  const size_t bits_at = content.find("-bit, ", line) - 2;
+  REQUIRE(bits_at < end);
+  std::string other = content;
+  other.replace(bits_at, 2, "16");
+  refused(other, "was saved by another costar");
+
+  // A length that isn't there, with the right checksum.
+  target::StateIo io;
+  std::string scenario, overrides;
+  Time at = 0;
+  uint64_t parts = uint64_t{1} << 60;
+  io(scenario, overrides, at, parts);
+  const std::vector<uint8_t> bytes = io.take();
+  const uint64_t checksum = target::translate::checksum(bytes);
+  std::string damaged = content.substr(0, end + 1);
+  damaged.append(reinterpret_cast<const char*>(&checksum), sizeof checksum);
+  damaged.append(bytes.begin(), bytes.end());
+  refused(damaged, "too short");
+}
+
+TEST_CASE("a machine's damaged state asks for no more memory than it has bytes, wherever it is damaged") {
+  const Scenario s = parse("[[machine]]\nname = \"host\"\ndevices = [{ name = \"link\", kind = \"channel\" }]\n");
+  World world;
+  build_world(s, world);
+  const World::Saved whole = world.save();
+  REQUIRE(whole.size() == 2);
+  const uint64_t many = uint64_t{1} << 58;
+  size_t refused = 0;
+  for (size_t at = 0; at + sizeof many <= whole[1].size(); ++at) {
+    CAPTURE(at);
+    World::Saved damaged = whole;
+    std::memcpy(damaged[1].data() + at, &many, sizeof many);
+    World again;
+    build_world(s, again);
+    try {
+      again.restore(damaged, {});
+    } catch (const std::runtime_error& error) {
+      CHECK(std::string(error.what()).find("too short") != std::string::npos);
+      ++refused;
+    }
+  }
+  CHECK(refused > 2);
 }
 
 TEST_CASE("a session runs to a symbol, and past it") {
@@ -349,6 +698,78 @@ TEST_CASE("a bit field's size is that of its own bytes, not of its type") {
   CHECK(trim.bit_size == 5);
   CHECK(trim.size == 1);
   CHECK(session.find_variable(0, "settings.total").size == 8);
+}
+
+TEST_CASE("a profile or coverage that one machine can't have leaves the others as they were") {
+  const std::filesystem::path firmware = std::filesystem::path(COSTAR_TARGET_TEST_DATA) / "tooling" / "tooling.elf";
+  const std::filesystem::path stripped = std::filesystem::temp_directory_path() / "costar_session_stripped.elf";
+  {
+    std::ifstream in(firmware, std::ios::binary);
+    std::string bytes{std::istreambuf_iterator<char>(in), {}};
+    REQUIRE(bytes.size() > 52);
+    std::fill_n(bytes.begin() + 32, 4, '\0');  // e_shoff
+    std::fill_n(bytes.begin() + 48, 4, '\0');  // e_shnum, e_shstrndx
+    std::ofstream(stripped, std::ios::binary) << bytes;
+  }
+  static const target::Catalog types = [] {
+    target::Catalog all = target::catalog();
+    for (const auto& [name, make] : toy::types().cores) all.cores[name] = make;
+    for (const auto& [name, make] : toy::types().peripherals) all.peripherals[name] = make;
+    return all;
+  }();
+  const BoardSource boards{.load =
+                               [](const std::string& name, const std::vector<std::filesystem::path>& dirs) {
+                                 return name == "toy" ? toy::board(10'000'000) : board_files().load(name, dirs);
+                               },
+                           .types = &types};
+  const auto machine = [](const char* name, const char* board, const std::filesystem::path& image) {
+    return std::format("[[machine]]\nname = \"{}\"\nboard = \"{}\"\nimage = {}\n", name, board, quoted(image));
+  };
+  const std::filesystem::path dir = std::filesystem::path(COSTAR_BOARDS_DIR).parent_path() / "python" / "tests" / "boards";
+  const auto scenario = [&](const std::string& second) {
+    return parse_scenario(machine("first", "hifive1", firmware) + second, "test.toml", {dir}, {}, boards);
+  };
+  constexpr Time kEnd = milliseconds(2);
+  const auto records_of = [](const Scenario& s, const std::function<void(World&)>& before) {
+    World world;
+    build_world(s, world);
+    world.run_until(microseconds(100));
+    before(world);
+    world.run_until(kEnd);
+    return world.trace().records();
+  };
+
+  // Its images have no symbols.
+  const Scenario nameless = scenario(machine("second", "hifive1", stripped));
+  const std::filesystem::path folded = std::filesystem::temp_directory_path() / "costar_session_cpu.folded";
+  LocalEngine engine(std::make_shared<SessionSetup>(SessionSetup{.scenario = nameless}));
+  for (int tries = 0; tries < 2; ++tries) {
+    CHECK_THROWS_WITH_AS(engine.start_profile({.files = {folded}}), doctest::Contains("machine 'second' has no symbols"), std::runtime_error);
+  }
+  CHECK_THROWS_WITH_AS(engine.stop_profile(), "there is no profile to stop", std::invalid_argument);
+  engine.start({.until = kEnd});
+  while (engine.status().running) engine.run_slice();
+  CHECK(engine.status().error.empty());
+  CHECK(engine.status().now == kEnd);
+  engine.seek(microseconds(100));
+  CHECK(engine.status().now == microseconds(100));
+  CHECK(!std::filesystem::exists(folded));
+
+  // Its core can't be observed, which shows once the first one is.
+  const Scenario unseen = scenario(machine("second", "toy", toy::counter().write("session_unseen")));
+  const auto plain = records_of(unseen, [](World&) {});
+  CHECK(!plain.empty());
+  CHECK(records_of(unseen, [&](World& world) {
+          CHECK_THROWS_WITH_AS(cli::FirmwareObservers(unseen, world, {.coverage = true}), doctest::Contains("this core can't be observed"),
+                               std::runtime_error);
+        }) == plain);
+  // One that is never finished, as where a run fails.
+  const Scenario alone = scenario("");
+  CHECK(records_of(alone, [&](World& world) {
+          const cli::FirmwareObservers unfinished(alone, world, {.coverage = true, .profile = ProfileSpec{.files = {folded}}});
+          world.run_until(microseconds(200));
+        }) == records_of(alone, [](World&) {}));
+  std::filesystem::remove(stripped);
 }
 
 TEST_CASE("a run stops at the end of the quantum that has a matching record") {

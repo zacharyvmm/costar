@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "costar/cli_firmware.hpp"
+#include "costar/saved_state.hpp"
 #include "costar/scenario.hpp"
 #include "costar/session.hpp"
 #include "costar/world.hpp"
@@ -33,6 +34,21 @@ struct Debugger {
   std::function<void(uint16_t port)> waiting;  // for GDB to connect
 };
 
+struct Run;
+
+// What a --log-... option asks for: a hook on each machine for the patterns that
+// are for it, or that are for all and match something there.
+struct LogOption {
+  struct Pattern {
+    std::string text;
+    std::optional<uint32_t> machine;
+  };
+  const char* option;
+  target::Hook kind;
+  std::vector<uint32_t> machines;  // those that run target binaries
+  std::vector<Pattern> patterns = {};
+};
+
 struct RunSettings {
   std::optional<Time> until = {};       // none: the scenario's duration
   bool realtime = false;                // scenarios with host bridges, and console runs, always are
@@ -49,6 +65,9 @@ struct RunSettings {
   std::optional<Debugger> gdb = {};
   FirmwareObservers::Options observe = {};
   World::HostSink host_sink = {};  // each frame from the host (World::record_host())
+  const SavedState* from_state = nullptr;  // where the run starts, instead of when the power comes on
+  std::vector<LogOption> logs = {};
+  std::function<void(World&, const Run&)> at_end = {};  // while the world is still there
 };
 
 // What a run leaves to check.

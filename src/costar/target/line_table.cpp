@@ -317,6 +317,17 @@ const LineTable::Row* LineTable::at(uint32_t address) const {
   return address < it->end ? &*it : nullptr;
 }
 
+void LineTable::add(const LineTable& other) {
+  const auto first_file = static_cast<uint32_t>(files.size());
+  files.insert(files.end(), other.files.begin(), other.files.end());
+  for (Row row : other.rows) {
+    row.file += first_file;
+    rows.push_back(row);
+  }
+  std::ranges::stable_sort(rows, {}, &Row::begin);
+  code.insert(code.end(), other.code.begin(), other.code.end());
+}
+
 LineTable load_line_table(const std::filesystem::path& file) {
   std::ifstream in(file, std::ios::binary);
   if (!in) throw std::runtime_error(file.string() + ": can't be read");

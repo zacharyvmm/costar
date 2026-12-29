@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -12,6 +13,7 @@
 #include "costar/target/bus.hpp"
 #include "costar/target/core.hpp"
 #include "costar/target/peripheral.hpp"
+#include "costar/target/svd.hpp"
 
 namespace costar::target {
 
@@ -40,6 +42,20 @@ struct AliasSpec {
   uint32_t size;
 };
 
+// A register of a "stub" peripheral (stub.hpp).
+struct StubRegister {
+  std::string name;
+  uint32_t offset;
+  uint32_t value = 0;               // at reset
+  uint32_t writable = UINT32_MAX;   // the bits that keep what is written
+  // These bits change by themselves: with the read after `after_reads` others, or
+  // `after` ns, counted from reset, or from the last write to register `after_write`.
+  uint32_t set = 0, clear = 0;
+  uint64_t after_reads = 0;
+  Time after = 0;
+  std::string after_write = {};
+};
+
 struct PeripheralSpec {
   std::string type;  // a name in Catalog::peripherals
   std::string name;  // unique on the board: "usart2"
@@ -47,7 +63,18 @@ struct PeripheralSpec {
   uint32_t size;
   std::vector<unsigned> irqs = {};  // interrupt lines, in the order the type documents
   Params params = {};
+  std::vector<StubRegister> registers = {};  // "stub" only
 };
+
+// What happens when firmware uses a peripheral that no model covers.
+enum class Unmodelled {
+  Stop,  // the machine stops, or the core has a bus error
+  Warn,  // it goes on, with a warning: registers read as they were written
+  Svd,   // the same, for registers that the SVD file has
+};
+
+// "stop", "warn" or "svd"
+std::optional<Unmodelled> parse_unmodelled(std::string_view name);
 
 // Everything needed to build a chip and its board.  Plain data: read from a
 // board file, or generated.
@@ -57,6 +84,10 @@ struct BoardSpec {
   std::vector<MemorySpec> memories;
   std::vector<AliasSpec> aliases = {};
   std::vector<PeripheralSpec> peripherals = {};
+  // The registers of the chip, for their names and reset values (svd.hpp).
+  // nullptr: unknown.
+  std::shared_ptr<const Svd> svd = {};
+  Unmodelled unmodelled = Unmodelled::Stop;
   // Different for each machine of a world, so that two of the same board aren't
   // the same device: not from the board file.
   uint64_t serial = 0;

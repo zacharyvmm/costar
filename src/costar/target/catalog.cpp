@@ -6,6 +6,7 @@
 #include "costar/target/riscv/hart.hpp"
 #include "costar/target/nrf/model.hpp"
 #include "costar/target/stm32/model.hpp"
+#include "costar/target/stub.hpp"
 
 namespace costar::target {
 
@@ -17,6 +18,7 @@ const Catalog& catalog() {
     arm::add_core_types(types.cores);
     arm::add_stellaris_types(types.peripherals);
     riscv::add_types(types);
+    types.peripherals["stub"] = make_stub;
     return types;
   }();
   return all;

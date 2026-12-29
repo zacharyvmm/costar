@@ -194,6 +194,11 @@ class Machine {
   std::vector<CpuRegister> registers();
   void check_register(const std::string& name);
   void write_register(const std::string& name, uint64_t value);
+  // Throws std::invalid_argument if this machine runs something else.
+  target::TargetCpu& target_cpu();
+  // The function it is about to start isn't executed, but returns `value`
+  // (target::TargetCpu::return_from_call()).
+  void return_from_call(int64_t value);
   // Where it is.  An address has no size (0).
   Symbol find_variable(const std::string& name);
   // Let a CPU that runs ahead do everything it does before now(), so that the

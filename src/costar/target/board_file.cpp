@@ -32,7 +32,8 @@ class Loader {
  public:
   BoardSpec load(const fs::path& file) {
     read(file, "");
-    BoardSpec board{.name = name_, .core = core(), .memories = memories(), .aliases = aliases(), .peripherals = peripherals()};
+    BoardSpec board{.name = name_, .core = core(), .memories = memories(), .aliases = aliases(), .peripherals = peripherals(),
+                    .svd = svd_, .unmodelled = unmodelled_};
     check_overlaps(board);
     check_aliases(board);
     return board;
@@ -95,6 +96,18 @@ class Loader {
         const auto name = node->value<std::string>();
         if (!name) fail(*node, "name must be a string");
         name_ = *name;
+      } else if (key == "svd") {
+        const auto file = node->value<std::string>();
+        if (!file) fail(*node, "svd must be a file's name");
+        try {
+          svd_ = shared_svd(fs::path(file_).parent_path() / *file);
+        } catch (const std::exception& error) {
+          fail(*node, error.what());
+        }
+      } else if (key == "unmodelled") {
+        const auto mode = parse_unmodelled(node->value<std::string>().value_or(""));
+        if (!mode) fail(*node, "unmodelled must be \"stop\", \"warn\" or \"svd\"");
+        unmodelled_ = *mode;
       } else if (key == "core") {
         merge(core_, "core", *node, "[core]");
       } else if (key == "memory" || key == "alias" || key == "peripheral") {
@@ -182,6 +195,18 @@ class Loader {
       return all;
     }
 
+    std::vector<StubRegister> registers() {
+      const toml::node* node = take("registers");
+      if (node == nullptr) return {};
+      if (!node->is_array()) fail(*node, "registers must be a list of tables");
+      std::vector<StubRegister> all;
+      for (const toml::node& item : *node->as_array()) {
+        if (!item.is_table()) fail(*node, "registers must be a list of tables");
+        all.push_back(stub_register(*item.as_table(), *node, all.size() + 1));
+      }
+      return all;
+    }
+
     Params params() {
       Params all;
       for (size_t i = 0; i < used_.size(); ++i) {
@@ -211,6 +236,47 @@ class Loader {
         return entry_.keys[i].second.node();
       }
       return nullptr;
+    }
+
+    // Of the list that starts at `list`, which is what messages can point to.
+    StubRegister stub_register(const toml::table& table, const toml::node& list, size_t position) const {
+      StubRegister reg{.name = std::format("register {}", position), .offset = 0};
+      const std::string which = std::format("registers, number {}: ", position);
+      bool has_offset = false;
+      for (const auto& [key, node] : table) {
+        const auto text = node.value_exact<std::string>();
+        const auto count = node.value_exact<int64_t>();
+        const auto word = [&] {
+          if (!count || *count < 0 || static_cast<uint64_t>(*count) > kWord) {
+            fail(list, std::format("{}{} must be a whole number from 0 to {}", which, key.str(), kWord));
+          }
+          return static_cast<uint32_t>(*count);
+        };
+        if (key == "name" || key == "after_write") {
+          if (!text) fail(list, std::format("{}{} must be a string", which, key.str()));
+          (key == "name" ? reg.name : reg.after_write) = *text;
+        } else if (key == "offset") {
+          reg.offset = word();
+          has_offset = true;
+        } else if (key == "value") {
+          reg.value = word();
+        } else if (key == "writable") {
+          reg.writable = word();
+        } else if (key == "set") {
+          reg.set = word();
+        } else if (key == "clear") {
+          reg.clear = word();
+        } else if (key == "after_reads") {
+          reg.after_reads = word();
+        } else if (key == "after_ns" || key == "after_us" || key == "after_ms") {
+          if (reg.after != 0) fail(list, which + "give only one of after_ns, after_us and after_ms");
+          reg.after = word() * (key == "after_ns" ? Time{1} : key == "after_us" ? Time{1000} : Time{1'000'000});
+        } else {
+          fail(list, std::format("{}unknown key '{}'", which, key.str()));
+        }
+      }
+      if (!has_offset) fail(list, which + "it needs an offset");
+      return reg;
     }
 
     uint64_t number(const toml::node& node, std::string_view key, uint64_t most) const {
@@ -290,7 +356,11 @@ class Loader {
                      .base = static_cast<uint32_t>(reader.number("base", kWord)),
                      .size = static_cast<uint32_t>(reader.number("size", kWord)),
                      .irqs = reader.numbers("irqs"),
-                     .params = reader.params()});
+                     .registers = reader.registers()});
+      all.back().params = reader.params();
+      if (all.back().type != "stub" && !all.back().registers.empty()) {
+        throw std::runtime_error(std::format("{}: [peripheral.{}]: registers are for type \"stub\"", entry.where, entry.name));
+      }
       check_range(entry, "peripheral", all.back().base, all.back().size);
     }
     return all;
@@ -347,6 +417,8 @@ class Loader {
   std::map<const toml::node*, std::string> places_;  // only looked up, never iterated
 
   std::string name_;
+  std::shared_ptr<const Svd> svd_;
+  Unmodelled unmodelled_ = Unmodelled::Stop;
   Entry core_;
   std::vector<Entry> memories_, aliases_, peripherals_;
 };

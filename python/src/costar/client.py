@@ -21,6 +21,7 @@ from costar.v1 import costar_pb2 as pb
 from costar.v1 import costar_pb2_grpc as pb_grpc
 from costar.values import Variable
 
+Patterns = Union[str, int, Sequence[Union[str, int]]]
 Data = Union[str, bytes]
 
 # ── Virtual time: integers in nanoseconds ─────────────────────────────
@@ -73,6 +74,11 @@ def _call(method, request, **kwargs):
 
 def _bytes(data: Data) -> bytes:
     return data.encode() if isinstance(data, str) else bytes(data)
+
+
+def _hook_value(value: Any) -> str:
+    """As costar writes values: true, 5, "text"."""
+    return str(value).lower() if isinstance(value, bool) else str(value)
 
 
 def _symbol(name: Union[str, int]) -> str:
@@ -138,11 +144,12 @@ class Status:
     realtime: bool
     at_symbol: bool = False  # stopped where run_to() asked, and still there
     symbol_hits: int = 0  # how often the last run_to() came to its symbol
+    inputs: int = 0  # how many it was ever given
 
     @staticmethod
     def _of(status: pb.SessionStatus) -> "Status":
         return Status(status.session, status.name, status.now_ns, status.running, status.run_until_ns,
-                      status.trace_length, status.error, status.realtime, status.at_symbol, status.symbol_hits)
+                      status.trace_length, status.error, status.realtime, status.at_symbol, status.symbol_hits, status.inputs)
 
 
 @dataclass(frozen=True)
@@ -229,11 +236,14 @@ class Client:
         self._stub = pb_grpc.CostarStub(self._channel)
 
     def create_session(self, scenario: Union[str, os.PathLike, None] = None, *, text: Optional[str] = None,
-                       images: Iterable[Union[str, os.PathLike]] = ()) -> "Session":
+                       images: Iterable[Union[str, os.PathLike]] = (),
+                       state: Union[str, os.PathLike, None] = None) -> "Session":
         """A new session from a scenario file, or from ``text`` (then
         ``scenario``, if given, only names it: relative paths in it resolve
         from its directory).  Images, boards and parts are looked up next to the
-        scenario, then in ``images``.  The server reads the files, so paths are the server's."""
+        scenario, then in ``images``.  The server reads the files, so paths are the server's.
+        With ``state``, a file from Session.save_state(), ``costar run --save-state``
+        or the artifacts of a scenario that failed, the session starts from there."""
         if text is None:
             if scenario is None:
                 raise ValueError("create_session() needs a scenario file or text")
@@ -241,6 +251,8 @@ class Client:
         request = pb.CreateSessionRequest(scenario_toml=text, image_dirs=[str(Path(d).resolve()) for d in (*images, *self.data)])
         if scenario is not None:
             request.scenario_path = str(Path(scenario).resolve())
+        if state is not None:
+            request.state_path = str(Path(state).resolve())
         return Session(self, Status._of(_call(self._stub.CreateSession, request)))
 
     def sessions(self) -> list:
@@ -271,6 +283,55 @@ class SavePoint:
     parts: tuple = field(repr=False, default=())
 
 
+@dataclass(frozen=True)
+class Call:
+    """A function call that is about to start: Session.call()."""
+
+    function: str
+    arguments: tuple  # of (name, value as text)
+
+    def __str__(self) -> str:
+        return f"{self.function}({', '.join(f'{n}={v}' if n else v for n, v in self.arguments)})"
+
+
+class Hook:
+    """What Session.hook() makes."""
+
+    def __init__(self, session: "Session", machine: str, name: str, start: int, added: int,
+                 then: Optional[Callable[[Record], None]]):
+        self.session, self.machine, self.name = session, machine, name
+        self._cursor = start
+        self._added = added
+        self._then = then
+
+    def _made(self, record: Record) -> bool:
+        if record.label != "hook" or record.machine != self.machine:
+            return False
+        return (record.text or "").startswith(self.name + ": ")
+
+    def _match(self) -> pb.TraceMatch:
+        return pb.TraceMatch(machine=self.machine, label="hook", contains=(self.name + ": ").encode())
+
+    def records(self) -> list:
+        """The trace's records of each time it happened."""
+        return [r for r in self.session.trace() if self._made(r)]
+
+    def wait(self, timeout: int = DEFAULT_WAIT) -> Record:
+        """Run until it happens (again, after what the last wait() returned), and
+        return the record.  Raises WaitTimeout if it doesn't within ``timeout``."""
+        found = self.session._find(self._cursor, self._made, [self._match()], timeout)
+        if not isinstance(found, Record):
+            self.session.fail(f"{self.name} did not happen by {found} ns (waited {timeout} ns of virtual time)",
+                              WaitTimeout)
+        self._cursor = found.index + 1
+        return found
+
+    def remove(self) -> None:
+        self.session._input(self.machine, 0, remove_hook=self.name)
+        if self in self.session._hooks:
+            self.session._hooks.remove(self)
+
+
 class Session:
     """One simulated world on the server.  A context manager that destroys
     the session on exit."""
@@ -291,6 +352,7 @@ class Session:
         self._parts_cursor = 0
         self._timers: list = []  # (time, number, function)
         self._timer_count = 0
+        self._hooks: list = []
 
     def __repr__(self) -> str:
         return f"<costar.Session {self.id} {self.name!r}>"
@@ -304,10 +366,29 @@ class Session:
     def destroy(self) -> None:
         _call(self._stub.DestroySession, pb.SessionRef(session=self.id))
 
+    def save_state(self, file: Union[str, os.PathLike]) -> None:
+        """Write this exact point of the run to a file, for Client.create_session(...,
+        state=file) or ``costar run --from-state``, by the same version of costar.
+        Only if every machine with firmware runs a target binary."""
+        _call(self._stub.SaveState, pb.FileRequest(session=self.id, path=str(Path(file).resolve())))
+
+    def start_profile(self, *files: Union[str, os.PathLike], shortest: int = 1000) -> None:
+        """Find out where the time of the machines that run target binaries goes, from
+        here to stop_profile(), which writes the files: ``*.folded`` has collapsed
+        stacks, for flame graphs; ``*.json`` a timeline for Perfetto, without calls
+        that are shorter than ``shortest``; anything else is a report.  Until then the
+        session can't go back."""
+        paths = [str(Path(f).resolve()) for f in files]
+        _call(self._stub.StartProfile, pb.ProfileRequest(session=self.id, paths=paths, shortest_ns=shortest))
+
+    def stop_profile(self) -> None:
+        _call(self._stub.StopProfile, self._ref())
+
     def clone(self) -> "Session":
         """A new, paused session with this one's history, at this one's exact
         point in the run: a branch.  It has copies of this one's Python parts;
-        what a test gave to at() stays with this one."""
+        what a test gave to at() stays with this one, and so do the Hook objects,
+        though the branch's firmware goes on with what they do."""
         branch = Session(self.client, Status._of(_call(self._stub.CloneSession, self._ref())))
         branch._cursor = self._cursor
         branch._parts_cursor = self._parts_cursor
@@ -339,8 +420,9 @@ class Session:
     def run(self, until: Optional[int] = None, *, realtime: bool = False) -> Status:
         """Start running in the background toward ``until`` (None: until
         nothing is left to happen); see pause() and status()."""
-        if self._parts or self._timers:
-            raise CostarError("a session with parts or timers in Python can't run in the background: use run_until()")
+        if self._timers or self._serves_records():
+            raise CostarError("a session with parts, timers or hooks in Python can't run in the background: "
+                               "use run_until()")
         return self._run(until, realtime=realtime, wait=False)
 
     def run_until(self, until: Optional[int]) -> Status:
@@ -376,7 +458,8 @@ class Session:
         point = _call(self._stub.SavePoint, self._ref()).point
         cursors = (self._cursor, self._parts_cursor, {key: reader._save() for key, reader in self._readers.items()})
         parts = {endpoint: part.copy_for(self) for endpoint, part in self._parts.items()}
-        return SavePoint(self.id, point, self.now, cursors, (parts, list(self._timers)))
+        hooks = [(hook, hook._cursor) for hook in self._hooks]
+        return SavePoint(self.id, point, self.now, cursors, (parts, list(self._timers), hooks))
 
     def restore(self, saved: SavePoint) -> Status:
         """Go back to a save(), as often as wanted.  Everything is as it was then:
@@ -389,7 +472,10 @@ class Session:
         for key, reader in self._readers.items():
             if key in readers:
                 reader._restore(readers[key])
-        parts, timers = saved.parts
+        parts, timers, hooks = saved.parts
+        self._hooks = [hook for hook, _ in hooks]
+        for hook, cursor in hooks:
+            hook._cursor = cursor
         for endpoint, part in parts.items():
             # The test may hold on to the part itself: give it its old state.
             if endpoint in self._parts:
@@ -433,6 +519,65 @@ class Session:
         self.run_to(machine, link & ~1, timeout=timeout)
         registers = self.registers(machine)
         return registers["a0" if "a0" in registers else "r0"]
+
+    def call(self, machine: str) -> Optional["Call"]:
+        """The function that ``machine`` is about to start, after run_to(), and what
+        it was called with: names and values as text (without debug information, the
+        registers' values, without names).  None if it isn't at the start of one."""
+        call = _call(self._stub.ReadCall, pb.MachineRef(session=self.id, machine=machine))
+        return Call(call.function, tuple((a.name, a.value) for a in call.arguments)) if call.function else None
+
+    def return_from_call(self, machine: str, value: int = 0) -> Status:
+        """At a function's first instruction, after run_to(): have it left out, as if
+        it had returned ``value`` at once."""
+        return self._input(machine, 0, return_from_call=value)
+
+    # ── Hooks ─────────────────────────────────────────────────────────
+
+    def hook(self, machine: str, *, call: Patterns = (), at: Union[str, int, None] = None,
+             watch: Union[str, int, None] = None, interrupt: Patterns = (), access: Patterns = (),
+             arguments: Optional[dict] = None, returning: Any = None, skip: int = 0, times: int = 0,
+             returns: Optional[int] = None, registers: Optional[dict] = None,
+             log_return: bool = False, reads: bool = True, writes: bool = True, bytes: int = 0,
+             then: Optional[Callable[[Record], None]] = None) -> "Hook":
+        """Note, from now on, whenever ``machine`` comes to one of these:
+
+        - ``call``: a function, by name; ``*`` and ``?`` are wildcards, and a list has
+          several.  Only with these ``arguments`` ({parameter's name or number: value}),
+          and only if it returns ``returning``.
+        - ``at``: an instruction, such as "main+0x10" or an address.
+        - ``watch``: a read or write of a variable, or of ``bytes`` at an address.
+        - ``interrupt``: a handler's start, by the interrupt's name ("usart2",
+          "SysTick") or number, or the handler's name.
+        - ``access``: a read or write of a peripheral, "usart2" or "usart2.CR1".
+
+        ``returns`` has the function return that value instead of being executed:
+        ``hook("node", call="k_malloc", returns=0, skip=2, times=1)`` lets the third
+        allocation fail.  ``registers`` sets CPU registers.  ``skip`` leaves out the
+        first times, and ``times`` ends it after some.
+
+        Each time is a trace record, in Hook.records(); a run goes on by itself, unless
+        Hook.wait() waits for it.  ``then`` is called with each record soon after, while
+        the session runs."""
+        kinds = {"CALL": call, "ADDRESS": at, "WATCH": watch, "INTERRUPT": interrupt, "ACCESS": access}
+        given = [(kind, what) for kind, what in kinds.items() if what is not None and what != () and what != []]
+        if len(given) != 1:
+            raise ValueError("hook() needs one of call, at, watch, interrupt and access")
+        kind, what = given[0]
+        names = [_symbol(what)] if isinstance(what, (str, int)) else [_symbol(w) for w in what]
+        named = [pb.Hook.Named(name=str(n), value=_hook_value(v)) for n, v in (arguments or {}).items()]
+        message = pb.Hook(on=pb.Hook.On.Value(kind), what=names, skip=skip, times=times, no_reads=not reads,
+                          no_writes=not writes, bytes=bytes, log_return=log_return, result=returns,
+                          returned=None if returning is None else _hook_value(returning),
+                          arguments=named,
+                          registers=[pb.Hook.Named(name=n, value=str(v)) for n, v in (registers or {}).items()])
+        start = len(self.trace())
+        if then is not None and not self._serves_records():
+            self._parts_cursor = start
+        added = self._input(machine, 0, add_hook=message)
+        hook = Hook(self, machine, f"hook {added.inputs} of {machine}", start, added.now, then)
+        self._hooks.append(hook)
+        return hook
 
     # ── Waiting for the firmware ──────────────────────────────────────
 
@@ -538,7 +683,7 @@ class Session:
         if endpoint in self._parts:
             raise CostarError(f"{endpoint} has a part already")
         self._machine_id(endpoint.partition(".")[0])
-        if not self._parts:
+        if not self._serves_records():
             self._parts_cursor = len(self.trace())
         self._parts[endpoint] = part
         part.attached(self, endpoint)
@@ -727,19 +872,23 @@ class Session:
             raise CostarError("running to a symbol doesn't serve parts or timers in Python: use wait_for()")
         location = pb.CodeLocation(machine=machine, symbol=_symbol(symbol), hits=hits)
         request = pb.RunRequest(session=self.id, until_ns=self.now + timeout, wait=True, run_to=location)
-        return self._checked(Status._of(_call(self._stub.Run, request)))
+        status = self._checked(Status._of(_call(self._stub.Run, request)))
+        if self._serves_records():
+            self._serve_parts()
+        return status
 
     def _advance(self, until: Optional[int], stop_on: Sequence[pb.TraceMatch] = ()) -> Status:
         """Run to ``until``, or to a record that matches one of ``stop_on``,
         serving Python parts and timers on the way.  With ``stop_on`` it may stop
         elsewhere too: look, and go on."""
-        if not self._parts and not self._timers:
+        if not self._timers and not self._serves_records():
             return self._checked(self._run(until, wait=True, stop_on=stop_on))
         self._serve_parts()  # what arrived in runs that didn't
         while True:
             timer = self._timers[0][0] if self._timers else None
             limit = until if timer is None or (until is not None and until < timer) else timer
             stops = list(stop_on) + [self._arrival(endpoint) for endpoint in self._parts]
+            stops += [hook._match() for hook in self._hooks if hook._then is not None]
             before = self.now
             status = self._checked(self._run(limit, wait=True, stop_on=stops))
             served = self._serve_parts()
@@ -756,12 +905,19 @@ class Session:
         machine, _, device = endpoint.partition(".")
         return pb.TraceMatch(machine=machine, label="rx", device=device)
 
+    def _serves_records(self) -> bool:
+        return bool(self._parts) or any(hook._then is not None for hook in self._hooks)
+
     def _serve_parts(self) -> bool:
-        """Give parts the frames that arrived since the last time."""
+        """Give parts the frames, and hooks the records, that arrived since the last time."""
         served = False
         records = self.trace(self._parts_cursor)
         self._parts_cursor += len(records)
         for record in records:
+            for hook in list(self._hooks):
+                if hook._then is not None and hook._made(record):
+                    hook._then(record)
+                    served = True
             if record.label != "rx":
                 continue
             part = self._parts.get(f"{record.machine}.{record.device}")
@@ -807,6 +963,9 @@ class Session:
         self._cursor = self._parts_cursor = status.trace_length
         for reader in self._readers.values():
             reader._rewound(status)
+        self._hooks = [hook for hook in self._hooks if hook._added <= status.now]
+        for hook in self._hooks:
+            hook._cursor = min(hook._cursor, status.trace_length)
         self._timers = [t for t in self._timers if t[0] > status.now]
         heapq.heapify(self._timers)
 

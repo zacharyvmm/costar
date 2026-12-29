@@ -106,7 +106,9 @@ class Model : public Peripheral {
   uint32_t& reg_(uint32_t offset) { return values_[offset / 4]; }
   uint32_t reg_(uint32_t offset) const { return values_[offset / 4]; }
   bool has(uint32_t offset) const { return offset / 4 < index_.size() && index_[offset / 4] >= 0; }
-  const std::string& register_name(uint32_t offset) const { return table_[index_[offset / 4]].name; }
+  std::string register_name(uint32_t offset) const override {
+    return has(offset) ? table_[index_[offset / 4]].name : std::string();
+  }
 
   // The offset and width of the access being handled.
   uint32_t access_offset() const { return access_offset_; }

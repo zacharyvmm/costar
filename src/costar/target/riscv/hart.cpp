@@ -87,6 +87,7 @@ void Hart::reset(uint32_t entry) {
   clic_state_ = {};
   if (hazard3_irqs_) hazard3_irqs_->reset();
   mcycle_ = minstret_ = {};
+  interrupted_ = {};
   pmp_.reset();
   semihosting_.reset();
   set_privilege(Privilege::Machine);
@@ -104,9 +105,14 @@ void Hart::run(uint64_t budget) {
   if (at_breakpoint_ && !watch_hit_ && breakpoints_.contains(state_.pc)) passed_breakpoint_ = state_.pc;
   at_breakpoint_ = false;
   watch_hit_.reset();
+  watched_.clear();
   while (cycles_ < limit_ && !asleep_ && !stop_requested_ && !at_breakpoint_) {
     leave_ = false;
-    if (interrupt_ready()) take_interrupt();
+    if (interrupt_ready()) {
+      take_interrupt();
+      if (exceptions_ != nullptr) report_entry();
+      if (stop_requested_) break;  // before the handler's first instruction
+    }
     if (observer_ == nullptr) {
       interpret<false>();
     } else {
@@ -118,6 +124,7 @@ void Hart::run(uint64_t budget) {
 void Hart::skip(uint64_t count) {
   cycles_ += count;
   not_retired_ += count;
+  if (exceptions_ != nullptr) exceptions_->slept(count);
 }
 
 // What ops.hpp needs from its surroundings.  It is a local variable of
@@ -649,7 +656,11 @@ void Hart::take_exception(uint32_t pc) {
   }
   enter_trap(cause, exception_.value, pc);
   if (hazard3_irqs_) hazard3_irqs_->enter(false);
+  if (exceptions_ != nullptr) report_entry();
 }
+
+// Without what a CLIC adds to the cause.
+void Hart::report_entry() { exceptions_->entered(mcause_ & (ExceptionObserver::kRiscvInterrupt | 0xFFF), state_.pc); }
 
 void Hart::take_interrupt() {
   constexpr uint32_t kInterrupt = 1u << 31;
@@ -694,7 +705,14 @@ void Hart::enter_trap(uint32_t cause, uint32_t value, uint32_t return_to) {
   if (privilege_ == Privilege::Machine) state_.mstatus |= mstatus::kMpp;
   state_.reservation = State::kNoReservation;
   state_.pc = mtvec_ & ~3u;
+  interrupted_ = {.link = state_.x[1], .stack = state_.x[2], .now = true};
   set_privilege(Privilege::Machine);
+}
+
+// A trap leaves ra as it was, which belongs to the code that it interrupted.
+std::optional<uint32_t> Hart::returns_to() const {
+  if (interrupted_.now && state_.x[1] == interrupted_.link && state_.x[2] == interrupted_.stack) return std::nullopt;
+  return state_.x[1] & ~1u;
 }
 
 // The CLIC's hardware vectoring: jumps to the address at `address`, which is
@@ -720,6 +738,7 @@ Next Hart::return_from_trap() {
   if (!isa_.user) status |= mstatus::kMpp;
   if (!to_machine) status &= ~mstatus::kMprv;
   state_.pc = mepc_ & (isa_.zca ? ~1u : ~3u);
+  interrupted_ = {};
   set_privilege(to_machine ? Privilege::Machine : Privilege::User);
   if (clic_mode()) {
     clic_state_.level = clic_state_.previous_level;
@@ -730,6 +749,7 @@ Next Hart::return_from_trap() {
     hazard3_irqs_->leave();
     interrupts_changed();
   }
+  if (exceptions_ != nullptr) exceptions_->returned();
   return interrupt_ready() ? Next::JumpLeave : Next::Jump;
 }
 
@@ -780,6 +800,8 @@ void Hart::set_irq(unsigned line, bool level) {
   }
   const unsigned bit = line < kHartLines ? kFirstLocalInterrupt + line : line - kHartLines;
   if (bit >= 32) return chip_.unsupported(std::format("interrupt line {}: this hart has no interrupt controller for it", line));
+  const bool newly = level && (lines_ >> bit & 1) == 0;
+  if (newly && exceptions_ != nullptr) exceptions_->pended(ExceptionObserver::kRiscvInterrupt | bit);
   lines_ = (lines_ & ~(1u << bit)) | uint32_t{level} << bit;
   if (clic_ != nullptr) clic_->set_source(bit, level);
   interrupts_changed();
@@ -788,7 +810,10 @@ void Hart::set_irq(unsigned line, bool level) {
 void Hart::interrupts_changed() {
   if (hazard3_irqs_) {
     constexpr uint32_t kExternalPending = 1u << kExternalInterrupt;
-    lines_ = (lines_ & ~kExternalPending) | (hazard3_irqs_->pending() ? kExternalPending : 0);
+    const uint32_t external = hazard3_irqs_->pending() ? kExternalPending : 0;
+    const bool newly = (external & ~lines_) != 0;
+    lines_ = (lines_ & ~kExternalPending) | external;
+    if (newly && exceptions_ != nullptr) exceptions_->pended(ExceptionObserver::kRiscvInterrupt | kExternalInterrupt);
   }
   if (interrupt_wanted()) asleep_ = false;
   if (interrupt_ready()) leave_ = true;
@@ -828,6 +853,7 @@ void Hart::check_watchpoints(uint32_t address, unsigned width, Watch kind) {
     const bool of_kind = (static_cast<uint8_t>(watched.kind) & static_cast<uint8_t>(kind)) != 0;
     if (!overlaps || !of_kind) continue;
     watch_hit_ = std::max(address, watched.address);
+    watched_.push_back({address, width, kind == Watch::Write});
     at_breakpoint_ = leave_ = true;
     return;
   }
@@ -844,7 +870,7 @@ bool Hart::observe(InstructionObserver* observer) {
 void Hart::state(StateIo& io) {
   state_.x[kNoRegister] = 0;  // what was last written to x0 depends on who executed it
   io(state_.x, state_.pc, state_.mstatus, state_.reservation, state_.f, state_.fflags, state_.frm);
-  io(privilege_, asleep_, cycles_, not_retired_, lines_);
+  io(privilege_, asleep_, cycles_, not_retired_, lines_, interrupted_.link, interrupted_.stack, interrupted_.now);
   io(mie_, mtvec_, mscratch_, mepc_, mcause_, mtval_, mcounteren_, menvcfg_);
   io(mcycle_.value, mcycle_.stopped, minstret_.value, minstret_.stopped);
   io(clic_state_.mtvt, clic_state_.miselect, clic_state_.level, clic_state_.previous_level, clic_state_.threshold,
@@ -857,6 +883,7 @@ void Hart::state(StateIo& io) {
   flush_tlbs();
   at_breakpoint_ = false;
   watch_hit_.reset();
+  watched_.clear();
   passed_breakpoint_.reset();
 }
 

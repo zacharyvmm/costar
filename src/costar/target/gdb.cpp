@@ -517,11 +517,13 @@ GdbSession::Why GdbSession::step() {
   }
   System* const system = &target_.system();
   const uint64_t before = system->core().cycles();
+  const uint32_t from = system->core().pc();
   for (;;) {
     const System::Stop stop = target_.step();
     const bool was_reset = &target_.system() != system;
-    const bool executed = was_reset || system->core().cycles() != before;  // else it only met its own breakpoint
-    if (stop == System::Stop::Stopped || (stop == System::Stop::Breakpoint && executed)) return after(stop);
+    const bool executed = was_reset || system->core().cycles() != before;
+    const bool elsewhere = executed || system->core().pc() != from;  // else it only met its own breakpoint
+    if (stop == System::Stop::Stopped || (stop == System::Stop::Breakpoint && elsewhere)) return after(stop);
     if (executed) return Why::Stepped;
     if (interrupted()) return Why::Interrupted;  // its power is off, it seems
   }
@@ -555,11 +557,11 @@ std::string GdbSession::stop_reply() {
     case Why::Breakpoint: break;
   }
   const Core& core = target_.system().core();
-  if (const std::optional<uint32_t> hit = core.watch_hit()) {
+  for (const Core::Touch& access : core.watched()) {
     for (const Watchpoint& w : watchpoints_) {
-      if (*hit < w.address || *hit - w.address >= w.size) continue;
+      if (!access.touches(w.address, w.size, w.kind)) continue;
       const char* reason = w.kind == Core::Watch::Write ? "watch" : w.kind == Core::Watch::Read ? "rwatch" : "awatch";
-      return signal(kTrap, std::format("{}:{:x};", reason, *hit));
+      return signal(kTrap, std::format("{}:{:x};", reason, std::max(access.address, w.address)));
     }
   }
   if (!names_breakpoints_) return signal(kTrap, "");

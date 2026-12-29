@@ -18,14 +18,79 @@ std::vector<DeviceSpec> devices_of(const TargetSpec& spec) {
   return devices;
 }
 
+Firmware load_firmware(const std::filesystem::path& firmware, const TargetSpec& spec) {
+  if (spec.images.empty()) return load_firmware({{.file = firmware}}, spec.symbols, spec.board);
+  return load_firmware(spec.images, spec.symbols, spec.board);
+}
+
 TargetCpu::TargetCpu(const std::filesystem::path& firmware, TargetSpec spec, Outside& machine)
-    : Cpu(/*runs_ahead=*/true), firmware_(load_elf(firmware)), spec_(std::move(spec)), machine_(machine) {
-  const std::string& core = spec_.board.core.type;
-  const bool arm = firmware_.machine == ElfImage::kArm;
-  if ((core.starts_with("cortex") && !arm) || (core.starts_with("rv") && arm)) {
-    throw std::invalid_argument(std::format("{} is for {}, and board {} has a {}", firmware.string(),
-                                            arm ? "Arm" : "RISC-V", spec_.board.name, core));
+    : Cpu(/*runs_ahead=*/true),
+      spec_(std::move(spec)),
+      firmware_(load_firmware(firmware, spec_)),
+      machine_(machine) {
+  for (const Hook& hook : spec_.hooks) add_hook(hook);
+}
+
+// ── Hooks ─────────────────────────────────────────────────────────────
+
+std::unique_ptr<Hooks> TargetCpu::make_hooks() const {
+  auto* self = const_cast<TargetCpu*>(this);
+  return std::make_unique<Hooks>(firmware_, spec_.board, [self](Time at, std::string_view label, uint32_t value, std::string text) {
+    self->trace(at, label, value, std::move(text));
+  });
+}
+
+void TargetCpu::check_hook(const Hook& hook) const {
+  hooks_ ? hooks_->check(hook) : make_hooks()->check(hook);
+  if (system_) Hooks::check_registers(hook, system_->core());
+}
+
+void TargetCpu::add_hook(const Hook& hook) {
+  check_hook(hook);
+  with_hooks([&](Hooks& hooks) { hooks.add(hook); });
+}
+
+void TargetCpu::add_first_hook(const Hook& hook) {
+  check_hook(hook);
+  with_hooks([&](Hooks& hooks) { hooks.add_first(hook); });
+}
+
+void TargetCpu::with_hooks(const std::function<void(Hooks&)>& add) {
+  if (hooks_) return add(*hooks_);
+  hooks_ = make_hooks();
+  add(*hooks_);
+  if (system_) hooks_->attach(*system_);
+}
+
+void TargetCpu::check_return() const {
+  if (!system_) throw std::invalid_argument("the machine is off");
+  const Calls calls(firmware_);
+  const uint32_t pc = system_->core().pc();
+  const ElfImage::Symbol* function = calls.at(pc);
+  if (function == nullptr || function->address != pc) {
+    throw std::invalid_argument(std::format("no function is about to start at 0x{:x}: run to one first", pc));
   }
+  const std::string problem = calls.why_stay(*system_, *function);
+  if (!problem.empty()) throw std::invalid_argument("can't return from " + problem);
+}
+
+void TargetCpu::return_from_call(int64_t value) {
+  check_return();
+  const Calls calls(firmware_);
+  calls.leave(*system_, *calls.at(system_->core().pc()), value);
+}
+
+std::optional<TargetCpu::Call> TargetCpu::call() const {
+  if (!system_) return std::nullopt;
+  const Calls calls(firmware_);
+  const uint32_t pc = system_->core().pc();
+  const ElfImage::Symbol* function = calls.at(pc);
+  if (function == nullptr || function->address != pc) return std::nullopt;
+  Call call{.function = function->name, .arguments = {}};
+  for (const Calls::Value& value : calls.arguments(*system_, *function)) {
+    call.arguments.emplace_back(value.name, calls.text(*system_, value));
+  }
+  return call;
 }
 
 // ── Power ─────────────────────────────────────────────────────────────
@@ -36,11 +101,11 @@ void TargetCpu::power_on(Time now) {
   stop_reported_ = false;
   at_breakpoint_ = false;
   if (persistent_.empty()) {
-    system_ = std::make_unique<System>(spec_.board, firmware_, static_cast<Outside&>(*this), now, *spec_.types);
+    system_ = std::make_unique<System>(spec_.board, firmware_.image, static_cast<Outside&>(*this), now, *spec_.types);
   } else {
     // What the memories held when the power went comes after the firmware's
     // own segments, and so replaces them.
-    ElfImage firmware = firmware_;
+    ElfImage firmware = firmware_.image;
     for (const MemorySpec& memory : spec_.board.memories) {
       if (!memory.persistent) continue;
       firmware.segments.push_back({memory.base, std::move(persistent_[memory.name]), false});
@@ -54,7 +119,7 @@ void TargetCpu::power_on(Time now) {
 
 void TargetCpu::translate() {
   if (translation_ == nullptr) {
-    translation_ = translate::Translation::of(firmware_, firmware_name_, system_->core().translator(), spec_.translate);
+    translation_ = translate::Translation::of(firmware_.image, firmware_name_, system_->core().translator(), spec_.translate);
   }
   system_->use(translation_);
 }
@@ -69,11 +134,13 @@ void TargetCpu::power_off() {
 
 void TargetCpu::start_system() {
   translate();
-  for (const uint32_t address : breakpoints_) system_->core().set_breakpoint(address, true);
+  for (const uint32_t address : breakpoints_) system_->set_breakpoint(address, true);
+  if (hooks_) hooks_->attach(*system_);
   if (watcher_ != nullptr) watcher_->started(*system_);
 }
 
 void TargetCpu::end_system() {
+  if (hooks_) hooks_->detach();
   if (system_ != nullptr && watcher_ != nullptr) watcher_->ended(std::move(system_));
   system_.reset();
 }
@@ -154,7 +221,7 @@ void TargetCpu::set_breakpoint(uint64_t address, bool on) {
   } else {
     breakpoints_.erase(target);
   }
-  if (system_) system_->core().set_breakpoint(target, on);
+  if (system_) system_->set_breakpoint(target, on);
 }
 
 // ── Devices ───────────────────────────────────────────────────────────
@@ -197,18 +264,26 @@ void TargetCpu::trace(Time at, std::string_view label, uint32_t value, std::stri
 // ── Memory ────────────────────────────────────────────────────────────
 
 Symbol TargetCpu::symbol(std::string_view name) const {
+  const ElfImage& firmware = firmware_.image;
+  const ElfImage::Qualified wanted = firmware.qualified(name);
   const ElfImage::Symbol* found = nullptr;
-  for (const ElfImage::Symbol& symbol : firmware_.symbols) {
-    if (symbol.name != name) continue;
+  for (const ElfImage::Symbol& symbol : firmware.symbols) {
+    if (symbol.name != wanted.name || (wanted.module && symbol.module != *wanted.module)) continue;
     if (found != nullptr && found->address != symbol.address) {
-      throw std::invalid_argument(std::format("several symbols are named {} (at {:#x} and {:#x}): use an address", name,
-                                              found->address, symbol.address));
+      const std::string instead =
+          found->module == symbol.module
+              ? "an address"
+              : std::format("{0}:{2} or {1}:{2}", firmware.modules[found->module], firmware.modules[symbol.module], name);
+      throw std::invalid_argument(std::format("several symbols are named {} (at {:#x} and {:#x}): use {}", name,
+                                              found->address, symbol.address, instead));
     }
     if (found == nullptr || symbol.size > found->size) found = &symbol;
   }
   if (found == nullptr) {
-    throw std::invalid_argument(std::format("the firmware has no symbol {}{}", name,
-                                            firmware_.symbols.empty() ? " (it is stripped)" : ""));
+    const char* why = !firmware.symbols.empty() ? ""
+                      : firmware_.elfs.empty()  ? " (its files have none: name its ELF in symbols = [...])"
+                                                : " (it is stripped)";
+    throw std::invalid_argument(std::format("the firmware has no symbol {}{}", name, why));
   }
   return {found->address, found->size};
 }
@@ -248,13 +323,15 @@ std::vector<uint8_t> TargetCpu::save() {
   for (const MemorySpec& memory : spec_.board.memories) {
     if (!on && memory.persistent) io(persistent_[memory.name]);
   }
-  uint64_t inputs = inputs_.size();
-  io(inputs);
+  io.count(inputs_.size());
   for (const auto& [target, value] : inputs_) {
     std::string device = target.first;
     uint32_t reg = target.second, level = value;
     io(device, reg, level);
   }
+  bool has_hooks = hooks_ != nullptr;
+  io(has_hooks);
+  if (has_hooks) hooks_->state(io);
   return io.take();
 }
 
@@ -267,23 +344,26 @@ void TargetCpu::restore(std::span<const uint8_t> snapshot) {
   persistent_.clear();
   if (on) {
     restoring_ = true;  // what a reset does outside is not part of the run
-    system_ = std::make_unique<System>(spec_.board, firmware_, static_cast<Outside&>(*this), 0, *spec_.types);
+    system_ = std::make_unique<System>(spec_.board, firmware_.image, static_cast<Outside&>(*this), 0, *spec_.types);
     system_->restore(system);
     restoring_ = false;
-    start_system();
   }
   for (const MemorySpec& memory : spec_.board.memories) {
     if (!on && memory.persistent) io(persistent_[memory.name]);
   }
-  uint64_t inputs = 0;
-  io(inputs);
+  const size_t inputs = io.count(0);
   inputs_.clear();
-  for (uint64_t i = 0; i < inputs; ++i) {
+  for (size_t i = 0; i < inputs; ++i) {
     std::string device;
     uint32_t reg = 0, level = 0;
     io(device, reg, level);
     inputs_[{device, reg}] = level;
   }
+  bool has_hooks = false;
+  io(has_hooks);
+  hooks_ = has_hooks ? make_hooks() : nullptr;
+  if (has_hooks) hooks_->state(io);
+  if (on) start_system();
 }
 
 }  // namespace costar::target

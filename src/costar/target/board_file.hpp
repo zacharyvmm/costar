@@ -13,6 +13,9 @@ namespace costar::target {
 //   include = "chips/stm32f407xg.toml"  # or a list; relative to this file
 //   name = "stm32f4_disco"              # default: the file's name
 //
+//   svd = "STM32F407.svd"               # optional, relative to this file: names and reset values of registers
+//   unmodelled = "svd"                  # "stop" (default), "warn" or "svd": Unmodelled in board.hpp
+//
 //   [core]
 //   type = "cortex-m4"
 //   hz = 16_000_000
@@ -36,6 +39,17 @@ namespace costar::target {
 //   size = 0x400
 //   irqs = [38]
 //   clock = "apb1:17"                   # what else the peripheral type takes
+//
+//   [peripheral.sensor_hub]            # no model: registers that only answer (stub.hpp)
+//   type = "stub"
+//   base = 0x40020000
+//   size = 0x400
+//   registers = [
+//     { name = "ID", offset = 0x0, value = 0x1234, writable = 0 },   # a constant
+//     { name = "CTRL", offset = 0x4 },                               # reads what was written
+//     { name = "STATUS", offset = 0x8, set = 0x1, after_reads = 3 }, # bit 0 is 1 from the 4th read on
+//     { name = "READY", offset = 0xc, set = 0x80, after_us = 50, after_write = "CTRL" },
+//   ]
 //
 // An included file's entries come first, in the order they are written.  The
 // including file adds to them, and changes the keys it gives: a table with only

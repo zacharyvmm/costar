@@ -3,6 +3,7 @@
 // firmware uses.  Reserved ones read as zero and ignore writes, as in the
 // architecture.
 
+#include <bit>
 #include <format>
 #include <utility>
 
@@ -471,6 +472,9 @@ void CortexM::write_nvic(uint32_t offset, bool secure, uint32_t value) {
     case 0x180: irq_enabled_[word] &= ~value; break;
     case 0x200:
       if ((bank_[secure].scr & 0x10) != 0 && (value & ~irq_pending_[word]) != 0) event_ = true;  // SEVONPEND
+      for (uint32_t newly = value & ~irq_pending_[word]; newly != 0 && exceptions_ != nullptr; newly &= newly - 1) {
+        exceptions_->pended(kFirstIrq + 32 * word + static_cast<unsigned>(std::countr_zero(newly)));
+      }
       irq_pending_[word] |= value;
       break;
     case 0x280: irq_pending_[word] &= ~(value & ~(irq_level_[word] & ~irq_active_[word])); break;
