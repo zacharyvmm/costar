@@ -6,6 +6,7 @@
 #include <algorithm>
 
 #include "riscv_program.hpp"
+#include "translate.hpp"
 
 using namespace costar;
 using namespace costar::target;
@@ -88,6 +89,105 @@ TEST_CASE("a handler that raises its own exception for ever stops the machine") 
   CHECK(machine.system.stopped());
   REQUIRE(!machine.out.events.empty());
   CHECK(machine.out.events.back().find("trap loop") != std::string::npos);
+}
+
+namespace {
+
+constexpr uint32_t kNoCsr = 0xBC0, kNoCsrEither = 0xFC0;
+
+// Its handler, like many, makes room on the stack first, and then reads a CSR
+// that isn't there.  `more` runs in between.
+Program recursing(std::initializer_list<uint32_t> more = {}) {
+  Program program;
+  program.li(t0, kHandler)({csrw(kMtvec, t0)}).li(sp, kData + 0x8000)({csrw(kNoCsr, zero), kSelf});
+  program.at(kHandler)({addi(sp, sp, -16), sw(t0, sp, 0)})(more)({csrr(t0, kNoCsrEither), kMret});
+  return program;
+}
+
+bool reports_trap_loop(Machine& machine) {
+  return machine.system.stopped() && !machine.out.events.empty() &&
+         machine.out.events.back().find("trap loop") != std::string::npos;
+}
+
+}  // namespace
+
+TEST_CASE("a handler that traps after its first instruction is a trap loop, reported with what came first") {
+  Machine machine(recursing());
+  machine.run(100'000);
+  REQUIRE(reports_trap_loop(machine));
+  const std::string& report = machine.out.events.back();
+  CAPTURE(report);
+  CHECK(report.find("handler at 0x80000800, at 0x80000808,") != std::string::npos);
+  CHECK(report.find("CSR 0xfc0") != std::string::npos);
+  CHECK(report.find("0x80000014 raised exception 2 (illegal instruction 0xbc001073, CSR 0xbc0)") != std::string::npos);
+}
+
+TEST_CASE("a trap loop is found when the handler branches, or there is no RAM at sp") {
+  Machine branches(recursing({beq(zero, zero, 8), kNop}));
+  branches.run(100'000);
+  CHECK(reports_trap_loop(branches));
+
+  Program program;  // sp is 0
+  program.li(t0, kHandler)({csrw(kMtvec, t0), csrw(kNoCsr, zero), kSelf});
+  program.at(kHandler)({addi(sp, sp, -128), sw(ra, sp, 0), kMret});
+  Machine no_stack(program);
+  no_stack.run(100'000);
+  REQUIRE(reports_trap_loop(no_stack));
+  CHECK(no_stack.out.events.back().find("0x8000000c raised exception 2") != std::string::npos);
+}
+
+TEST_CASE("a trap loop is found when the handler leaves sp alone") {
+  Program program;
+  program.li(t0, kHandler)({csrw(kMtvec, t0), kEcall, kSelf});
+  program.at(kHandler)({csrr(s0, kMcause), csrr(s1, kNoCsrEither), kMret});
+  Machine machine(program);
+  machine.run(100'000);
+  REQUIRE(reports_trap_loop(machine));
+  CHECK(machine.out.events.back().find("0x8000000c raised exception 11 (ECALL)") != std::string::npos);
+}
+
+TEST_CASE("exceptions that repeat for good reason are no trap loop") {
+  constexpr Time kLong = 100'000;
+  SUBCASE("the handler retries the instruction") {
+    Program program;
+    program.li(t0, kHandler)({csrw(kMtvec, t0)}).li(a0, 0x4000'0000)({lw(a1, a0, 0), kSelf});
+    program.at(kHandler)({addi(s3, s3, 1), kMret});
+    Machine machine(program);
+    machine.run(kLong);
+    CHECK(!machine.system.stopped());
+    CHECK(machine.x(s3) > 1000);
+  }
+  SUBCASE("system calls in a loop") {
+    Program program;
+    program.li(t0, kHandler)({csrw(kMtvec, t0), addi(sp, sp, -16), kEcall, beq(zero, zero, -8)});
+    add_handler(program);
+    Machine machine(program);
+    machine.run(kLong);
+    CHECK(!machine.system.stopped());
+    CHECK(machine.x(s3) > 1000);
+  }
+  SUBCASE("the handler leaves with a jump, as longjmp() does") {
+    Program program;
+    program.li(t0, kHandler)({csrw(kMtvec, t0)}).li(a5, kCode + 0x100);
+    program.at(kCode + 0x100)({addi(sp, sp, -16), csrr(a0, kNoCsr), kSelf});
+    program.at(kHandler)({addi(s3, s3, 1), addi(sp, sp, 16), jalr(zero, a5)});
+    Machine machine(program);
+    machine.run(kLong);
+    CHECK(!machine.system.stopped());
+    CHECK(machine.x(s3) > 1000);
+  }
+  SUBCASE("the handler meets one of its own each time, and returns from both") {
+    Program program;
+    program.li(t0, kHandler)({csrw(kMtvec, t0), kEcall, beq(zero, zero, -4)});
+    // The outer one, with s4 = 0, keeps mepc in s5 and makes a system call.
+    program.at(kHandler)({addi(s3, s3, 1), bne(s4, zero, 32), addi(s4, zero, 1), csrr(s5, kMepc), kEcall,
+                          addi(s4, zero, 0), addi(s5, s5, 4), csrw(kMepc, s5), kMret,
+                          csrr(t0, kMepc), addi(t0, t0, 4), csrw(kMepc, t0), kMret});
+    Machine machine(program);
+    machine.run(kLong);
+    CHECK(!machine.system.stopped());
+    CHECK(machine.x(s3) > 1000);
+  }
 }
 
 TEST_CASE("user mode can't touch machine CSRs, and memory only through the PMP") {
@@ -321,6 +421,40 @@ TEST_CASE("the slices a run is cut into, and snapshots, change nothing") {
   second.system.restore(first.system.save());
   second.run(kEnd);
   CHECK(difference(second.system.save(), expected) == "");
+}
+
+TEST_CASE("a trap loop is found at the same instruction in slices and from a snapshot") {
+  const Program program = recursing();
+  constexpr Time kEnd = 100'000;
+  Machine whole(program);
+  whole.run(kEnd);
+  REQUIRE(reports_trap_loop(whole));
+
+  Machine sliced(program);
+  for (Time horizon = 7; horizon < kEnd && !sliced.system.stopped(); horizon += 7) sliced.run(horizon);
+  CHECK(sliced.out.events == whole.out.events);
+  CHECK(difference(sliced.system.save(), whole.system.save()) == "");
+
+  Machine first(program), second(program);
+  first.run(500);  // halfway
+  REQUIRE(!first.system.stopped());
+  second.system.restore(first.system.save());
+  second.run(kEnd);
+  CHECK(second.out.events == whole.out.events);
+  CHECK(difference(second.system.save(), whole.system.save()) == "");
+}
+
+TEST_CASE("translate: a trap loop is found at the same instruction") {
+  if (!can_translate()) return;
+  const ElfImage image = with_functions(recursing().image(), {kCode, kHandler});
+  Recorder out;
+  System interpreted(board(), image, out);
+  TranslatedSystem<Recorder> translated(image, board());
+  interpreted.run(100'000);
+  translated.system.run(100'000);
+  REQUIRE(interpreted.stopped());
+  CHECK(translated.out.events == out.events);
+  CHECK(difference(translated.system.save(), interpreted.save()) == "");
 }
 
 TEST_CASE("an observer sees every instruction and changes nothing") {

@@ -179,6 +179,9 @@ class Hart final : public Core {
   // ── Traps (hart.cpp) ────────────────────────────────────────────────
   Next raise(Cause cause, uint32_t value);
   void take_exception(uint32_t pc);
+  void note_exception(uint32_t pc);
+  bool handler_always_reaches(uint32_t pc) const;
+  std::string trap_loop(uint32_t pc) const;
   void report_entry();
   void take_interrupt();
   void enter_trap(uint32_t cause, uint32_t value, uint32_t return_to);
@@ -243,6 +246,18 @@ class Hart final : public Core {
     bool now = false;              // since then no trap has returned
   };
   Interrupted interrupted_;
+  // Exceptions at one instruction, one after another, since the last MRET,
+  // interrupt or exception elsewhere.
+  struct Repeated {
+    uint32_t pc = 0, cause = 0, stack = 0;  // of the last one, and its sp
+    uint32_t count = 0;
+    uint32_t step = 0, falls = 0;  // sp fell by `step` each of the last `falls` times
+    // The exception before them, whose handler the first one may have been in.
+    uint32_t first_pc = 0, first_cause = 0, first_value = 0;
+    bool nested = false;  // there was one
+    uint32_t value = 0;   // mtval of the last one
+  };
+  Repeated repeated_;
   uint32_t mcounteren_ = 0, menvcfg_ = 0;
   ClicState clic_state_;
   std::optional<Hazard3Irqs> hazard3_irqs_;

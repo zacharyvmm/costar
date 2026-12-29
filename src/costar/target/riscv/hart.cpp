@@ -34,6 +34,28 @@ Insn plain_branch(const Insn& slot) {
   return branch;
 }
 
+// "exception 2 (illegal instruction 0x30305073, CSR 0x303)"
+std::string describe(uint32_t cause, uint32_t value) {
+  switch (static_cast<Cause>(cause)) {
+    case Cause::FetchMisaligned: return std::format("exception {} (jump to misaligned 0x{:08x})", cause, value);
+    case Cause::FetchFault: return std::format("exception {} (no code at 0x{:08x})", cause, value);
+    case Cause::IllegalInstruction: {
+      constexpr uint32_t kSystem = 0x73;
+      const bool csr = (value & 0x7F) == kSystem && (value >> 12 & 3) != 0;
+      return std::format("exception {} (illegal instruction 0x{:08x}{})", cause, value,
+                         csr ? std::format(", CSR 0x{:03x}", value >> 20) : "");
+    }
+    case Cause::Breakpoint: return std::format("exception {} (EBREAK)", cause);
+    case Cause::LoadMisaligned: return std::format("exception {} (misaligned load from 0x{:08x})", cause, value);
+    case Cause::LoadFault: return std::format("exception {} (load from 0x{:08x})", cause, value);
+    case Cause::StoreMisaligned: return std::format("exception {} (misaligned store to 0x{:08x})", cause, value);
+    case Cause::StoreFault: return std::format("exception {} (store to 0x{:08x})", cause, value);
+    case Cause::EcallFromUser:
+    case Cause::EcallFromMachine: return std::format("exception {} (ECALL)", cause);
+  }
+  return std::format("exception {}", cause);
+}
+
 }  // namespace
 
 // ── Construction and reset ────────────────────────────────────────────
@@ -99,6 +121,7 @@ void Hart::reset(uint32_t entry) {
   if (hazard3_irqs_) hazard3_irqs_->reset();
   mcycle_ = minstret_ = {};
   interrupted_ = {};
+  repeated_ = {};
   pmp_.reset();
   semihosting_.reset();
   set_privilege(Privilege::Machine);
@@ -731,6 +754,9 @@ Next Hart::raise(Cause cause, uint32_t value) {
   return Next::Trap;
 }
 
+// So many exceptions in a row at one instruction may be a loop.
+constexpr uint32_t kTrapLoop = 256;
+
 void Hart::take_exception(uint32_t pc) {
   if (bus_.held() != Bus::Held::No) {  // none: the instruction has to wait for another core
     --cycles_;
@@ -741,15 +767,83 @@ void Hart::take_exception(uint32_t pc) {
   ++not_retired_;
   state_.pc = pc;
   const auto cause = static_cast<uint32_t>(exception_.cause);
+  note_exception(pc);
   const bool in_handler_entry = pc == (mtvec_ & ~3u) && privilege_ == Privilege::Machine;
   if (in_handler_entry && mepc_ == pc && mcause_ == cause) {
     // The same trap from the same state, for ever.
-    chip_.unsupported(std::format("trap loop: the first instruction of the trap handler at 0x{:08x} raises exception {}",
-                                  pc, cause));
+    chip_.unsupported(trap_loop(pc));
+  } else if (repeated_.count >= kTrapLoop && repeated_.count % kTrapLoop == 0 &&
+             (repeated_.falls >= kTrapLoop - 1 || handler_always_reaches(pc))) {
+    chip_.unsupported(trap_loop(pc));
   }
   enter_trap(cause, exception_.value, pc);
   if (hazard3_irqs_) hazard3_irqs_->enter(false);
   if (exceptions_ != nullptr) report_entry();
+}
+
+// Counts exceptions that may be the trap handler's own.  A handler that retries
+// or skips an instruction ends with MRET, which starts again.
+void Hart::note_exception(uint32_t pc) {
+  const auto cause = static_cast<uint32_t>(exception_.cause);
+  const uint32_t stack = state_.x[2];
+  Repeated& r = repeated_;
+  if (r.count == 0 || r.pc != pc || r.cause != cause) {
+    const bool nested = r.count != 0;
+    r = {.pc = pc, .cause = cause, .stack = stack, .count = 1,
+         .first_pc = r.pc, .first_cause = r.cause, .first_value = r.value, .nested = nested, .value = exception_.value};
+    return;
+  }
+  const uint32_t step = r.stack - stack;
+  const bool fell = static_cast<int32_t>(step) > 0;
+  r.falls = !fell ? 0 : step == r.step ? r.falls + 1 : 1;
+  r.step = step;
+  r.stack = stack;
+  r.value = exception_.value;
+  ++r.count;
+}
+
+// Whether nothing between the handler's first instruction and `pc` decides where
+// to go.  Without that, repeated exceptions may belong to a program whose handler
+// leaves with a jump, like longjmp(), and which goes on to do the same again.
+bool Hart::handler_always_reaches(uint32_t pc) const {
+  constexpr unsigned kFarthest = 256;  // instructions
+  uint32_t at = mtvec_ & ~3u;
+  for (unsigned i = 0; i < kFarthest; ++i) {
+    if (at == pc) return true;
+    const std::optional<uint32_t> low = bus_.peek(at, 2), high = bus_.peek(at + 2, 2);
+    if (!low) return false;
+    const Insn insn = decode(*low | high.value_or(0) << 16, isa_);
+    switch (insn.op) {
+      case Op::Jal: at += static_cast<uint32_t>(insn.imm); break;
+      case Op::Jalr:
+      case Op::Beq:
+      case Op::Bne:
+      case Op::Blt:
+      case Op::Bge:
+      case Op::Bltu:
+      case Op::Bgeu:
+      case Op::Mret:
+      case Op::Ecall:
+      case Op::Ebreak:
+      case Op::Illegal:
+      case Op::CmPopret:
+      case Op::CmPopretz: return false;
+      default: at += insn.length;
+    }
+  }
+  return false;
+}
+
+std::string Hart::trap_loop(uint32_t pc) const {
+  const uint32_t handler = mtvec_ & ~3u;
+  std::string text = pc == handler ? std::format("trap loop: the first instruction of the trap handler at 0x{:08x}", handler)
+                                   : std::format("trap loop: the trap handler at 0x{:08x}, at 0x{:08x},", handler, pc);
+  text += " raises " + describe(repeated_.cause, exception_.value) + " again and again";
+  if (repeated_.nested) {
+    text += std::format("; before that, 0x{:08x} raised {}", repeated_.first_pc,
+                        describe(repeated_.first_cause, repeated_.first_value));
+  }
+  return text;
 }
 
 // Without what a CLIC adds to the cause.
@@ -758,6 +852,7 @@ void Hart::report_entry() { exceptions_->entered(mcause_ & (ExceptionObserver::k
 void Hart::take_interrupt() {
   constexpr uint32_t kInterrupt = 1u << 31;
   passed_breakpoint_.reset();
+  repeated_ = {};
   if (clic_mode()) {
     const Clic::Choice chosen = clic_->choice();
     enter_trap(kInterrupt | chosen.interrupt, 0, state_.pc);
@@ -832,6 +927,7 @@ Next Hart::return_from_trap() {
   if (!to_machine) status &= ~mstatus::kMprv;
   state_.pc = mepc_ & (isa_.zca ? ~1u : ~3u);
   interrupted_ = {};
+  repeated_ = {};
   set_privilege(to_machine ? Privilege::Machine : Privilege::User);
   if (clic_mode()) {
     clic_state_.level = clic_state_.previous_level;
@@ -967,6 +1063,8 @@ void Hart::state(StateIo& io) {
   io(state_.x, state_.pc, state_.mstatus, state_.reservation, state_.f, state_.fflags, state_.frm);
   io(privilege_, asleep_, cycles_, not_retired_, lines_, interrupted_.link, interrupted_.stack, interrupted_.now);
   io(mie_, mtvec_, mscratch_, mepc_, mcause_, mtval_, mcounteren_, menvcfg_);
+  io(repeated_.pc, repeated_.cause, repeated_.stack, repeated_.count, repeated_.step, repeated_.falls, repeated_.first_pc,
+     repeated_.first_cause, repeated_.first_value, repeated_.nested, repeated_.value);
   io(mcycle_.value, mcycle_.stopped, minstret_.value, minstret_.stopped);
   io(clic_state_.mtvt, clic_state_.miselect, clic_state_.level, clic_state_.previous_level, clic_state_.threshold,
      clic_state_.table_fault);

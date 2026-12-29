@@ -2508,6 +2508,12 @@ bytes ─decode.hpp→ Insn ─code_cache→ CodePage ─Hart::interpret()→ op
   where its result is sure to be the same, flags included.
 - An instruction that traps takes a cycle but doesn't count in `minstret`.
   Taking an interrupt takes none.
+- A trap handler can itself fault. A repeated fault at its entry stops the
+  machine immediately. For faults further inside, the core checks every 256
+  consecutive exceptions at the same instruction for a direct path from the
+  handler entry or a steadily descending stack. Returning with `mret` or taking
+  an interrupt clears that history. The diagnostic includes the earlier fault
+  when available.
 - Semihosting works in the usual way (`slli`, `ebreak`, `srai`): console,
   time, exit and command line.
 
