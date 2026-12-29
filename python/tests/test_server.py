@@ -41,6 +41,8 @@ def test_a_server_ends_with_the_process_that_started_it(pytestconfig):
             socket.create_connection((host, int(port)), timeout=5).close()
         except ConnectionRefusedError:
             return
+        except ConnectionResetError:
+            pass  # it is just ending
         time.sleep(0.05)
     pytest.fail("the server still listens")
 
