@@ -197,15 +197,15 @@ System::Stop History::advance(Time horizon, uint64_t pause) {
     }
     const Arrival& arrival = arrivals_[next_arrival_++];
     if (arrival.frame) {
-      s.receive(arrival.device, *arrival.frame);
+      s.receive(arrival.device, *arrival.frame, arrival.flags);
     } else {
       s.input(arrival.device, arrival.reg, arrival.value);
     }
   }
 }
 
-void History::receive(std::string_view device, Frame frame) {
-  arrive({.at = position(), .device = std::string(device), .frame = std::move(frame)});
+void History::receive(std::string_view device, Frame frame, uint32_t flags) {
+  arrive({.at = position(), .device = std::string(device), .frame = std::move(frame), .flags = flags});
 }
 
 void History::input(std::string_view device, uint32_t reg, uint32_t value) {
@@ -235,11 +235,14 @@ bool History::is_new_effect() {
   return true;
 }
 
-void History::send(Time at, std::string_view device, Frame frame) {
-  if (is_new_effect()) outside_.send(at, device, std::move(frame));
+void History::send_flagged(Time at, std::string_view device, Frame frame, uint32_t flags) {
+  if (is_new_effect()) outside_.send_flagged(at, device, std::move(frame), flags);
 }
 void History::set_output(Time at, std::string_view device, uint32_t reg, uint32_t value) {
   if (is_new_effect()) outside_.set_output(at, device, reg, value);
+}
+void History::drive_pins(Time at, std::string_view device, const PinDrive& drive) {
+  if (is_new_effect()) outside_.drive_pins(at, device, drive);
 }
 void History::trace(Time at, std::string_view label, uint32_t value, std::string text) {
   if (is_new_effect()) outside_.trace(at, label, value, std::move(text));

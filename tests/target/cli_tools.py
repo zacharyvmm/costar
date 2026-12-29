@@ -489,7 +489,7 @@ def state(tools):
     refused("it has other inputs", tools.scenario("said", SCENARIO.replace("measure", "measurf")))  # still to come
     other = tools.out / "other.costar"
     content = saved.read_bytes()
-    other.write_bytes(content.replace(b"format 4, costar ", b"format 0, costar ", 1))
+    other.write_bytes(re.sub(rb"format \d+, costar ", b"format 0, costar ", content, count=1))
     refused("was saved by another costar (format 0", failing, file=other)
     other.write_bytes(content[:-100] + bytes(100))
     refused("is damaged", failing, file=other)

@@ -1,0 +1,40 @@
+# costar's node on a LIN bus: it commands on a schedule, answers one identifier
+# itself, and says what is wrong with what a responder answers.
+name = "lin-schedule"
+duration_ms = 65
+
+[[machine]]
+name = "seat"
+devices = [{ name = "uart", kind = "channel" }]
+
+[[lin]]
+name = "lin1"
+endpoints = ["seat.uart"]
+bits_per_second = 19200
+frames = [{ id = 0x10, response_hex = "01 02", every_ms = 20 },
+          { id = 0x11, length = 2, every_ms = 20, from_ms = 10 }]
+
+# The answers to the header of 0x11: a good one, one with a bad checksum, and none.
+
+[[input]]
+at_us = 12500
+target = "seat.uart"
+send_hex = "01 02 eb"
+
+[[input]]
+at_us = 32500
+target = "seat.uart"
+send_hex = "01 02 ec"
+
+[expect]
+trace = "lin_schedule.trace"
+
+[[expect.event]]
+machine = "lin1"
+label = "lin"
+text = "0x11 no response"
+
+[[expect.event]]
+machine = "lin1"
+label = "lin"
+contains = "wrong checksum"

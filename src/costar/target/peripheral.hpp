@@ -56,8 +56,18 @@ class Chip {
   // ── The outside: the machine's costar devices ───────────────────────
   // Send a frame on channel device `device`, from now.
   virtual void send(std::string_view device, Frame frame) = 0;
+  // The same, with flags beside the frame: a UART's break (costar_uart.h), a
+  // controller's word to its CAN bus (costar_can.h).
+  virtual void send_flagged(std::string_view device, Frame frame, uint32_t flags) {
+    (void)flags;
+    send(device, std::move(frame));
+  }
   // Set a register of registers device `device` (an output pin, say).
   virtual void set_output(std::string_view device, uint32_t reg, uint32_t value) = 0;
+  // A GPIO port (DeviceSpec::pins) drives its pins in another way, for wires.
+  virtual void drive_pins(std::string_view device, const PinDrive& drive) { (void)device, (void)drive; }
+  // What a channel is on: COSTAR_MEDIUM_* (costar.h).
+  virtual uint32_t medium_of(std::string_view /*device*/) const { return 0; }
 
   // ── Observability ───────────────────────────────────────────────────
   virtual void trace(std::string_view label, uint32_t value, std::string text = {}) = 0;
@@ -100,6 +110,11 @@ class Peripheral {
   // Chip reset: registers take their reset values.  Called once after the
   // whole board is built, too, so find() works here.
   virtual void reset() = 0;
+  // The chip's reset pin goes low: the next reset(), which follows at once, is
+  // its doing (for the register that tells firmware why it starts).
+  virtual void reset_pin_low() {}
+  // As Cpu's.
+  virtual bool joins_medium() const { return false; }
   // The deadline set by Chip::schedule() has come (and is now cleared).
   virtual void on_time() {}
   // The peripheral's input clock is now `hz` (0: gated off).
@@ -110,6 +125,12 @@ class Peripheral {
   virtual std::vector<DeviceSpec> devices() const { return {}; }
   // A frame arrived on one of its channel devices.
   virtual void receive(std::string_view device, Frame frame) { (void)device, (void)frame; }
+  // The same, with flags beside the frame, which only a UART's or a CAN bus's
+  // have.  A model that can't show them receives the bare frame.
+  virtual void receive_flagged(std::string_view device, Frame frame, uint32_t flags) {
+    (void)flags;
+    receive(device, std::move(frame));
+  }
   // The world changed a register of one of its registers devices (an input pin).
   virtual void input(std::string_view device, uint32_t reg, uint32_t value) { (void)device, (void)reg, (void)value; }
 

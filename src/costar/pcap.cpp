@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cctype>
 #include <optional>
+#include <sstream>
+#include <vector>
 
 #include "costar/radio.hpp"
+#include "costar/usb_packets.hpp"
 
 namespace costar {
 
@@ -104,6 +107,46 @@ std::string from_hex(std::string_view hex) {
   return bytes;
 }
 
+// The two events of a transfer that the USB host recorded (usb_host.hpp).
+std::vector<std::string> usbmon(Time at, const std::string& text) {
+  std::istringstream words(text);
+  unsigned address = 0;
+  std::string type, where, status, hex_data;
+  if (!(words >> address >> type >> where >> status)) return {};  // what happened to the port
+  words >> hex_data;
+  const std::string data = from_hex(hex_data), target = from_hex(where);
+  const bool control = type == "control";
+  const bool in = !target.empty() && (static_cast<uint8_t>(target[0]) & usb::kDirectionIn) != 0;
+  const unsigned endpoint = control ? (in ? usb::kDirectionIn : 0u) : static_cast<uint8_t>(target.at(0));
+  constexpr int32_t kInProgress = -115, kPipe = -32, kProtocol = -71, kShutdown = -108;  // Linux's errors
+  const int32_t result = status == "ok" ? 0 : status == "stall" ? kPipe : status == "no-answer" ? kProtocol : kShutdown;
+
+  const auto event = [&](char what) {
+    const bool submitted = what == 'S';
+    const bool has_data = submitted != in && !data.empty();
+    uint64_t length = data.size();
+    if (submitted && control && in) length = static_cast<uint8_t>(target[6]) | uint32_t{static_cast<uint8_t>(target[7])} << 8;
+    std::string out;
+    put(out, at, 8);  // what pairs the two: a bus ends one transfer at a time
+    out += what;
+    put(out, control ? 2 : type == "bulk" ? 3 : 1, 1);
+    put(out, endpoint, 1);
+    put(out, address, 1);
+    put(out, 1, 2);  // bus
+    out += submitted && control ? '\0' : '-';
+    out += has_data ? '\0' : in ? '<' : '>';
+    put(out, at / 1'000'000'000, 8);
+    put(out, at / 1000 % 1'000'000, 4);
+    put(out, static_cast<uint32_t>(submitted ? kInProgress : result), 4);
+    put(out, length, 4);
+    put(out, has_data ? data.size() : 0, 4);
+    out += submitted && control ? target : std::string(8, '\0');
+    out.append(16, '\0');  // interval, start frame, flags and isochronous descriptors
+    return has_data ? out + data : out;
+  };
+  return {event('S'), event('C')};
+}
+
 }  // namespace
 
 PacketCapture::PacketCapture(const Scenario& scenario) {
@@ -120,8 +163,15 @@ PacketCapture::PacketCapture(const Scenario& scenario) {
     }
     interfaces_.push_back({name, link_of(wire.protocol, wire.endpoints), wire.endpoints, /*bridge=*/false});
   }
+  for (const CanWire& bus : scenario.can_wires) {
+    std::string name = bus.name;
+    for (const Endpoint& endpoint : bus.endpoints) name += (name.empty() ? "" : " ") + name_of(endpoint);
+    interfaces_.push_back({name, Link::Can, bus.endpoints, /*bridge=*/false});
+  }
   for (const BridgeSpec& bridge : scenario.bridges) {
-    const bool on_a_wire =
+    const bool on_a_wire = std::ranges::any_of(scenario.can_wires, [&](const CanWire& bus) {
+                             return std::ranges::find(bus.endpoints, bridge.endpoint) != bus.endpoints.end();
+                           }) ||
         std::ranges::any_of(scenario.wires, [&](const Wire& wire) { return wire.attaches(bridge.endpoint); });
     if (on_a_wire) continue;
     interfaces_.push_back({name_of(bridge.endpoint), link_of("", {bridge.endpoint}), {bridge.endpoint}, /*bridge=*/true});
@@ -131,6 +181,7 @@ PacketCapture::PacketCapture(const Scenario& scenario) {
 PacketCapture::Link PacketCapture::link_of(const std::string& protocol, const std::vector<Endpoint>& endpoints) {
   if (protocol == "ethernet") return Link::Ethernet;
   if (protocol == "can") return Link::Can;
+  if (protocol == "usb") return Link::Usb;
   if (!protocol.empty()) return Link::User0;
   for (const Endpoint& endpoint : endpoints) {
     std::string name = endpoint.device;
@@ -154,6 +205,15 @@ std::string PacketCapture::begin() const {
 }
 
 std::string PacketCapture::packet(const TraceRecord& record) const {
+  if (record.label == "usb" && record.text) {
+    std::string out;
+    for (uint32_t i = 0; i < interfaces_.size(); ++i) {
+      const Interface& interface = interfaces_[i];
+      if (interface.link != Link::Usb || std::ranges::find(interface.endpoints, record.machine, &Endpoint::machine) == interface.endpoints.end()) continue;
+      for (const std::string& event : usbmon(record.at, *record.text)) out += enhanced_packet(i, record.at, event);
+    }
+    return out;
+  }
   const bool sent = record.label == "tx", arrived = record.label == "rx";
   if ((!sent && !arrived) || !record.text) return "";
   const std::string text = *record.text;  // "<device> <hex>"
@@ -164,6 +224,7 @@ std::string PacketCapture::packet(const TraceRecord& record) const {
   for (uint32_t i = 0; i < interfaces_.size(); ++i) {
     const Interface& interface = interfaces_[i];
     if (!sent && !interface.bridge) continue;
+    if (interface.link == Link::Usb) continue;  // its transfers are
     if (std::ranges::find(interface.endpoints, endpoint) == interface.endpoints.end()) continue;
     const std::string frame = from_hex(std::string_view(text).substr(space + 1));
     switch (interface.link) {

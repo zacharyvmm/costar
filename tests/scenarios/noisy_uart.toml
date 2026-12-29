@@ -1,0 +1,52 @@
+# A UART whose line spoils bytes now and then: bits flip all the time, and for
+# a while bytes are lost or arrive twice, and framing errors are reported. What
+# chance picks depends on the wire's seed and on nothing else in the scenario.
+name = "noisy-uart"
+duration_ms = 40
+
+[[machine]]
+name = "board_a"
+devices = [{ name = "uart", kind = "channel" }]
+
+[[machine]]
+name = "board_b"
+devices = [{ name = "uart", kind = "channel" }]
+
+[[wire]]
+endpoints = ["board_a.uart", "board_b.uart"]
+bits_per_second = 115200
+bits_per_byte = 10
+byte_stream = true
+seed = 2
+faults = [{ kind = "flip", bit_rate = 0.005 },
+          { kind = "drop", probability = 0.1, from_ms = 10, until_ms = 20 },
+          { kind = "duplicate", probability = 0.1, from_ms = 10, until_ms = 20 },
+          { kind = "framing", probability = 0.2, from_ms = 20 }]
+
+[[input]]
+at_ms = 1
+target = "board_a.uart"
+send = "The quick brown fox jumps"
+
+[[input]]
+at_ms = 5
+target = "board_b.uart"
+send = "over the lazy dog"
+
+[[input]]
+at_ms = 11
+target = "board_a.uart"
+send = "The quick brown fox jumps"
+
+[[input]]
+at_ms = 15
+target = "board_b.uart"
+send = "over the lazy dog"
+
+[[input]]
+at_ms = 21
+target = "board_a.uart"
+send = "The quick brown fox jumps"
+
+[expect]
+trace = "noisy_uart.trace"

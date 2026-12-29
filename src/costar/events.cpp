@@ -8,7 +8,7 @@ namespace costar {
 void EventQueue::schedule(Time at, uint32_t machine, HostEvent::What what) {
   heap_.push_back({at, next_sequence_++, machine, std::move(what)});
   std::ranges::push_heap(heap_, later);
-  if (!times_.empty()) times_of(machine).push(at);
+  if (Times* times = times_of(machine)) times->push(at);
 }
 
 HostEvent EventQueue::take_next() {
@@ -16,13 +16,15 @@ HostEvent EventQueue::take_next() {
   HostEvent event = std::move(heap_.back());
   heap_.pop_back();
   // Events run in time order, so this one is the earliest of its machine's.
-  if (!times_.empty()) times_of(event.machine).pop();
+  if (Times* times = times_of(event.machine)) times->pop();
   return event;
 }
 
 void EventQueue::track(size_t machines) {
   times_.assign(machines + 1, {});
-  for (const HostEvent& event : heap_) times_of(event.machine).push(event.at);
+  for (const HostEvent& event : heap_) {
+    if (Times* times = times_of(event.machine)) times->push(event.at);
+  }
 }
 
 void EventQueue::restore(std::vector<HostEvent> events, uint64_t next_sequence) {

@@ -26,6 +26,8 @@ std::unique_ptr<Model> make_serial(Chip& chip, const PeripheralSpec& spec);     
 std::unique_ptr<Model> make_temp(Chip& chip, const PeripheralSpec& spec);         // small.cpp
 std::unique_ptr<Model> make_timer(Chip& chip, const PeripheralSpec& spec);        // timer.cpp
 std::unique_ptr<Model> make_uart(Chip& chip, const PeripheralSpec& spec);         // uart.cpp
+std::unique_ptr<Model> make_usbd(Chip& chip, const PeripheralSpec& spec);         // usbd.cpp
+std::unique_ptr<Peripheral> make_usbd_trim(Chip& chip, const PeripheralSpec& spec);     // usbd.cpp
 std::unique_ptr<Model> make_wdt(Chip& chip, const PeripheralSpec& spec);          // small.cpp
 
 }  // namespace costar::target::nrf

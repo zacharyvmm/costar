@@ -1,0 +1,90 @@
+# Two boards with the application of gpio.toml, and wires between their pins:
+# a panel presses the first one's button, the first one's active-low LED presses
+# the second one's button through an inverter, and that one's LED is a pin of
+# the panel.  Every other press reaches the second board.  The first one's
+# open-drain line is high from the start, which drives nothing: the wire's
+# pull-down decides.
+name = "zephyr-gpio-wires"
+duration_ms = 6
+
+[[machine]]
+name = "panel"
+devices = [{ name = "gpio", kind = "registers" }]
+
+[[machine]]
+name = "first"
+image = "zephyr_gpio.so"
+devices = [{ name = "gpio", kind = "registers", irq = 6 }]
+
+[[machine]]
+name = "second"
+image = "zephyr_gpio.so"
+devices = [{ name = "gpio", kind = "registers", irq = 6 }]
+
+[[gpio]]
+name = "button"
+from = "panel.gpio.0"
+to = "first.gpio.0"
+
+[[gpio]]
+name = "chain"
+from = "first.gpio.1"
+to = "second.gpio.0"
+invert = true
+delay_us = 3
+
+[[gpio]]
+name = "lamp"
+from = "second.gpio.1"
+to = "panel.gpio.4"
+pull = "up"
+
+[[gpio]]
+name = "line"
+from = "first.gpio.3"
+to = "panel.gpio.5"
+pull = "down"
+
+[[input]]
+at_us = 0
+target = "panel.gpio"
+register = 1
+value = 0
+
+[[input]]
+at_us = 1000
+target = "panel.gpio"
+register = 1
+value = 1
+
+[[input]]
+at_us = 2000
+target = "panel.gpio"
+register = 1
+value = 0
+
+[[input]]
+at_us = 3000
+target = "panel.gpio"
+register = 1
+value = 1
+
+[[input]]
+at_us = 4000
+target = "panel.gpio"
+register = 1
+value = 0
+
+[[input]]
+at_us = 5000
+target = "panel.gpio"
+register = 1
+value = 1
+
+[expect]
+trace = "gpio_wires.trace"
+
+[[expect.event]]
+machine = "second"
+label = "log"
+contains = "pressed at 1 ms: button 1, led 1"

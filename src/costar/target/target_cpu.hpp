@@ -61,6 +61,9 @@ class TargetCpu final : public Cpu, private Outside, private CpuMemory {
 
   void power_on(Time now) override;
   void power_off() override;
+  bool has_reset_pin() const override { return true; }
+  bool joins_medium(std::string_view device) const override;
+  void hold_in_reset(bool held) override;
 
   State run(Time horizon) override;
   void advance_to(Time now) override;
@@ -69,7 +72,8 @@ class TargetCpu final : public Cpu, private Outside, private CpuMemory {
   Time clock() const override { return system_ ? system_->now() : 0; }
 
   std::vector<DeviceSpec> devices() const override { return devices_of(spec_); }
-  void receive(std::string_view device, Frame frame) override;
+  void receive(std::string_view device, Frame frame) override { receive_flagged(device, std::move(frame), 0); }
+  void receive_flagged(std::string_view device, Frame frame, uint32_t flags) override;
   void input(std::string_view device, uint32_t reg, uint32_t value) override;
   std::optional<std::string> failure() const override;
 
@@ -115,7 +119,11 @@ class TargetCpu final : public Cpu, private Outside, private CpuMemory {
   std::string kind() const override { return "a target binary"; }
 
   // Outside, under the board's names.
-  void send(Time at, std::string_view device, Frame frame) override;
+  void send(Time at, std::string_view device, Frame frame) override { send_flagged(at, device, std::move(frame), 0); }
+  void send_flagged(Time at, std::string_view device, Frame frame, uint32_t flags) override;
+  void drive_pins(Time at, std::string_view device, const PinDrive& drive) override;
+  bool pins_wired(std::string_view device) const override { return machine_.pins_wired(machine_name(device)); }
+  uint32_t medium_of(std::string_view device) const override { return machine_.medium_of(machine_name(device)); }
   void set_output(Time at, std::string_view device, uint32_t reg, uint32_t value) override;
   void trace(Time at, std::string_view label, uint32_t value, std::string text) override;
   void log(Time at, std::string_view text) override;

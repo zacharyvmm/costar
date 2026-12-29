@@ -1,0 +1,133 @@
+# Pins of different machines on wires: a button that bounces wakes a board
+# through an inverter, two open-drain interrupt lines share one input, and the
+# last output resets the machine it goes to.  Then two outputs disagree.
+name = "gpio-wires"
+duration_ms = 40
+
+[[machine]]
+name = "panel"
+devices = [{ name = "gpio", kind = "registers" }]
+
+[[machine]]
+name = "hub"
+devices = [{ name = "gpio", kind = "registers" }]
+
+[[machine]]
+name = "node"
+image = "freertos_link_node.so"
+devices = [{ name = "link", kind = "channel", irq = 1 }, { name = "node", kind = "registers" }]
+
+[[gpio]]
+name = "button"
+from = "panel.gpio.0"
+to = "hub.gpio.4"
+invert = true
+bounce = { time_us = 500, edges = 4, seed = 7 }
+
+[[gpio]]
+name = "irq"
+pins = [{ pin = "panel.gpio.1", open_drain = true }, { pin = "panel.gpio.2", open_drain = true }, "hub.gpio.5"]
+pull = "up"
+
+[[gpio]]
+name = "reset"
+from = "hub.gpio.6"
+resets = ["node"]
+delay_us = 10
+
+[[gpio]]
+name = "fight"
+pins = ["panel.gpio.8", "hub.gpio.8"]
+
+# Of a gpio device: register 1 has its outputs' levels, 2 the pins that it drives.
+
+[[input]]
+at_us = 0
+target = "hub.gpio"
+register = 1
+value = 64
+
+[[input]]   # both interrupt lines are let go of
+at_us = 0
+target = "panel.gpio"
+register = 2
+value = 7
+
+[[input]]
+at_us = 0
+target = "panel.gpio"
+register = 1
+value = 6
+
+[[input]]   # the button
+at_us = 1000
+target = "panel.gpio"
+register = 1
+value = 7
+
+[[input]]   # one line, then both, then none
+at_us = 5000
+target = "panel.gpio"
+register = 1
+value = 5
+
+[[input]]
+at_us = 6000
+target = "panel.gpio"
+register = 1
+value = 1
+
+[[input]]
+at_us = 7000
+target = "panel.gpio"
+register = 1
+value = 3
+
+[[input]]
+at_us = 8000
+target = "panel.gpio"
+register = 1
+value = 7
+
+[[input]]   # the node is held in reset
+at_us = 20000
+target = "hub.gpio"
+register = 1
+value = 0
+
+[[input]]
+at_us = 25000
+target = "hub.gpio"
+register = 1
+value = 64
+
+[[input]]   # low, against
+at_us = 30000
+target = "hub.gpio"
+register = 2
+value = 320
+
+[[input]]   # high
+at_us = 31000
+target = "panel.gpio"
+register = 1
+value = 263
+
+[[input]]
+at_us = 31000
+target = "panel.gpio"
+register = 2
+value = 263
+
+[expect]
+trace = "gpio_wires.trace"
+
+[[expect.event]]
+machine = "panel"
+label = "contention"
+contains = "hub.gpio.8=0"
+
+[[expect.event]]
+machine = "node"
+label = "reset"
+value = 1

@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "costar/devices.hpp"
@@ -19,7 +20,18 @@ namespace costar {
 class Outside {
  public:
   virtual void send(Time at, std::string_view device, Frame frame) = 0;
+  // The same, with flags beside the frame (see Arrived).
+  virtual void send_flagged(Time at, std::string_view device, Frame frame, uint32_t /*flags*/) {
+    send(at, device, std::move(frame));
+  }
   virtual void set_output(Time at, std::string_view device, uint32_t reg, uint32_t value) = 0;
+  // A GPIO port of a board's drives its pins in another way.
+  virtual void drive_pins(Time /*at*/, std::string_view /*device*/, const PinDrive& /*drive*/) {}
+  // Whether a GPIO wire is on this device: others may then answer what it does
+  // to its pins, as they answer a frame.
+  virtual bool pins_wired(std::string_view /*device*/) const { return false; }
+  // What a channel is on: COSTAR_MEDIUM_*.
+  virtual uint32_t medium_of(std::string_view /*device*/) const { return 0; }
   virtual void trace(Time at, std::string_view label, uint32_t value, std::string text) = 0;
   virtual void log(Time at, std::string_view text) = 0;
 
@@ -94,6 +106,16 @@ class Cpu {
   // Lose everything but persistent memory.  Not from inside run().
   virtual void power_off() = 0;
 
+  // Whether what is behind a channel that is on a CAN bus asks medium_of(), and
+  // then joins the bus by itself (costar_can.h).
+  virtual bool joins_medium(std::string_view /*device*/) const { return false; }
+
+  // Whether it can be held in reset (its reset pin is low) with its memory kept.
+  // If not, a pin that resets its machine switches it off and on.
+  virtual bool has_reset_pin() const { return false; }
+  // At clock(), after advance_to().  While it is held, only time passes.
+  virtual void hold_in_reset(bool /*held*/) { throw_unsupported("a reset pin"); }
+
   // ── Running ─────────────────────────────────────────────────────────
   // Run firmware until the CPU stops being awake.  One that runs ahead also
   // returns at `horizon`, having executed what starts before it, or earlier:
@@ -118,6 +140,10 @@ class Cpu {
   // A frame arrived on one of them, or the world set a register: at clock(),
   // after advance_to().
   virtual void receive(std::string_view, Frame) { throw_unsupported("devices of its own"); }
+  // The same, with flags beside the frame (see Arrived).
+  virtual void receive_flagged(std::string_view device, Frame frame, uint32_t /*flags*/) {
+    receive(device, std::move(frame));
+  }
   virtual void input(std::string_view, uint32_t /*reg*/, uint32_t /*value*/) {
     throw_unsupported("devices of its own");
   }

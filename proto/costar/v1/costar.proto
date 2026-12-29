@@ -148,6 +148,7 @@ message InputRequest {
     string remove_hook = 12;     // its name
     int64 return_from_call = 13;  // the function that is about to start isn't executed, but returns this
   }
+  uint32 flags = 14;  // deliver, send: what a UART's line says about the frame (include/costar_uart.h)
 }
 
 // Something to note, or to do, whenever a target binary comes to some point.  Its
@@ -352,6 +353,10 @@ message DeviceState {
   uint32 queued_frames = 4;
   map<uint32, uint32> registers = 5;
   bytes memory = 6;
+  // A chip's GPIO port: how many pins it has, and the register that drives pin 0
+  // from outside (0: low, 1: high, 2: not at all); the next one drives pin 1.
+  uint32 pins = 7;
+  uint32 first_pin_register = 8;
 }
 
 message WatchRequest {

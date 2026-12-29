@@ -150,6 +150,14 @@ void TargetCpu::watch(SystemWatcher* watcher) {
   if (system_ != nullptr && watcher_ != nullptr) watcher_->started(*system_);
 }
 
+bool TargetCpu::joins_medium(std::string_view device) const {
+  return system_ && system_->joins_medium(board_name(device));
+}
+
+void TargetCpu::hold_in_reset(bool held) {
+  if (system_) system_->hold_in_reset(held);
+}
+
 // ── Running ───────────────────────────────────────────────────────────
 
 Cpu::State TargetCpu::run(Time horizon) {
@@ -236,8 +244,8 @@ std::string_view TargetCpu::board_name(std::string_view machine_device) const {
   return renamed == spec_.device_names.end() ? machine_device : std::string_view(renamed->first);
 }
 
-void TargetCpu::receive(std::string_view device, Frame frame) {
-  if (system_) system_->receive(board_name(device), std::move(frame));
+void TargetCpu::receive_flagged(std::string_view device, Frame frame, uint32_t flags) {
+  if (system_) system_->receive(board_name(device), std::move(frame), flags);
 }
 
 void TargetCpu::input(std::string_view device, uint32_t reg, uint32_t value) {
@@ -246,14 +254,19 @@ void TargetCpu::input(std::string_view device, uint32_t reg, uint32_t value) {
   if (system_) system_->input(name, reg, value);
 }
 
-void TargetCpu::send(Time at, std::string_view device, Frame frame) {
+void TargetCpu::send_flagged(Time at, std::string_view device, Frame frame, uint32_t flags) {
   if (restoring_) return;
-  machine_.send(at, machine_name(device), std::move(frame));
+  machine_.send_flagged(at, machine_name(device), std::move(frame), flags);
 }
 
 void TargetCpu::set_output(Time at, std::string_view device, uint32_t reg, uint32_t value) {
   if (restoring_) return;
   machine_.set_output(at, machine_name(device), reg, value);
+}
+
+void TargetCpu::drive_pins(Time at, std::string_view device, const PinDrive& drive) {
+  if (restoring_) return;
+  machine_.drive_pins(at, machine_name(device), drive);
 }
 
 void TargetCpu::trace(Time at, std::string_view label, uint32_t value, std::string text) {

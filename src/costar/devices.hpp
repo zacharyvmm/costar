@@ -15,10 +15,17 @@ using Frame = std::vector<uint8_t>;
 
 inline constexpr unsigned kNoIrq = ~0u;
 
+// A frame that arrived, and what its line or bus says about it (costar_uart.h,
+// costar_can.h); 0: nothing.
+struct Arrived {
+  Frame frame;
+  uint32_t flags = 0;
+};
+
 // Frames in and out (UART, CAN, Ethernet, SPI, I2C, ...).  Sent frames leave
 // through the machine's outbox; received frames wait here.
 struct Channel {
-  std::deque<Frame> received;
+  std::deque<Arrived> received;
 };
 
 // 32-bit values by index (GPIO, ADC, sensors, ...).  A watchdog is a
@@ -42,6 +49,41 @@ struct DeviceSpec {
   unsigned irq = kNoIrq;
   size_t size = 0;        // Memory: size in bytes
   bool watchdog = false;  // Registers: a watchdog
+  // Registers: a chip's GPIO port of so many pins, where register
+  // `first_pin_register` + n is what the outside does to pin n: a Level.  Its model
+  // tells what it does to the pins itself with PinDrive.
+  uint32_t pins = 0;
+  uint32_t first_pin_register = 0;
+};
+
+// What is done to a pin, or to a wire between pins.  The numbers are those of a
+// port's registers for its pins (DeviceSpec::first_pin_register).
+enum class Level : uint8_t {
+  Low = 0,  // by an output driver
+  High = 1,
+  Floating = 2,   // nothing
+  PulledLow = 3,  // by a resistor
+  PulledHigh = 4,
+};
+constexpr bool is_high(Level level) { return level == Level::High || level == Level::PulledHigh; }
+constexpr bool is_low(Level level) { return level == Level::Low || level == Level::PulledLow; }
+// What two of them make together.  Drivers beat resistors, and of two that disagree
+// low wins.
+constexpr Level stronger(Level a, Level b) {
+  for (const Level level : {Level::Low, Level::High, Level::PulledLow, Level::PulledHigh}) {
+    if (a == level || b == level) return level;
+  }
+  return Level::Floating;
+}
+
+// What a GPIO port does to its pins, one bit each.
+struct PinDrive {
+  uint32_t driven = 0;  // by its output drivers (an open-drain pin: while it is low)
+  uint32_t high = 0;    // the level of those
+  uint32_t pull_up = 0;
+  uint32_t pull_down = 0;
+
+  bool operator==(const PinDrive&) const = default;
 };
 
 struct Device {
@@ -49,6 +91,8 @@ struct Device {
   unsigned irq;
   std::variant<Channel, Registers, Memory> state;
   bool watchdog = false;
+  uint32_t pins = 0;  // as DeviceSpec's
+  uint32_t first_pin_register = 0;
 };
 
 // The devices of one machine, addressed by handle (firmware) or name (host).

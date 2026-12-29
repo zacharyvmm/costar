@@ -93,6 +93,11 @@ class Model : public Peripheral {
   // What on_read() would return, without its side effects.
   virtual uint32_t value(uint32_t reg) const { return reg_(reg); }
 
+  // Offsets that are not registers but a way into something else, such as a FIFO.
+  virtual bool in_window(uint32_t offset) const { return (void)offset, false; }
+  virtual uint32_t read_window(uint32_t offset, unsigned width) { return (void)offset, (void)width, 0; }
+  virtual void write_window(uint32_t offset, uint32_t value, unsigned width) { (void)offset, (void)value, (void)width; }
+
   // The registers have their reset values.
   virtual void on_reset() {}
   // This register keeps its value through a reset other than power-on.
@@ -132,6 +137,7 @@ class Model : public Peripheral {
 
  private:
   bool accessible(uint32_t offset, const char* what);
+  bool window_open(uint32_t offset);
 
   const uint32_t base_;
   const Registers table_;

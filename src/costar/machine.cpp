@@ -5,6 +5,13 @@
 #include <format>
 #include <stdexcept>
 
+#include "costar.h"
+#include "costar/can_bus.hpp"
+#include "costar_can.h"
+#include "costar/usb_packets.hpp"
+#include "costar_gpio.h"
+#include "costar_uart.h"
+
 namespace costar {
 
 namespace {
@@ -18,6 +25,20 @@ std::string frame_text(std::string_view device, const Frame& frame) {
     text += kDigits[byte >> 4];
     text += kDigits[byte & 0xf];
   }
+  return text;
+}
+
+// "uart0 framing noise", "uart0 break 13"
+std::string line_text(std::string_view device, uint32_t flags) {
+  static constexpr std::pair<uint32_t, std::string_view> kNames[] = {
+      {COSTAR_UART_PARITY, " parity"},   {COSTAR_UART_FRAMING, " framing"}, {COSTAR_UART_NOISE, " noise"},
+      {COSTAR_UART_OVERRUN, " overrun"}, {COSTAR_UART_BREAK, " break"},
+  };
+  std::string text(device);
+  for (const auto& [flag, name] : kNames) {
+    if (flags & flag) text += name;
+  }
+  if (const uint32_t bits = COSTAR_UART_BREAK_LENGTH(flags)) text += std::format(" {}", bits);
   return text;
 }
 
@@ -59,17 +80,47 @@ Machine::~Machine() { cpu_->power_off(); }
 
 void Machine::boot() {
   cpu_->power_on(now_);
-  powered_ = true;
+  if (in_reset_ && cpu_->has_reset_pin()) cpu_->hold_in_reset(true);
+  powered_ = has_supply_ = true;
   failure_noted_ = false;
+  leave_media(/*plain=*/true);
+  // A passive machine's registers drive its pins again.
+  for (const auto& [dev, wired] : wired_) {
+    if (wired.pins != 0 && pins_by_registers(dev)) note_pins(now_, dev, drive_by_registers(dev));
+    const std::map<uint32_t, uint32_t>& values = devices_.get<Registers>(dev)->values;
+    for (const uint32_t reg : wired.registers) {
+      if (values.contains(reg)) note_register(now_, dev, reg, values.at(reg));
+    }
+  }
   touched_.add(id_);
 }
 
 // ── Power ─────────────────────────────────────────────────────────────
 
 void Machine::power_off() {
-  if (!powered_) return;
+  if (!has_supply_) return;
+  has_supply_ = false;
+  if (!powered_) return trace_.record({now_, id_, "power", 0});  // held in reset
   catch_up();
   shut_down({now_, id_, "power", 0});
+}
+
+void Machine::set_reset_pin(bool low) {
+  if (low == in_reset_) return;
+  in_reset_ = low;
+  if (!has_supply_) return;
+  if (cpu_->has_reset_pin()) {
+    catch_up();
+    trace_.record({now_, id_, "reset", low ? 0u : 1u});
+    cpu_->hold_in_reset(low);
+    touched_.add(id_);
+  } else if (low) {
+    catch_up();
+    shut_down({now_, id_, "reset", 0});
+  } else {
+    boot();
+    trace_.record({now_, id_, "reset", 1});
+  }
 }
 
 void Machine::shut_down(TraceRecord why) {
@@ -86,17 +137,31 @@ void Machine::shut_down(TraceRecord why) {
   };
   for (const Waiting& sent : outbox_) drop(sent.dev, sent.frame);  // never left
   outbox_.clear();
+  leave_media(/*plain=*/false);
+  // Nothing drives its pins any more, and firmware finds what drives them as new.
+  for (const auto& [dev, wired] : wired_) {
+    if (wired.pins != 0 && pins_by_registers(dev) && has_firmware()) {
+      std::map<uint32_t, uint32_t>& values = devices_.get<Registers>(dev)->values;
+      for (uint32_t reg = COSTAR_GPIO_OUTPUTS; reg <= COSTAR_GPIO_PULL_DOWN; ++reg) values.erase(reg);
+    }
+    if (wired.pins != 0) note_pins(now_, dev, {});
+    for (const uint32_t reg : wired.registers) {
+      if (has_firmware()) devices_.get<Registers>(dev)->values.erase(reg);
+      add_pin_change({now_, devices_.at(dev)->name, reg, 2});
+    }
+  }
   for (int dev = 0; dev < static_cast<int>(devices_.size()); ++dev) {
     Channel* channel = devices_.get<Channel>(dev);
     if (channel == nullptr) continue;
-    for (const Frame& frame : channel->received) drop(dev, frame);  // never read
+    for (const Arrived& arrived : channel->received) drop(dev, arrived.frame);  // never read
     channel->received.clear();
   }
 }
 
 void Machine::power_on() {
-  if (powered_) return;
-  boot();
+  if (has_supply_) return;
+  has_supply_ = true;
+  if (!in_reset_ || cpu_->has_reset_pin()) boot();
   trace_.record({now_, id_, "power", 1});
 }
 
@@ -166,7 +231,7 @@ void Machine::record_overrun(const ThreadStack& thread) {
 
 // ── Host side ─────────────────────────────────────────────────────────
 
-void Machine::deliver(std::string_view device, Frame frame) {
+void Machine::deliver(std::string_view device, Frame frame, uint32_t flags) {
   if (!powered_) {
     devices_.get<Channel>(device);  // throws if `device` is not a channel
     trace_.record({now_, id_, "drop", static_cast<uint32_t>(frame.size()), std::string(device)});
@@ -174,24 +239,71 @@ void Machine::deliver(std::string_view device, Frame frame) {
   }
   Channel& channel = devices_.get<Channel>(device);
   catch_up();
-  trace_.record({now_, id_, "rx", static_cast<uint32_t>(frame.size()), frame_text(device, frame)});
+  record_frame(now_, "rx", devices_.find(device), frame, flags);
   if (fibers_ == nullptr) {
-    cpu_->receive(device, std::move(frame));
+    cpu_->receive_flagged(device, std::move(frame), flags);
     note_failure();
   } else {
-    channel.received.push_back(std::move(frame));
+    channel.received.push_back({std::move(frame), flags});
     raise_irq_of(devices_.find(device));
   }
   touched_.add(id_);
 }
 
+void Machine::record_frame(Time at, const char* label, int dev, const Frame& frame, uint32_t flags) {
+  const std::string& device = devices_.at(dev)->name;
+  const uint32_t medium = chan_medium(dev);
+  // The host records whole transfers, which take many packets.
+  if (medium == COSTAR_MEDIUM_USB && !media_.at(dev).shows_packets) return;
+  if (medium == COSTAR_MEDIUM_CAN && flags != 0) {
+    const uint32_t kind = COSTAR_CAN_KIND(flags);
+    if (kind == COSTAR_CAN_RESET) return;
+    if (kind != COSTAR_CAN_OFFER) {
+      return trace_.record({at, id_, "can", kind, device + " " + describe_can_message(flags, frame)});
+    }
+  } else if (flags != 0) {
+    trace_.record({at, id_, "line", flags, line_text(device, flags)});
+  }
+  trace_.record({at, id_, label, static_cast<uint32_t>(frame.size()), frame_text(device, frame)});
+}
+
+uint32_t Machine::chan_medium(int dev) const {
+  const auto medium = media_.find(dev);
+  return medium == media_.end() ? COSTAR_MEDIUM_NONE : medium->second.kind;
+}
+
+bool Machine::put_on(std::string_view device, uint32_t medium, bool shows_packets) {
+  devices_.get<Channel>(device);  // throws if `device` is not a channel
+  const bool joins = cpu_->joins_medium(device);
+  media_[devices_.find(device)] = {medium, joins, shows_packets};
+  return joins;
+}
+
+void Machine::leave_media(bool plain) {
+  for (const auto& [dev, medium] : media_) {
+    if (medium.kind == COSTAR_MEDIUM_USB && !plain) outbox_.push_back({now_, dev, usb::packet(usb::Bus::Detached), 0});
+    if (medium.kind != COSTAR_MEDIUM_CAN) continue;
+    const uint32_t flags = COSTAR_CAN_FLAGS(COSTAR_CAN_RESET, 0) | (plain && !medium.joins_by_itself ? COSTAR_CAN_PLAIN : 0);
+    outbox_.push_back({now_, dev, {}, flags});
+  }
+}
+
 std::optional<Frame> Machine::receive(std::string_view device) {
-  std::deque<Frame>& received = devices_.get<Channel>(device).received;
+  std::optional<Arrived> arrived = receive_flagged(device);
+  return arrived ? std::optional(std::move(arrived->frame)) : std::nullopt;
+}
+
+std::optional<Arrived> Machine::receive_flagged(std::string_view device) {
+  std::deque<Arrived>& received = devices_.get<Channel>(device).received;
   if (received.empty()) return std::nullopt;
   touched_.add(id_);
-  Frame frame = std::move(received.front());
+  Arrived arrived = std::move(received.front());
   received.pop_front();
-  return frame;
+  return arrived;
+}
+
+void Machine::note(std::string label, uint32_t value, std::string text) {
+  trace_.record({now_, id_, std::move(label), value, std::move(text)});
 }
 
 bool Machine::has_received(std::string_view device) const {
@@ -199,7 +311,7 @@ bool Machine::has_received(std::string_view device) const {
   return channel != nullptr && !channel->received.empty();
 }
 
-void Machine::send(std::string_view device, Frame frame) {
+void Machine::send(std::string_view device, Frame frame, uint32_t flags) {
   const int dev = devices_.find(device);
   devices_.get<Channel>(device);  // throws if `device` is not a channel
   if (!powered_) {  // an unpowered transmitter sends nothing
@@ -209,7 +321,7 @@ void Machine::send(std::string_view device, Frame frame) {
   catch_up();
   // A CPU that runs ahead may have sent a frame a moment later already.
   const auto later = std::ranges::upper_bound(outbox_, now_, {}, &Waiting::at);
-  outbox_.insert(later, {now_, dev, std::move(frame)});
+  outbox_.insert(later, {now_, dev, std::move(frame), flags});
   touched_.add(id_);
 }
 
@@ -232,8 +344,9 @@ void Machine::erase_memory(std::string_view device, uint32_t offset, size_t leng
 void Machine::set_register(std::string_view device, uint32_t reg, uint32_t value) {
   catch_up();
   const auto [current, first] = devices_.get<Registers>(device).values.try_emplace(reg, 0);
-  // A board's pin that nothing drives isn't at 0: driving it low is a change.
-  const bool undriven = first && fibers_ == nullptr;
+  // Where nothing drives isn't at 0: driving it low is a change, of a board's pin
+  // and on a wire.
+  const bool undriven = first && (fibers_ == nullptr || drives_wires(devices_.find(device), reg));
   if (current->second == value && !undriven) return;
   current->second = value;
   trace_.record_write(now_, id_, "set", device, reg, value);
@@ -242,8 +355,87 @@ void Machine::set_register(std::string_view device, uint32_t reg, uint32_t value
     note_failure();
   } else {
     raise_irq_of(devices_.find(device));
+    if (!wired_.empty()) note_register(now_, devices_.find(device), reg, value);
   }
   touched_.add(id_);
+}
+
+// ── Pins on GPIO wires ────────────────────────────────────────────────
+
+void Machine::wire_pins(std::string_view device, uint32_t pins, uint32_t outputs) {
+  Registers& registers = devices_.get<Registers>(device);
+  const int dev = devices_.find(device);
+  Wired& wired = wired_[dev];
+  wired.pins |= pins;
+  wired.outputs |= outputs;
+  if (!pins_by_registers(dev)) return;
+  registers.values[COSTAR_GPIO_WIRED] = wired.pins;
+  pin_drives_[dev] = drive_by_registers(dev);
+}
+
+void Machine::wire_register(std::string_view device, uint32_t reg) {
+  devices_.get<Registers>(device);  // throws if `device` is not a registers device
+  wired_[devices_.find(device)].registers.insert(reg);
+}
+
+// The pins of a port without a model, as its registers say (costar_gpio.h).
+// Until something is written there, it drives none.
+PinDrive Machine::drive_by_registers(int dev) const {
+  const std::map<uint32_t, uint32_t>& values = devices_.get<Registers>(dev)->values;
+  const auto value = [&](uint32_t reg) {
+    const auto found = values.find(reg);
+    return found == values.end() ? 0 : found->second;
+  };
+  const auto wired = wired_.find(dev);
+  const uint32_t outputs = wired != wired_.end() && values.contains(COSTAR_GPIO_OUTPUTS) ? wired->second.outputs : 0;
+  return {.driven = values.contains(COSTAR_GPIO_DRIVEN) ? value(COSTAR_GPIO_DRIVEN) : outputs,
+          .high = value(COSTAR_GPIO_OUTPUTS),
+          .pull_up = value(COSTAR_GPIO_PULL_UP),
+          .pull_down = value(COSTAR_GPIO_PULL_DOWN)};
+}
+
+PinDrive Machine::pin_drive(std::string_view device) const {
+  const int dev = devices_.find(device);
+  if (pins_by_registers(dev)) return drive_by_registers(dev);
+  const auto found = pin_drives_.find(dev);
+  return found == pin_drives_.end() ? PinDrive{} : found->second;
+}
+
+bool Machine::drives_pins(int dev, uint32_t reg) const {
+  const auto wired = wired_.find(dev);
+  const bool of_pins = reg >= COSTAR_GPIO_OUTPUTS && reg <= COSTAR_GPIO_PULL_DOWN;
+  return wired != wired_.end() && wired->second.pins != 0 && of_pins && pins_by_registers(dev);
+}
+
+bool Machine::drives_wires(int dev, uint32_t reg) const {
+  const auto wired = wired_.find(dev);
+  return drives_pins(dev, reg) || (wired != wired_.end() && wired->second.registers.contains(reg));
+}
+
+void Machine::note_register(Time at, int dev, uint32_t reg, uint32_t value) {
+  if (!powered_ || !drives_wires(dev, reg)) return;
+  if (wired_.at(dev).registers.contains(reg)) add_pin_change({at, devices_.at(dev)->name, reg, value});
+  if (drives_pins(dev, reg)) note_pins(at, dev, drive_by_registers(dev));
+}
+
+void Machine::note_pins(Time at, int dev, const PinDrive& drive) {
+  PinDrive& known = pin_drives_[dev];
+  if (known == drive) return;
+  known = drive;
+  if (wired_.contains(dev)) add_pin_change({.at = at, .device = devices_.at(dev)->name, .drive = drive});
+}
+
+void Machine::add_pin_change(PinChange change) {
+  const auto later = std::ranges::upper_bound(pin_changes_, change.at, {}, &PinChange::at);
+  pin_changes_.insert(later, std::move(change));
+  touched_.add(id_);
+}
+
+std::vector<PinChange> Machine::take_pin_changes() {
+  const auto later = std::ranges::upper_bound(pin_changes_, now_, {}, &PinChange::at);
+  std::vector<PinChange> out(std::make_move_iterator(pin_changes_.begin()), std::make_move_iterator(later));
+  pin_changes_.erase(pin_changes_.begin(), later);
+  return out;
 }
 
 std::vector<Outgoing> Machine::take_outbox() {
@@ -251,8 +443,8 @@ std::vector<Outgoing> Machine::take_outbox() {
   const auto later = std::ranges::upper_bound(outbox_, now_, {}, &Waiting::at);
   for (auto sent = outbox_.begin(); sent != later; ++sent) {
     const std::string& name = devices_.at(sent->dev)->name;
-    trace_.record({sent->at, id_, "tx", static_cast<uint32_t>(sent->frame.size()), frame_text(name, sent->frame)});
-    out.push_back({sent->at, name, std::move(sent->frame)});
+    record_frame(sent->at, "tx", sent->dev, sent->frame, sent->flags);
+    out.push_back({sent->at, name, std::move(sent->frame), sent->flags});
   }
   outbox_.erase(outbox_.begin(), later);
   return out;
@@ -387,16 +579,23 @@ void Machine::restore(std::span<const uint8_t> saved) {
 // Everything but the CPU.  Only machines without fibers are saved, so the
 // stack check's findings and the firmware's calls are not part of it.
 void Machine::state(target::StateIo& io) {
-  io(powered_, stalls_, failure_noted_, watchdogs_);
+  io(powered_, has_supply_, in_reset_, stalls_, failure_noted_, watchdogs_, pin_drives_);
+  const size_t changes = io.count(pin_changes_.size());
+  if (io.restoring()) pin_changes_.resize(changes);
+  for (PinChange& change : pin_changes_) io(change.at, change.device, change.reg, change.value, change.drive);
   for (int dev = 0; dev < static_cast<int>(devices_.size()); ++dev) {
     Device& device = *devices_.at(dev);
-    if (auto* channel = std::get_if<Channel>(&device.state)) io(channel->received);
+    if (auto* channel = std::get_if<Channel>(&device.state)) {
+      const size_t received = io.count(channel->received.size());
+      if (io.restoring()) channel->received.resize(received);
+      for (Arrived& arrived : channel->received) io(arrived.frame, arrived.flags);
+    }
     if (auto* registers = std::get_if<Registers>(&device.state)) io(registers->values);
     if (auto* memory = std::get_if<Memory>(&device.state)) io(memory->bytes);
   }
   const size_t waiting = io.count(outbox_.size());
   if (io.restoring()) outbox_.resize(waiting);
-  for (Waiting& sent : outbox_) io(sent.at, sent.dev, sent.frame);
+  for (Waiting& sent : outbox_) io(sent.at, sent.dev, sent.frame, sent.flags);
   const size_t failures = io.count(failures_.size());
   if (io.restoring()) failures_.resize(failures);
   for (CpuFailure& failure : failures_) io(failure.at, failure.machine, failure.why);
@@ -404,15 +603,20 @@ void Machine::state(target::StateIo& io) {
 
 // ── A CPU that runs ahead ─────────────────────────────────────────────
 
-void Machine::Effects::send(Time at, std::string_view device, Frame frame) {
+void Machine::Effects::send_flagged(Time at, std::string_view device, Frame frame, uint32_t flags) {
   const int dev = machine.devices_.find(device);
   machine.devices_.get<Channel>(device);  // throws if `device` is not a channel
-  machine.outbox_.push_back({at, dev, std::move(frame)});
+  machine.outbox_.push_back({at, dev, std::move(frame), flags});
 }
 
 void Machine::Effects::set_output(Time at, std::string_view device, uint32_t reg, uint32_t value) {
   machine.devices_.get<Registers>(device).values[reg] = value;
   machine.trace_.record_write(at, machine.id_, "reg", device, reg, value);
+  if (!machine.wired_.empty()) machine.note_register(at, machine.devices_.find(device), reg, value);
+}
+
+void Machine::Effects::drive_pins(Time at, std::string_view device, const PinDrive& drive) {
+  machine.note_pins(at, machine.devices_.find(device), drive);
 }
 
 void Machine::Effects::trace(Time at, std::string_view label, uint32_t value, std::string text) {
@@ -476,21 +680,22 @@ int Machine::dev_irq(int dev) {
   return device == nullptr || device->irq == kNoIrq ? -1 : static_cast<int>(device->irq);
 }
 
-int Machine::chan_send(int dev, std::span<const uint8_t> frame) {
+int Machine::chan_send(int dev, std::span<const uint8_t> frame, uint32_t flags) {
   if (devices_.get<Channel>(dev) == nullptr) return -1;
-  fibers_->on_host_stack([&] { outbox_.push_back({now_, dev, Frame(frame.begin(), frame.end())}); });
+  fibers_->on_host_stack([&] { outbox_.push_back({now_, dev, Frame(frame.begin(), frame.end()), flags}); });
   return 0;
 }
 
-int Machine::chan_recv(int dev, std::span<uint8_t> buffer) {
+int Machine::chan_recv(int dev, std::span<uint8_t> buffer, uint32_t& flags) {
   Channel* channel = devices_.get<Channel>(dev);
   if (channel == nullptr || channel->received.empty()) return -1;
   int length = 0;
   fibers_->on_host_stack([&] {
-    const Frame frame = std::move(channel->received.front());
+    const auto [frame, said] = std::move(channel->received.front());
     channel->received.pop_front();
     std::copy_n(frame.begin(), std::min(frame.size(), buffer.size()), buffer.begin());
     length = static_cast<int>(frame.size());
+    flags = said;
   });
   return length;
 }
@@ -510,6 +715,7 @@ void Machine::reg_write(int dev, uint32_t reg, uint32_t value) {
     registers->values[reg] = value;
     trace_.record_write(now_, id_, "reg", device.name, reg, value);
     if (device.watchdog) watchdog_write(dev, reg, value);
+    if (!wired_.empty()) note_register(now_, dev, reg, value);
   });
 }
 

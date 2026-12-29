@@ -1,0 +1,66 @@
+# The application of can.toml on a bus with arbitration and errors, at the
+# 125 kbit/s that Zephyr sets by default.  Its answer to the first frame is spoilt
+# until its controller is bus-off, which aborts it.  Zephyr brings the controller
+# back, and the second answer gets through.  Then the tester has no power, and
+# nobody acknowledges the third: the controller gets no further than passive.
+name = "zephyr-can-errors"
+duration_ms = 70
+
+[[machine]]
+name = "ecu"
+image = "zephyr_can.so"
+devices = [{ name = "can", kind = "channel", irq = 7 }]
+
+[[machine]]
+name = "tester"
+devices = [{ name = "can", kind = "channel" }]
+
+[[can]]
+endpoints = ["ecu.can", "tester.can"]
+bits_per_second = 125000
+faults = [{ kind = "corrupt", until_ms = 40, match_hex = "00 00 02 01" }]
+
+[[input]]                  # answered with 0x201
+at_ms = 5
+target = "tester.can"
+send_hex = "00 00 02 00  03  41 42 43"
+
+[[input]]
+at_ms = 41
+target = "tester.can"
+send_hex = "00 00 02 00  03  41 42 43"
+
+[[input]]
+at_ms = 48
+target = "tester"
+power = "off"
+
+[[input]]                  # by hand, now that nobody can send it
+at_ms = 50
+target = "ecu.can"
+deliver_hex = "00 00 02 00  01  50"
+
+[expect]
+trace = "can_errors.trace"
+
+[[expect.event]]
+machine = "ecu"
+label = "can"
+contains = "bus-off"
+
+[[expect.event]]
+machine = "tester"
+label = "rx"
+text = "can 0000020103424243"
+after_ms = 41
+
+[[expect.event]]
+machine = "ecu"
+label = "can"
+contains = "error ack passive tec=128"
+
+[[expect.no]]
+machine = "ecu"
+label = "can"
+contains = "bus-off"
+after_ms = 41

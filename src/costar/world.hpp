@@ -11,8 +11,10 @@
 #include <utility>
 #include <vector>
 
+#include "costar/can_bus.hpp"
 #include "costar/devices.hpp"
 #include "costar/events.hpp"
+#include "costar/gpio_wires.hpp"
 #include "costar/host.hpp"
 #include "costar/lookahead.hpp"
 #include "costar/machine.hpp"
@@ -89,6 +91,9 @@ class World {
   // A machine with devices but no firmware: an endpoint the host drives.
   Machine& add_passive_machine(const std::vector<DeviceSpec>& devices);
   void connect(Wire wire);
+  // Its pins' level is there from now on, its changes after its delay.
+  void connect_pins(GpioWire wire);
+  void connect_can(CanWire wire);
   // Answer the frames that arrive on `endpoint`, a channel, with `model`
   // (a device model; see models.hpp).  One model per endpoint.  Neither the
   // endpoint nor what the model touches may be on a machine that runs ahead:
@@ -252,6 +257,15 @@ class World {
   void step_ahead(Time at);
   void route_outputs(Machine& sender);
   void apply(const HostEvent::RegisterChange& change);
+  void route_pins(Machine& sender);
+  void route_can(const Endpoint& from, const Frame& frame, uint32_t flags, Time sent);
+  // What it said goes to its nodes, and it gets its next turn.
+  void follow_up(uint32_t bus);
+  // Tell the pins on a wire of the level that it has from `at` on.
+  void send_levels(uint32_t wire, Time at);
+  void apply(const HostEvent::PinLevel& level);
+  void record_contentions();
+  Time transit(const GpioWire& wire) const;
   void record_frame(const Endpoint& endpoint, Frame frame);
   // Let machines that run ahead do so, as far as nothing can reach them.
   // `limit`: as advance()'s.
@@ -261,6 +275,9 @@ class World {
   // machine that runs ahead.
   Time next_quantum(Time sent) const;
   Time horizon_of(uint32_t machine, Time at, Time limit);
+  // The first time that something which is planned already reaches `machine`: an
+  // event of its own, or the next turn of a CAN bus that it is on.
+  Time next_for(uint32_t machine) const;
   // The first time that `machine` might do something to others.
   Time next_act(uint32_t machine) const;
   // Look up again when the machines that were touched have something to do.
@@ -292,6 +309,11 @@ class World {
   std::map<uint64_t, std::function<void()>> past_actions_;  // every action, by number, if remembered
   std::vector<Wire> wires_;
   std::vector<std::vector<size_t>> wires_on_;  // each machine's
+  std::vector<GpioNet> gpio_wires_;
+  std::vector<CanBus> can_buses_;
+  std::vector<Time> can_steps_;  // when each has a turn that is scheduled
+  std::vector<std::vector<uint32_t>> can_on_;  // each machine's
+  std::vector<uint32_t> gpio_changed_;  // wires with a new level at this instant
   std::vector<std::pair<Endpoint, std::unique_ptr<HostLink>>> bridges_;
   HostSink host_sink_;
   std::vector<RunningPlant> plants_;

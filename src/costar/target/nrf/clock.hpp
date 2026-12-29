@@ -45,8 +45,9 @@ class Clock final : public Model {
   void add_lfclk_user(LfclkUser& user) { users_.push_back(&user); }
 
   // The next reset is this one's doing.
-  enum class Cause : uint32_t { Watchdog = 1u << 1, SystemOff = 1u << 16 };
+  enum class Cause : uint32_t { Pin = 1u << 0, Watchdog = 1u << 1, SystemOff = 1u << 16 };
   void reset_by(Cause cause);
+  void reset_pin_low() override;
   // A port's DETECT signal went high.
   void pin_detected();
 

@@ -5,8 +5,10 @@
 // the receiver's own bit rate, the first at once.  Bit times come from BRR and
 // the bus clock.
 //
-// Frames carry bytes, so 9-bit data (without parity), breaks, smartcard and
-// synchronous modes are unsupported.  CTS is always asserted.
+// What the line says about a byte (costar_uart.h) sets the flags that the
+// receiver has for it, a break FE too.  Frames carry bytes, so 9-bit data
+// (without parity), smartcard and synchronous modes are unsupported.  CTS is
+// always asserted.
 //
 // Board: `irqs` = the interrupt.  Parameters:
 //   loopback      TX is wired to RX
@@ -16,9 +18,11 @@
 #include <algorithm>
 #include <deque>
 #include <format>
+#include <utility>
 
 #include "costar/target/stm32/dma.hpp"
 #include "costar/target/stm32/types.hpp"
+#include "costar_uart.h"
 
 namespace costar::target::stm32 {
 
@@ -36,7 +40,7 @@ constexpr uint32_t kSendBreak = bit(0), kMute = bit(1), kReceiverOn = bit(2), kT
                    kReceivedIe = bit(5), kCompleteIe = bit(6), kEmptyIe = bit(7), kParityIe = bit(8), kOddParity = bit(9),
                    kParity = bit(10), kWakeOnAddress = bit(11), k9Bits = bit(12), kOn = bit(13), kOversample8 = bit(15);
 // CR2
-constexpr uint32_t kBreakIe = bit(6), kClockOut = bit(11);
+constexpr uint32_t kLongBreak = bit(5), kBreakIe = bit(6), kClockOut = bit(11), kLin = bit(14);
 // CR3
 constexpr uint32_t kErrorIe = bit(0), kHalfDuplex = bit(3), kSmartcard = bit(5), kDmaReceive = bit(6),
                    kDmaTransmit = bit(7), kRtsFlow = bit(8), kCtsIe = bit(10);
@@ -56,9 +60,10 @@ class Usart final : public Model {
     return all;
   }
 
-  void receive(std::string_view, Frame frame) override {
+  void receive(std::string_view device, Frame frame) override { receive_flagged(device, std::move(frame), 0); }
+  void receive_flagged(std::string_view, Frame frame, uint32_t flags) override {
     if (line_.empty()) next_receive_ = std::max(next_receive_, chip_.now());
-    line_.insert(line_.end(), frame.begin(), frame.end());
+    for (const uint8_t byte : frame) line_.push_back(byte | flags << 8);
     take_from_line();
   }
 
@@ -74,7 +79,7 @@ class Usart final : public Model {
 
   void on_reset() override {
     status_read_ = 0;
-    shifting_ = false;
+    shifting_ = sending_break_ = false;
     sent_at_ = left_ = kNever;
     holding_ = 0;
     received_ = 0;
@@ -86,7 +91,7 @@ class Usart final : public Model {
   }
 
   void on_state(StateIo& io) override {
-    io(line_, next_errors_, status_read_, holding_, shift_, received_, shifting_, sent_at_, left_, next_receive_, idle_at_,
+    io(line_, next_errors_, status_read_, holding_, shift_, received_, shifting_, sending_break_, break_, sent_at_, left_, next_receive_, idle_at_,
        held_back_);
     transmit_dma_.state(io);
     receive_dma_.state(io);
@@ -133,17 +138,18 @@ class Usart final : public Model {
 
   void write_control(uint32_t value) {
     const uint32_t before = reg_(CR1);
-    reg_(CR1) = value & ~kSendBreak;
-    if ((value & kSendBreak) != 0) return unsupported("a break (CR1.SBK): frames carry only bytes");
+    reg_(CR1) = value;
     const bool on = (value & kOn) != 0 && (value & (kTransmitterOn | kReceiverOn)) != 0;
     if (on && (value & k9Bits) != 0 && (value & kParity) == 0) return unsupported("9-bit data without parity (CR1.M)");
     if ((before & kOn) != 0 && (value & kOn) == 0) {
-      shifting_ = false;
+      shifting_ = sending_break_ = false;
       sent_at_ = kNever;
       idle_at_ = kNever;
+      reg_(CR1) &= ~kSendBreak;
       reg_(SR) |= kEmpty | kComplete;
       schedule_next();
     }
+    if ((reg_(CR1) & kSendBreak) != 0 && transmitting() && !shifting_) start_break(chip_.now());
   }
 
   // ── Bit times ───────────────────────────────────────────────────────
@@ -164,6 +170,8 @@ class Usart final : public Model {
     if (clock_hz() == 0 || divisor() == 0) return 0;
     return ticks_to_ns(uint64_t{half_bits()} * divisor(), 2 * clock_hz());
   }
+
+  Time bits_time(unsigned count) const { return ticks_to_ns(uint64_t{count} * divisor(), clock_hz()); }
 
   // ── Transmitting ────────────────────────────────────────────────────
 
@@ -193,12 +201,28 @@ class Usart final : public Model {
     schedule_next();
   }
 
+  // A frame of zeros and no stop bit, of 13 bits in LIN mode; then a high bit.
+  void start_break(Time at) {
+    if (frame_time() == 0) return unsupported("sends a break without a bit rate (BRR is 0)");
+    const unsigned low = (reg_(CR2) & kLin) != 0 ? 13 : (reg_(CR1) & k9Bits) != 0 ? 11 : 10;
+    shifting_ = sending_break_ = true;
+    shift_ = 0;
+    reg_(SR) &= ~kComplete;
+    sent_at_ = at + bits_time(low + 1);
+    break_ = COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(low);
+    chip_.send_flagged(name(), {0}, break_);
+    schedule_next();
+  }
+
   void frame_sent() {
     const Time end = sent_at_;
     sent_at_ = kNever;
     shifting_ = false;
-    if (loopback_ || (reg_(CR3) & kHalfDuplex) != 0) receive_byte(shift_, 0);
-    if ((reg_(SR) & kEmpty) == 0 && transmitting()) {
+    if (loopback_ || (reg_(CR3) & kHalfDuplex) != 0) receive_byte(shift_, sending_break_ ? break_ : 0);
+    if (std::exchange(sending_break_, false)) reg_(CR1) &= ~kSendBreak;
+    if ((reg_(CR1) & kSendBreak) != 0 && transmitting()) {
+      start_break(end);
+    } else if ((reg_(SR) & kEmpty) == 0 && transmitting()) {
       start_frame(end);  // back to back
     } else {
       reg_(SR) |= kComplete;
@@ -215,24 +239,33 @@ class Usart final : public Model {
         held_back_ = true;  // RTS tells the sender to wait
         break;
       }
-      const uint8_t data = line_.front();
+      const uint32_t arrived = line_.front();
       line_.pop_front();
       next_receive_ += frame_time();
-      receive_byte(data, next_errors_);
+      receive_byte(static_cast<uint8_t>(arrived), arrived >> 8 | next_errors_);
       next_errors_ = 0;
     }
     schedule_next();
     update();
   }
 
-  void receive_byte(uint8_t data, uint32_t errors) {
+  // `line`: what is wrong with it (COSTAR_UART_*).
+  void receive_byte(uint8_t data, uint32_t line) {
     if (!receiving()) return warn_once(CR1 | 1, "a byte arrives while the receiver is off: it is lost");
     idle_at_ = chip_.now() + frame_time();
     if ((reg_(CR1) & kMute) != 0 && !wakes(data)) return;
-    if ((reg_(SR) & kReceived) != 0) {
+    const uint32_t low = COSTAR_UART_BREAK_LENGTH(line);
+    const bool is_break = (line & COSTAR_UART_BREAK) != 0;
+    if (is_break && (reg_(CR2) & kLin) != 0 && (low == 0 || low >= ((reg_(CR2) & kLongBreak) != 0 ? 11 : 10))) {
+      reg_(SR) |= kBreak;
+    }
+    if ((reg_(SR) & kReceived) != 0 || (line & COSTAR_UART_OVERRUN) != 0) {
       reg_(SR) |= kOverrun;  // DR keeps the older byte
       return;
     }
+    const uint32_t errors = ((line & COSTAR_UART_PARITY) != 0 && (reg_(CR1) & kParity) != 0 ? kParityError : 0) |
+                            ((line & COSTAR_UART_FRAMING) != 0 || is_break ? kFramingError : 0) |
+                            ((line & COSTAR_UART_NOISE) != 0 ? kNoise : 0);
     received_ = data & data_mask();
     if (data_mask() == 0x7F) received_ |= parity_bit(received_) << 7;
     if ((reg_(CR1) & (k9Bits | kParity)) == (k9Bits | kParity)) received_ |= parity_bit(received_) << 8;
@@ -309,13 +342,15 @@ class Usart final : public Model {
   const bool loopback_, line_errors_;
   DmaRequest transmit_dma_, receive_dma_;
 
-  std::deque<uint8_t> line_;  // arrived, not yet received
+  std::deque<uint32_t> line_;  // arrived, not yet received: a byte, and above it its flags
   uint32_t next_errors_ = 0;
   uint32_t status_read_ = 0;  // SR as last read, for flags cleared by SR, then DR
   uint8_t holding_ = 0;       // DR of the transmitter
   uint8_t shift_ = 0;
   uint32_t received_ = 0;     // DR of the receiver
   bool shifting_ = false;
+  bool sending_break_ = false;
+  uint32_t break_ = 0;        // the flags of the last one sent
   Time sent_at_ = kNever;
   Time left_ = kNever;        // of the byte being sent, when the clock went off
   Time next_receive_ = 0;     // the next byte's end, at the earliest

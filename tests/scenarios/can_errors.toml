@@ -1,0 +1,133 @@
+# Three CAN controllers on a bus with arbitration, acknowledgement and errors.
+# Two start at once and the lower identifier wins; one frame in four is
+# spoilt and sent again; then the only ones left to listen go away.
+name = "can-errors"
+duration_ms = 12
+
+[[machine]]
+name = "engine"
+devices = [{ name = "can", kind = "channel" }]
+
+[[machine]]
+name = "brakes"
+devices = [{ name = "can", kind = "channel" }]
+
+[[machine]]
+name = "dash"
+devices = [{ name = "can", kind = "channel" }]
+
+[[can]]
+name = "body"
+endpoints = ["engine.can", "brakes.can", "dash.can"]
+bits_per_second = 500000
+seed = 3
+faults = [{ kind = "corrupt", probability = 0.25 }]
+
+# A frame: its identifier, its length and its data (costar_can.h).
+
+[[input]]
+at_us = 100
+target = "engine.can"
+send_hex = "00000200 02 0102"
+
+[[input]]
+at_us = 100
+target = "brakes.can"
+send_hex = "00000100 02 0304"
+
+[[input]]
+at_us = 150
+target = "dash.can"
+send_hex = "00000080 01 ff"
+
+[[input]]
+at_us = 1000
+target = "engine.can"
+send_hex = "00000300 04 00111111"
+
+[[input]]
+at_us = 1500
+target = "brakes.can"
+send_hex = "00000301 04 01111111"
+
+[[input]]
+at_us = 2000
+target = "dash.can"
+send_hex = "00000302 04 02111111"
+
+[[input]]
+at_us = 2500
+target = "engine.can"
+send_hex = "00000303 04 03111111"
+
+[[input]]
+at_us = 3000
+target = "brakes.can"
+send_hex = "00000304 04 04111111"
+
+[[input]]
+at_us = 3500
+target = "dash.can"
+send_hex = "00000305 04 05111111"
+
+[[input]]
+at_us = 4000
+target = "engine.can"
+send_hex = "00000306 04 06111111"
+
+[[input]]
+at_us = 4500
+target = "brakes.can"
+send_hex = "00000307 04 07111111"
+
+[[input]]
+at_us = 5000
+target = "dash.can"
+send_hex = "00000308 04 08111111"
+
+[[input]]
+at_us = 5500
+target = "engine.can"
+send_hex = "00000309 04 09111111"
+
+[[input]]
+at_us = 6000
+target = "brakes.can"
+send_hex = "0000030a 04 0a111111"
+
+[[input]]
+at_us = 6500
+target = "dash.can"
+send_hex = "0000030b 04 0b111111"
+
+[[input]]
+at_us = 9000
+target = "engine.can"
+send_hex = "00000400 00"
+
+[[input]]
+at_us = 8900
+target = "brakes"
+power = "off"
+
+[[input]]
+at_us = 8900
+target = "dash"
+power = "off"
+
+[[sweep]]                 # other luck, but every frame gets through
+key = "can.body.seed"
+values = [1, 2, 3, 4]
+
+[expect]
+trace = "can_errors.trace"
+
+[[expect.event]]
+machine = "dash"
+label = "rx"
+contains = "0000030a"
+
+[[expect.event]]
+machine = "engine"
+label = "rx"
+contains = "0000030b"

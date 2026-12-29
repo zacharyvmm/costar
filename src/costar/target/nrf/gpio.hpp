@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "costar/target/nrf/model.hpp"
+#include "costar/target/pins.hpp"
 
 namespace costar::target::nrf {
 
@@ -33,7 +34,8 @@ std::vector<std::string> words(std::string_view text);
 //
 //   register 0       levels driven onto the pins from outside, one bit each
 //   register 1       levels of the pins configured as outputs
-//   registers 16-47  the level driven onto one pin: 0, 1, or 2 to let go of it
+//   registers 16-47  what is done to one pin from outside, a Level: 0 or 1 drives
+//                    it, 2 lets go of it, 3 pulls it low and 4 high
 //
 // A pin that nothing drives has the level of its pull resistor, else of the
 // board's (`pulled_up`), else 0.  Whether PSEL gives a pin to a peripheral isn't
@@ -49,7 +51,7 @@ class Gpio final : public Model {
  public:
   Gpio(Chip& chip, const PeripheralSpec& spec);
 
-  std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Registers}}; }
+  std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Registers, .pins = pins_, .first_pin_register = 16}}; }
   void input(std::string_view device, uint32_t reg, uint32_t value) override;
 
   unsigned pins() const { return pins_; }
@@ -94,9 +96,11 @@ class Gpio final : public Model {
   Clock* clock_ = nullptr;
   class Gpiote* gpiote_ = nullptr;
 
-  Driven outside_, jumper_, from_gpiote_, own_;
+  PinsOutside outside_;
+  Driven jumper_, from_gpiote_, own_;
   uint32_t levels_ = 0;
   uint32_t outputs_ = 0;  // what register 1 last said
+  PinDrive shown_ = {};   // what drive_pins() last said
   bool detect_ = false;
 };
 

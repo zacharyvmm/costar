@@ -441,7 +441,9 @@ Snapshot LocalEngine::inspect() {
                        .kind = std::holds_alternative<Channel>(device.state)     ? DeviceKind::Channel
                                : std::holds_alternative<Registers>(device.state) ? DeviceKind::Registers
                                                                                  : DeviceKind::Memory,
-                       .irq = device.irq == kNoIrq ? -1 : static_cast<int>(device.irq)};
+                       .irq = device.irq == kNoIrq ? -1 : static_cast<int>(device.irq),
+                       .pins = device.pins,
+                       .first_pin_register = device.first_pin_register};
       if (const auto* channel = std::get_if<Channel>(&device.state)) d.queued_frames = channel->received.size();
       if (const auto* registers = std::get_if<Registers>(&device.state)) d.registers = registers->values;
       if (const auto* memory = std::get_if<Memory>(&device.state)) d.memory = memory->bytes;

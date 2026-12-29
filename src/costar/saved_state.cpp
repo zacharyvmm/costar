@@ -25,7 +25,7 @@ namespace {
 // whenever a model's state changes its meaning but not what it is at power-on,
 // which `initial` would tell.
 constexpr std::string_view kMagic = "costar state\n";
-constexpr std::string_view kFormat = "4";
+constexpr std::string_view kFormat = "5";
 
 // The rest is as it was in memory.  No state has a long, whose size differs between
 // systems of the same kind.

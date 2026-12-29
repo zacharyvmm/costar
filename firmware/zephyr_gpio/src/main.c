@@ -6,6 +6,9 @@
  * Meanwhile main() puts a third pin, the probe, through interrupt
  * configuration changes while the scenario toggles it, and logs each edge
  * the probe's callback sees.
+ *
+ * Before all that it lets go of an open-drain line, where that is on a wire
+ * (elsewhere the driver refuses such a pin).
  */
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
@@ -14,6 +17,7 @@
 static const struct gpio_dt_spec button = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), button_gpios);
 static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), led_gpios);
 static const struct gpio_dt_spec probe = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), probe_gpios);
+static const struct gpio_dt_spec line = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), line_gpios);
 
 static struct gpio_callback pressed_callback;
 static struct gpio_callback probe_callback;
@@ -62,6 +66,7 @@ int main(void)
 		printk("gpio not ready\n");
 		return 1;
 	}
+	gpio_pin_configure_dt(&line, GPIO_OUTPUT_HIGH);
 	gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
 	gpio_pin_configure_dt(&button, GPIO_INPUT);
 	printk("level-triggered: %d\n", gpio_pin_interrupt_configure_dt(&button, GPIO_INT_LEVEL_ACTIVE));

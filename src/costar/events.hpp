@@ -6,12 +6,15 @@
 #include <variant>
 #include <vector>
 
+#include "costar/gpio_wires.hpp"
 #include "costar/time.hpp"
 #include "costar/wires.hpp"
 
 namespace costar {
 
 inline constexpr uint32_t kEveryMachine = ~0u;
+// The world itself: what follows for machines is scheduled for each.
+inline constexpr uint32_t kNoMachine = ~0u - 1;
 
 // Something the world does at a virtual time.
 struct HostEvent {
@@ -38,11 +41,23 @@ struct HostEvent {
     uint32_t mask;
     uint32_t value;
   };
-  using What = std::variant<Action, Delivery, PlantStep, ModelTimer, RegisterChange>;
+  // A GPIO wire's new level reaches one of its pins, or its contacts bounce.
+  struct PinLevel {
+    uint32_t wire;
+    uint32_t pin;
+    Level level;
+    bool bounce;
+    uint64_t change;  // which of the changes that reach this pin it is part of
+  };
+  // CanBus::step().
+  struct CanStep {
+    uint32_t bus;
+  };
+  using What = std::variant<Action, Delivery, PlantStep, ModelTimer, RegisterChange, PinLevel, CanStep>;
 
   Time at;
   uint64_t sequence;
-  uint32_t machine;  // the only one it touches, or kEveryMachine
+  uint32_t machine;  // the only one it touches, or kEveryMachine or kNoMachine
   What what;
 };
 
@@ -74,7 +89,11 @@ class EventQueue {
     return a.at != b.at ? a.at > b.at : a.sequence > b.sequence;
   }
   static Time earliest(const Times& times) { return times.empty() ? kNever : times.top(); }
-  Times& times_of(uint32_t machine) { return times_[machine == kEveryMachine ? 0 : machine + 1]; }
+  // Null: nobody has to know.
+  Times* times_of(uint32_t machine) {
+    if (times_.empty() || machine == kNoMachine) return nullptr;
+    return &times_[machine == kEveryMachine ? 0 : machine + 1];
+  }
 
   std::vector<HostEvent> heap_;
   uint64_t next_sequence_ = 0;

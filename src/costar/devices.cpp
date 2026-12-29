@@ -10,7 +10,7 @@ Devices::Devices(const std::vector<DeviceSpec>& specs) {
     if (spec.watchdog && spec.kind != DeviceKind::Registers) {
       throw std::invalid_argument("a watchdog is a registers device: " + spec.name);
     }
-    Device device{spec.name, spec.irq, Channel{}, spec.watchdog};
+    Device device{spec.name, spec.irq, Channel{}, spec.watchdog, spec.pins, spec.first_pin_register};
     switch (spec.kind) {
       case DeviceKind::Channel: break;
       case DeviceKind::Registers: device.state = Registers{}; break;

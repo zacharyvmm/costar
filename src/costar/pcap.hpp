@@ -16,6 +16,8 @@ namespace costar {
 //
 //   ethernet       LINKTYPE_ETHERNET, frames without their check sequence
 //   can            LINKTYPE_CAN_SOCKETCAN, from costar,can's channel frames
+//   usb            LINKTYPE_USB_LINUX_MMAPPED, the host's transfers as Linux's usbmon
+//                  has them: each twice, submitted and completed, when it ended
 //   anything else  LINKTYPE_USER0: the channel's frames as they are
 //
 // The air between radios is two interfaces, of the radios' packets as capture()
@@ -37,7 +39,7 @@ class PacketCapture {
   std::string packet(const TraceRecord& record) const;
 
  private:
-  enum class Link : uint16_t { Ethernet = 1, User0 = 147, Ieee802154 = 195, Can = 227, Bluetooth = 256 };
+  enum class Link : uint16_t { Ethernet = 1, User0 = 147, Ieee802154 = 195, Usb = 220, Can = 227, Bluetooth = 256 };
   struct Interface {
     std::string name;  // "node.can0 tester.can0"
     Link link;

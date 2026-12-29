@@ -36,8 +36,8 @@ TEST_CASE("stm32: an offset without a register is reported") {
 
 TEST_CASE("stm32: a part of the chip that isn't modelled stops the machine") {
   TestBoard board;
-  board.write(0x5000'0000, 1);
-  CHECK(board.unsupported("usb_otg_fs: firmware writes offset 0x000"));
+  board.write(0xA000'0000, 1);
+  CHECK(board.unsupported("fmc: firmware writes offset 0x000"));
 }
 
 TEST_CASE("stm32: narrow accesses reach their part of a register") {

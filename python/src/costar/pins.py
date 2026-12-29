@@ -86,18 +86,21 @@ class Pin:
 
     def __init__(self, session, device: str, number: int, *, active_low: bool = False, drive: Optional[int] = None):
         """``drive`` is the register that drives this pin alone (0: low, 1: high, 2:
-        released), where the device has one; found out for the boards that costar
-        ships."""
+        released; a wire also has 3 and 4: pulled low and high), where the device has
+        one; found out for the boards that costar ships."""
         self.session = session
         self.target = device
         self.number = number
         self.active_low = active_low
         self.machine, self.device = session._endpoint(device, "registers")
-        if drive is None and session._machine(self.machine).firmware == "target":
-            # STM32 ports have 16 pins, from register 16; SiFive's have 32, from 32.
-            drive = (16 if re.fullmatch(r"gpio[a-z]", self.device) else 32) + number
+        port = session._machine(self.machine).devices[self.device]
+        if port.pins and number >= port.pins:
+            raise ValueError(f"{device} has pins 0 to {port.pins - 1}")
+        if drive is None and port.pins:
+            drive = port.first_pin_register + number
         self._drive = drive
         self._cursor = 0  # wait_edge() looks at records from here on
+        self._input_cursor = 0  # and wait_input_edge()
 
     # ── The output ────────────────────────────────────────────────────
 
@@ -234,6 +237,31 @@ class Pin:
         self.drive(True, at=start)
         self.drive(False, at=start + duration)
 
+    def wait_input_edge(self, on: Optional[bool] = None, *, timeout: int = DEFAULT_WAIT) -> Edge:
+        """The next change of what drives the pin from outside (to on, or off): a
+        [[gpio]] wire, a part, or the test; after the one that the last
+        wait_input_edge() returned."""
+        level = self._logic(0)
+        register = _INPUTS if self._drive is None else self._drive
+
+        def changes(record) -> bool:
+            nonlocal level
+            if not (record.label == "set" and record.machine == self.machine and record.device == self.device
+                    and record.register == register):
+                return False
+            now = self._logic(record.value) if self._drive is None else (record.value in (1, 4)) != self.active_low
+            before, level = level, now
+            return level != before and record.index >= self._input_cursor and (on is None or level == on)
+
+        stop = pb.TraceMatch(machine=self.machine, label="set", device=self.device, reg=register)
+        found = self.session._find(0, changes, [stop], timeout)
+        if isinstance(found, int):
+            what = "change" if on is None else f"go {'on' if on else 'off'}"
+            self.session.fail(f"what drives {self} did not {what} by {found} ns (waited {timeout} ns of virtual time)",
+                              WaitTimeout, machine=self.machine)
+        self._input_cursor = found.index + 1
+        return Edge(found.at, level)
+
     # ── Internals ─────────────────────────────────────────────────────
 
     def __str__(self) -> str:
@@ -247,13 +275,13 @@ class Pin:
                 and record.register == _OUTPUTS)
 
     def _save(self):
-        return self._cursor
+        return self._cursor, self._input_cursor
 
     def _restore(self, saved) -> None:
-        self._cursor = saved
+        self._cursor, self._input_cursor = saved
 
     def _rewound(self, status) -> None:
-        self._cursor = status.trace_length
+        self._cursor = self._input_cursor = status.trace_length
 
 
 class _Port:

@@ -141,7 +141,7 @@ class TestBoard : private Outside {
   }
 
   // ── The outside ─────────────────────────────────────────────────────
-  void receive(const std::string& device, Frame frame) { system_.receive(device, std::move(frame)); }
+  void receive(const std::string& device, Frame frame, uint32_t flags = 0) { system_.receive(device, std::move(frame), flags); }
   void input(const std::string& device, uint32_t reg, uint32_t value) { system_.input(device, reg, value); }
   std::vector<Sent>& sent(const std::string& device) { return sent_[device]; }
   // The bytes of every frame sent on a device so far.
@@ -150,6 +150,7 @@ class TestBoard : private Outside {
     for (const Sent& s : sent_[device]) all.insert(all.end(), s.frame.begin(), s.frame.end());
     return all;
   }
+  uint32_t medium = 0;  // what its channels are on
   uint32_t output(const std::string& device, uint32_t reg) { return outputs_[{device, reg}]; }
   // Called with each frame as it is sent; what it returns is received after
   // `latency` ns.
@@ -193,6 +194,7 @@ class TestBoard : private Outside {
       for (Frame& reply : it->second(frame)) system_.receive(name, std::move(reply));
     }
   }
+  uint32_t medium_of(std::string_view) const override { return medium; }
   void set_output(Time, std::string_view device, uint32_t reg, uint32_t value) override {
     outputs_[{std::string(device), reg}] = value;
   }

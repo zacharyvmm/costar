@@ -128,7 +128,7 @@ class GuestCpu final : public Cpu {
     const std::string& device = attachments_[output.attachment].device;
     if (attachments_[output.attachment].kind == Attachment::Kind::Gpio) {
       machine_.set_output(clock_, device, 1, output.levels);
-      return false;
+      return machine_.pins_wired(device);
     }
     if (device == console_) log_lines(output.frame);
     machine_.send(clock_, device, std::move(output.frame));

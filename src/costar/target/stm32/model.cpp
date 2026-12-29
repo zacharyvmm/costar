@@ -122,7 +122,13 @@ bool Model::accessible(uint32_t offset, const char* what) {
   return exists;
 }
 
+bool Model::window_open(uint32_t offset) {
+  if (hz_ == 0) warn_once(offset & ~0xFFFu, std::format("offset 0x{:03x} is used with its clock off", offset));
+  return hz_ != 0;
+}
+
 uint32_t Model::read(uint32_t offset, unsigned width) {
+  if (in_window(offset)) return window_open(offset) ? read_window(offset, width) : 0;
   if (!accessible(offset, "reads")) return 0;
   access_offset_ = offset;
   access_width_ = width;
@@ -133,6 +139,10 @@ uint32_t Model::read(uint32_t offset, unsigned width) {
 }
 
 void Model::write(uint32_t offset, uint32_t value, unsigned width) {
+  if (in_window(offset)) {
+    if (window_open(offset)) write_window(offset, value, width);
+    return;
+  }
   if (!accessible(offset, "writes")) return;
   access_offset_ = offset;
   access_width_ = width;

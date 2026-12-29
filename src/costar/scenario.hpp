@@ -13,6 +13,9 @@
 
 #include "costar/devices.hpp"
 #include "costar/fiber_cpu.hpp"
+#include "costar/can_bus.hpp"
+#include "costar/gpio_wires.hpp"
+#include "costar/lin.hpp"
 #include "costar/models.hpp"
 #include "costar/host.hpp"
 #include "costar/plant.hpp"
@@ -20,6 +23,7 @@
 #include "costar/target/target_cpu.hpp"
 #include "costar/time.hpp"
 #include "costar/trace.hpp"
+#include "costar/usb_host.hpp"
 #include "costar/wires.hpp"
 
 namespace costar {
@@ -62,6 +66,7 @@ struct Input {
   int64_t result = 0;                             // ReturnFromCall
 
   void state(target::StateIo& io);
+  uint32_t flags = 0;  // Deliver, Send: what the line says about the frame (see Arrived)
 };
 
 // A trace record that must ([[expect.event]], [[expect.call]]) or must not
@@ -72,6 +77,7 @@ struct Expectation {
   std::optional<uint32_t> machine = {};  // none: any machine
   std::optional<uint32_t> value = {};    // the record's value (a frame's size for tx, rx, drop)
   std::optional<std::string> text = {};  // the record's text, exactly
+  std::optional<std::string> contains = {};  // somewhere in it
   Time after = 0;
   Time before = kNever;
   std::string name = {};  // "expect.event 2", for messages
@@ -159,8 +165,12 @@ struct Scenario {
   std::optional<uint64_t> stall_limit;  // none: kDefaultStallLimit
   std::optional<Time> quantum;          // none: kDefaultQuantum
   std::optional<StackCheck> stack_check;  // none: StackCheck's defaults
-  std::vector<MachineSpec> machines;
-  std::vector<Wire> wires;  // those of [[radio]] too
+  std::vector<MachineSpec> machines;  // then costar's nodes on LIN buses, and its USB hosts
+  std::vector<Wire> wires;            // those of [[radio]], [[lin]] and [[usb]] too
+  std::vector<GpioWire> gpio_wires;
+  std::vector<CanWire> can_wires;
+  std::vector<LinSpec> lins;
+  std::vector<UsbHostSpec> usb_hosts;
   std::vector<ModelSpec> models;
   std::vector<Input> inputs;
   std::vector<PlantSpec> plants;

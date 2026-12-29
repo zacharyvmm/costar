@@ -168,14 +168,15 @@ Gpio::Driven Gpio::own_drive() const {
 
 void Gpio::refresh() {
   const Driven own = own_drive();
-  uint32_t up = pulled_up_;
+  uint32_t up = pulled_up_, down = 0;
   for (unsigned pin = 0; pin < pins_; ++pin) {
     const uint32_t pull = bits(reg_(PIN_CNF + 4 * pin), 2, 2);
     if (pull == kPullUp) up |= bit(pin);
-    if (pull == kPullDown) up &= ~bit(pin);
+    if (pull == kPullDown) up &= ~bit(pin), down |= bit(pin);
   }
-  // From the weakest to the strongest.
-  const uint32_t levels = own.over(jumper_.over(outside_.over(up)));
+  // A jumper is as good as a driver of its own.
+  const uint32_t levels =
+      outside_.levels({.driven = own.pins | jumper_.pins, .high = own.over(jumper_.high), .pull_up = up, .pull_down = down});
 
   const uint32_t changed = levels ^ levels_;
   const uint32_t drive_changed = (own.pins ^ own_.pins) | (own.high ^ own_.high);
@@ -186,6 +187,11 @@ void Gpio::refresh() {
   if (outputs != outputs_) {
     outputs_ = outputs;
     chip_.set_output(name(), 1, outputs);
+  }
+  const PinDrive drive{.driven = own.pins, .high = own.high, .pull_up = up & ~own.pins, .pull_down = down & ~own.pins};
+  if (drive != shown_) {
+    shown_ = drive;
+    chip_.drive_pins(name(), drive);
   }
   for (const Jumper& jumper : jumpers_) {
     if ((drive_changed & bit(jumper.pin)) == 0) continue;
@@ -212,9 +218,9 @@ void Gpio::drive_from_gpiote(unsigned pin, std::optional<bool> level) {
 
 void Gpio::input(std::string_view, uint32_t reg, uint32_t value) {
   if (reg == 0) {
-    outside_ = {.pins = mask_, .high = value & mask_};
+    outside_.drive_all(value, mask_);
   } else if (reg >= 16 && reg < 16 + pins_) {
-    outside_.set(reg - 16, value < 2 ? std::optional(value == 1) : std::nullopt);
+    outside_.set(reg - 16, value);
   } else {
     return;
   }
@@ -248,7 +254,10 @@ void Gpio::update_detect(bool latch_cleared) {
   if (clock_ != nullptr) clock_->pin_detected();
 }
 
-void Gpio::on_state(StateIo& io) { io(outside_, jumper_, from_gpiote_, own_, levels_, outputs_, detect_); }
+void Gpio::on_state(StateIo& io) {
+  outside_.state(io);
+  io(jumper_, from_gpiote_, own_, levels_, outputs_, shown_, detect_);
+}
 
 // ── GPIOTE ────────────────────────────────────────────────────────────
 

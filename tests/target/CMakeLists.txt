@@ -14,6 +14,8 @@ add_executable(costar_target_tests ../main.cpp
   elf_test.cpp
   gdb_test.cpp
   image_file_test.cpp hooks_test.cpp profile_test.cpp unmodelled_test.cpp
+  links_test.cpp
+  usb_test.cpp
   lookahead_test.cpp
   nrf_core_test.cpp
   nrf_serial_test.cpp

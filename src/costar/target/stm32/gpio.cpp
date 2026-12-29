@@ -120,12 +120,13 @@ uint32_t Gpio::strongly_driven() const { return pins_in_mode(kOutput) & ~(reg_(O
 
 void Gpio::refresh() {
   const uint32_t own = strongly_driven();
-  const uint32_t up = pins_with(reg_(PUPDR), 1) | (pulled_up_ & ~pins_with(reg_(PUPDR), 2));
-  // From the weakest to the strongest.
-  uint32_t levels = up;
-  levels = (levels & ~outside_driven_) | (outside_ & outside_driven_);
-  levels = (levels & ~jumper_driven_) | (jumper_ & jumper_driven_);
-  levels = (levels & ~own) | (reg_(ODR) & own);
+  const uint32_t down = pins_with(reg_(PUPDR), 2);
+  const uint32_t up = pins_with(reg_(PUPDR), 1) | (pulled_up_ & ~down);
+  // A jumper is as good as a driver of its own.
+  const uint32_t levels = outside_.levels({.driven = own | jumper_driven_,
+                                           .high = (reg_(ODR) & own) | (jumper_ & ~own),
+                                           .pull_up = up,
+                                           .pull_down = down});
 
   const uint32_t changed = levels ^ levels_;
   const uint32_t drive_changed = own ^ own_driven_;
@@ -136,6 +137,11 @@ void Gpio::refresh() {
   if (outputs != outputs_) {
     outputs_ = outputs;
     chip_.set_output(name(), 1, outputs);
+  }
+  const PinDrive drive{.driven = own, .high = reg_(ODR) & own, .pull_up = up & ~own, .pull_down = down & ~own};
+  if (drive != shown_) {
+    shown_ = drive;
+    chip_.drive_pins(name(), drive);
   }
   for (const Jumper& jumper : jumpers_) {
     const uint32_t mask = bit(jumper.pin);
@@ -163,12 +169,9 @@ void Gpio::drive_from_jumper(unsigned pin, bool driven, bool level) {
 
 void Gpio::input(std::string_view, uint32_t reg, uint32_t value) {
   if (reg == 0) {
-    outside_driven_ = kPins;
-    outside_ = value & kPins;
+    outside_.drive_all(value, kPins);
   } else if (reg >= 16 && reg < 32) {
-    const uint32_t mask = bit(reg - 16);
-    outside_driven_ = (outside_driven_ & ~mask) | (value < 2 ? mask : 0);
-    outside_ = (outside_ & ~mask) | (value == 1 ? mask : 0);
+    outside_.set(reg - 16, value);
   } else {
     return;
   }
@@ -176,7 +179,8 @@ void Gpio::input(std::string_view, uint32_t reg, uint32_t value) {
 }
 
 void Gpio::on_state(StateIo& io) {
-  io(outside_, outside_driven_, jumper_, jumper_driven_, levels_, outputs_, own_driven_, lock_step_);
+  outside_.state(io);
+  io(jumper_, jumper_driven_, levels_, outputs_, own_driven_, shown_, lock_step_);
 }
 
 }  // namespace costar::target::stm32

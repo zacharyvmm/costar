@@ -77,7 +77,7 @@ Time System::now() const { return time_at(core_->cycles()); }
 
 Time System::next_event() const {
   if (stopped()) return kNever;
-  const uint64_t idle = core_->idle_cycles();
+  const uint64_t idle = idle_cycles();
   if (idle == 0 || reset_requested_) return now();
   const Time wakes = idle == UINT64_MAX ? kNever : time_at(core_->cycles() + idle);
   return std::max(now(), std::min(wakes, next_deadline_));
@@ -90,7 +90,7 @@ System::Stop System::run(Time horizon) {
     const Stop stop = run_awake(horizon);
     if (stop != Stop::Asleep) return stop;
     const uint64_t pause = pause_at_ == kNoPause ? kNoPause : pause_at_ - cycles();
-    const uint64_t wait = std::min({core_->idle_cycles(), cycles_until(horizon), pause});
+    const uint64_t wait = std::min({idle_cycles(), cycles_until(horizon), pause});
     if (wait == UINT64_MAX) return Stop::Horizon;  // nothing will ever happen by itself
     core_->skip(wait);
   }
@@ -116,7 +116,7 @@ System::Stop System::run_awake(Time horizon) {
     }
 
     const uint64_t budget = std::min(cycles_until(std::min(horizon, next_deadline_)), pause_at_ - cycle);
-    if (const uint64_t idle = core_->idle_cycles(); idle > 0) {
+    if (const uint64_t idle = idle_cycles(); idle > 0) {
       if (next_event() >= horizon) return Stop::Asleep;
       core_->skip(std::min(idle, budget));
       continue;
@@ -225,6 +225,14 @@ void System::slept(uint64_t cycles) {
   for (ExceptionObserver* observer : exception_observers_) observer->slept(cycles);
 }
 
+void System::hold_in_reset(bool held) {
+  if (held == held_) return;
+  held_ = held;
+  if (!held || stopped()) return;
+  for (Part& part : parts_) part.peripheral->reset_pin_low();
+  reset();
+}
+
 // ── The outside ───────────────────────────────────────────────────────
 
 std::vector<DeviceSpec> System::devices() const {
@@ -242,7 +250,10 @@ Peripheral& System::owner_of(std::string_view device) const {
   throw std::invalid_argument("no peripheral has device " + std::string(device));
 }
 
-void System::receive(std::string_view device, Frame frame) { owner_of(device).receive(device, std::move(frame)); }
+void System::receive(std::string_view device, Frame frame, uint32_t flags) {
+  Peripheral& owner = owner_of(device);
+  flags == 0 ? owner.receive(device, std::move(frame)) : owner.receive_flagged(device, std::move(frame), flags);
+}
 
 void System::input(std::string_view device, uint32_t reg, uint32_t value) { owner_of(device).input(device, reg, value); }
 
@@ -298,14 +309,21 @@ void System::request_reset() {
   core_->request_stop();
 }
 
-void System::send(std::string_view device, Frame frame) {
-  outside_.send(now(), device, std::move(frame));
+void System::send_flagged(std::string_view device, Frame frame, uint32_t flags) {
+  outside_.send_flagged(now(), device, std::move(frame), flags);
   sent_ = true;
   core_->request_stop();
 }
 
 void System::set_output(std::string_view device, uint32_t reg, uint32_t value) {
   outside_.set_output(now(), device, reg, value);
+}
+
+void System::drive_pins(std::string_view device, const PinDrive& drive) {
+  outside_.drive_pins(now(), device, drive);
+  if (!outside_.pins_wired(device)) return;
+  sent_ = true;
+  core_->request_stop();
 }
 
 void System::trace(std::string_view label, uint32_t value, std::string text) {
@@ -339,7 +357,7 @@ void System::state(StateIo& io) {
     io(part.deadline);
     part.peripheral->state(io);
   }
-  io(hz_, base_cycles_, base_time_, cycles_before_reset_, next_deadline_, sent_, stands_, reset_requested_, status_, stopped_at_, failure_);
+  io(hz_, base_cycles_, base_time_, cycles_before_reset_, next_deadline_, sent_, stands_, reset_requested_, held_, status_, stopped_at_, failure_);
 }
 
 std::vector<uint8_t> System::save() {

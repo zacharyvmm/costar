@@ -60,6 +60,8 @@ void to_proto(const Snapshot& snapshot, v1::Snapshot* out) {
       d->set_kind(static_cast<v1::DeviceState::Kind>(device.kind));
       d->set_irq(device.irq);
       d->set_queued_frames(static_cast<uint32_t>(device.queued_frames));
+      d->set_pins(device.pins);
+      d->set_first_pin_register(device.first_pin_register);
       for (const auto& [reg, value] : device.registers) (*d->mutable_registers())[reg] = value;
       d->set_memory(std::string(device.memory.begin(), device.memory.end()));
     }
@@ -194,7 +196,8 @@ Input from_proto(const v1::InputRequest& request, const Scenario& scenario) {
   if (dot == std::string::npos) throw std::invalid_argument("target should be machine.device");
   Input input{.kind = Input::Kind::Deliver,
               .at = request.at_ns(),
-              .target = {scenario.machine_id(target.substr(0, dot)), target.substr(dot + 1)}};
+              .target = {scenario.machine_id(target.substr(0, dot)), target.substr(dot + 1)},
+              .flags = request.flags()};
   switch (request.action_case()) {
     case v1::InputRequest::kDeliver: input.data = bytes(request.deliver()); break;
     case v1::InputRequest::kSend:

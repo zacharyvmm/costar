@@ -9,9 +9,10 @@
  *   bytes 5-   the data: can_dlc_to_bytes(DLC) bytes, none for a remote frame
  *
  * so a wire fault's match_hex can pick frames by identifier.  Put the
- * controllers on a wire with shared_medium and the bus's bits_per_second.
+ * controllers on a wire with shared_medium and the bus's bits_per_second, or on
+ * a bus ([[can]] in the scenario).
  *
- * Sending puts the frame in one of eight TX mailboxes and makes the device's
+ * On a wire, sending puts the frame in one of eight TX mailboxes and makes the device's
  * ISR pending.  The ISR empties the mailboxes in order: it transmits each
  * frame on the channel, in loopback mode receives it too, and runs its TX
  * callback.  A transmission always succeeds: there are no acknowledgements,
@@ -22,6 +23,12 @@
  * empties.  can_stop() aborts the frames left in mailboxes and runs their TX
  * callbacks itself, with -ENETDOWN (inside the caller's callback, if it is
  * called from one).
+ *
+ * A bus arbitrates, acknowledges and counts errors (costar_can.h).  Each mailbox
+ * is then a slot that the bus is offered, and its TX callback runs when the bus
+ * says what became of the frame.  States, error counters, bus-off and recovery,
+ * one-shot and listen-only mode work as on a chip.  In loopback mode the
+ * controller stays off the bus.
  */
 #define DT_DRV_COMPAT costar_can
 
@@ -35,6 +42,7 @@
 #include <zephyr/sys/byteorder.h>
 
 #include "costar.h"
+#include "costar_can.h"
 
 void posix_sw_set_pending_IRQ(unsigned int irq);
 
@@ -84,6 +92,16 @@ struct costar_can_data {
 	size_t full;
 	struct k_sem empty_mailboxes;
 	uint32_t starts; /* times started, under the lock */
+
+	bool on_bus_medium;
+	/* On such a bus, under the lock: */
+	uint32_t offered;   /* mailboxes that the bus has, one bit each */
+	uint32_t withdrawn; /* those whose sender was told already */
+	enum can_state state;
+	struct can_bus_err_cnt errors;
+	uint32_t bitrate;
+	uint32_t data_bitrate;
+	struct k_sem recovered;
 };
 
 /* Whether `frame` is one the controller can carry in mode `mode`: 0, or why not. */
@@ -150,6 +168,17 @@ static bool decode(const uint8_t *in, size_t length, can_mode_t mode, struct can
 	return true;
 }
 
+/* Whether the frames go to a bus that says what becomes of them. */
+static bool takes_part(const struct costar_can_data *data)
+{
+	return data->on_bus_medium && (data->common.mode & CAN_MODE_LOOPBACK) == 0;
+}
+
+static void tell_bus(const struct costar_can_data *data, uint32_t kind, uint32_t slot)
+{
+	costar_chan_send_flagged(data->channel, NULL, 0, COSTAR_CAN_FLAGS(kind, slot));
+}
+
 /* Take the oldest frame waiting to be sent, if any. */
 static bool take_mailbox(struct costar_can_data *data, struct costar_can_tx *tx, bool *started,
 			 bool *loopback)
@@ -166,7 +195,11 @@ static bool take_mailbox(struct costar_can_data *data, struct costar_can_tx *tx,
 		if (*started) {
 			uint8_t bytes[HEADER + CAN_MAX_DLEN];
 
-			costar_chan_send(data->channel, bytes, encode(&tx->frame, bytes));
+			const size_t length = encode(&tx->frame, bytes);
+
+			if (!data->on_bus_medium) {
+				costar_chan_send(data->channel, bytes, length);
+			}
 		}
 	}
 	k_spin_unlock(&data->lock, key);
@@ -199,6 +232,92 @@ static void dispatch(const struct device *dev, const struct can_frame *frame)
 	}
 }
 
+/* With the lock and an empty mailbox to be had. */
+static void offer(struct costar_can_data *data, const struct can_frame *frame, can_tx_callback_t callback,
+		  void *user_data)
+{
+	const uint32_t slot = find_lsb_set(~(data->offered | data->withdrawn)) - 1;
+	const uint32_t once = (data->common.mode & CAN_MODE_ONE_SHOT) != 0 ? COSTAR_CAN_ONE_SHOT : 0;
+	uint8_t bytes[HEADER + CAN_MAX_DLEN];
+
+	data->mailboxes[slot] = (struct costar_can_tx){*frame, callback, user_data};
+	data->offered |= BIT(slot);
+	costar_chan_send_flagged(data->channel, bytes, encode(frame, bytes),
+				 COSTAR_CAN_FLAGS(COSTAR_CAN_OFFER, slot) | once);
+}
+
+/* Take the frames that the bus has back: their callbacks get `status`. */
+static void give_up(const struct device *dev, int status, bool tell)
+{
+	struct costar_can_data *data = dev->data;
+	struct costar_can_tx given_up[MAILBOXES];
+	size_t count = 0;
+	k_spinlock_key_t key = k_spin_lock(&data->lock);
+
+	for (uint32_t slot = 0; slot < MAILBOXES; slot++) {
+		if ((data->offered & BIT(slot)) != 0) {
+			given_up[count++] = data->mailboxes[slot];
+			if (tell) {
+				tell_bus(data, COSTAR_CAN_WITHDRAW, slot);
+				data->withdrawn |= BIT(slot);
+			}
+		}
+	}
+	data->offered = 0;
+	k_spin_unlock(&data->lock, key);
+	for (size_t i = 0; i < count; i++) {
+		given_up[i].callback(dev, status, given_up[i].user_data);
+	}
+}
+
+/* What the bus says about the controller's frames and errors.  In the ISR. */
+static void hear(const struct device *dev, uint32_t flags, const uint8_t *news)
+{
+	struct costar_can_data *data = dev->data;
+	const uint32_t kind = COSTAR_CAN_KIND(flags);
+	const uint32_t slot = COSTAR_CAN_SLOT(flags);
+	const bool over = kind == COSTAR_CAN_SENT || kind == COSTAR_CAN_WITHDRAWN || (flags & COSTAR_CAN_OVER) != 0;
+	const enum can_state state = news[0] == COSTAR_CAN_STATE_BUS_OFF   ? CAN_STATE_BUS_OFF
+				     : news[0] == COSTAR_CAN_STATE_PASSIVE ? CAN_STATE_ERROR_PASSIVE
+				     : news[0] == COSTAR_CAN_STATE_WARNING ? CAN_STATE_ERROR_WARNING
+									   : CAN_STATE_ERROR_ACTIVE;
+	const struct can_bus_err_cnt errors = {.tx_err_cnt = news[2], .rx_err_cnt = news[3]};
+	struct costar_can_tx tx = {0};
+	k_spinlock_key_t key = k_spin_lock(&data->lock);
+	const enum can_state before = data->state;
+	bool freed = false;
+
+	data->state = state;
+	data->errors = errors;
+	if (over && slot < MAILBOXES) {
+		freed = ((data->offered | data->withdrawn) & BIT(slot)) != 0;
+		if ((data->offered & BIT(slot)) != 0) {
+			tx = data->mailboxes[slot];
+		}
+		data->offered &= ~BIT(slot);
+		data->withdrawn &= ~BIT(slot);
+	}
+	k_spin_unlock(&data->lock, key);
+	if (freed) {
+		k_sem_give(&data->empty_mailboxes);
+	}
+	if (tx.callback != NULL) {
+		tx.callback(dev, kind == COSTAR_CAN_SENT ? 0 : kind == COSTAR_CAN_LOST ? -EBUSY : -EIO, tx.user_data);
+	}
+	if (state == before) {
+		return;
+	}
+	if (state == CAN_STATE_BUS_OFF) {
+		give_up(dev, -ENETUNREACH, true);
+		if ((data->common.mode & CAN_MODE_MANUAL_RECOVERY) == 0) {
+			tell_bus(data, COSTAR_CAN_RECOVER, 0);
+		}
+	} else if (before == CAN_STATE_BUS_OFF) {
+		k_sem_give(&data->recovered);
+	}
+	can_fire_state_change_callbacks(dev, state, errors);
+}
+
 static int costar_can_send(const struct device *dev, const struct can_frame *frame, k_timeout_t timeout,
 			   can_tx_callback_t callback, void *user_data)
 {
@@ -216,6 +335,9 @@ static int costar_can_send(const struct device *dev, const struct can_frame *fra
 	if (!started) {
 		return -ENETDOWN;
 	}
+	if (takes_part(data) && data->state == CAN_STATE_BUS_OFF) {
+		return -ENETUNREACH;
+	}
 	if (k_sem_take(&data->empty_mailboxes, k_is_in_isr() ? K_NO_WAIT : timeout) != 0) {
 		return -EAGAIN;
 	}
@@ -228,6 +350,19 @@ static int costar_can_send(const struct device *dev, const struct can_frame *fra
 		k_spin_unlock(&data->lock, key);
 		k_sem_give(&data->empty_mailboxes);
 		return -ENETDOWN;
+	}
+	if (takes_part(data)) {
+		const bool bus_off = data->state == CAN_STATE_BUS_OFF;
+
+		if (!bus_off) {
+			offer(data, frame, callback, user_data);
+		}
+		k_spin_unlock(&data->lock, key);
+		if (bus_off) {
+			k_sem_give(&data->empty_mailboxes);
+			return -ENETUNREACH;
+		}
+		return 0;
 	}
 	data->mailboxes[(data->first_full + data->full++) % MAILBOXES] =
 		(struct costar_can_tx){*frame, callback, user_data};
@@ -275,8 +410,13 @@ static void costar_can_remove_rx_filter(const struct device *dev, int id)
 
 static int costar_can_get_capabilities(const struct device *dev, can_mode_t *capabilities)
 {
-	ARG_UNUSED(dev);
+	const struct costar_can_data *data = dev->data;
+
 	*capabilities = CAN_MODE_NORMAL | CAN_MODE_LOOPBACK;
+	if (data->on_bus_medium) {
+		*capabilities |= CAN_MODE_LISTENONLY | CAN_MODE_ONE_SHOT;
+		IF_ENABLED(CONFIG_CAN_MANUAL_RECOVERY_MODE, (*capabilities |= CAN_MODE_MANUAL_RECOVERY;))
+	}
 	IF_ENABLED(CONFIG_CAN_FD_MODE, (*capabilities |= CAN_MODE_FD;))
 	return 0;
 }
@@ -293,6 +433,15 @@ static int costar_can_start(const struct device *dev)
 
 	data->common.started = true;
 	data->starts++;
+	if (takes_part(data)) {
+		const bool fd = (data->common.mode & CAN_MODE_FD) != 0;
+		uint8_t join[COSTAR_CAN_JOIN_SIZE];
+
+		sys_put_be32(data->bitrate, join);
+		sys_put_be32(fd ? data->data_bitrate : 0, join + 4);
+		join[8] = (data->common.mode & CAN_MODE_LISTENONLY) != 0 ? COSTAR_CAN_JOIN_SILENT : 0;
+		costar_chan_send_flagged(data->channel, join, sizeof(join), COSTAR_CAN_FLAGS(COSTAR_CAN_JOIN, 0));
+	}
 	k_spin_unlock(&data->lock, key);
 	return 0;
 }
@@ -319,6 +468,14 @@ static int costar_can_stop(const struct device *dev)
 	}
 	data->full = 0;
 	k_spin_unlock(&data->lock, key);
+	if (takes_part(data)) {
+		tell_bus(data, COSTAR_CAN_LEAVE, 0); /* it forgets the frames it has */
+		give_up(dev, -ENETDOWN, false);
+		key = k_spin_lock(&data->lock);
+		data->withdrawn = 0;
+		k_spin_unlock(&data->lock, key);
+		k_sem_init(&data->empty_mailboxes, MAILBOXES, MAILBOXES);
+	}
 	for (size_t i = 0; i < count; i++) {
 		k_sem_give(&data->empty_mailboxes);
 	}
@@ -344,13 +501,57 @@ static int costar_can_set_mode(const struct device *dev, can_mode_t mode)
 	return 0;
 }
 
+#define CORE_CLOCK MHZ(80) /* recommended by CiA 601-3 */
+
+static uint32_t bitrate_of(const struct can_timing *timing)
+{
+	return CORE_CLOCK / (timing->prescaler * (1U + timing->prop_seg + timing->phase_seg1 + timing->phase_seg2));
+}
+
+/* On a wire its bits_per_second sets the timing, whatever this is. */
 static int costar_can_set_timing(const struct device *dev, const struct can_timing *timing)
 {
 	struct costar_can_data *data = dev->data;
 
-	ARG_UNUSED(timing); /* the wire's bits_per_second sets the timing */
-	return data->common.started ? -EBUSY : 0;
+	if (data->common.started) {
+		return -EBUSY;
+	}
+	data->bitrate = bitrate_of(timing);
+	return 0;
 }
+
+#ifdef CONFIG_CAN_FD_MODE
+static int costar_can_set_timing_data(const struct device *dev, const struct can_timing *timing)
+{
+	struct costar_can_data *data = dev->data;
+
+	if (data->common.started) {
+		return -EBUSY;
+	}
+	data->data_bitrate = bitrate_of(timing);
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_CAN_MANUAL_RECOVERY_MODE
+static int costar_can_recover(const struct device *dev, k_timeout_t timeout)
+{
+	struct costar_can_data *data = dev->data;
+
+	if (!data->common.started) {
+		return -ENETDOWN;
+	}
+	if ((data->common.mode & CAN_MODE_MANUAL_RECOVERY) == 0) {
+		return -ENOTSUP;
+	}
+	if (data->state != CAN_STATE_BUS_OFF) {
+		return 0;
+	}
+	k_sem_reset(&data->recovered);
+	tell_bus(data, COSTAR_CAN_RECOVER, 0);
+	return k_sem_take(&data->recovered, timeout) == 0 ? 0 : -EAGAIN;
+}
+#endif
 
 static int costar_can_get_state(const struct device *dev, enum can_state *state,
 				struct can_bus_err_cnt *err_cnt)
@@ -358,11 +559,10 @@ static int costar_can_get_state(const struct device *dev, enum can_state *state,
 	struct costar_can_data *data = dev->data;
 
 	if (state != NULL) {
-		*state = data->common.started ? CAN_STATE_ERROR_ACTIVE : CAN_STATE_STOPPED;
+		*state = data->common.started ? data->state : CAN_STATE_STOPPED;
 	}
 	if (err_cnt != NULL) {
-		err_cnt->tx_err_cnt = 0;
-		err_cnt->rx_err_cnt = 0;
+		*err_cnt = data->errors;
 	}
 	return 0;
 }
@@ -370,7 +570,7 @@ static int costar_can_get_state(const struct device *dev, enum can_state *state,
 static int costar_can_get_core_clock(const struct device *dev, uint32_t *rate)
 {
 	ARG_UNUSED(dev);
-	*rate = MHZ(80); /* recommended by CiA 601-3 */
+	*rate = CORE_CLOCK;
 	return 0;
 }
 
@@ -387,6 +587,7 @@ static void costar_can_isr(const void *arg)
 	struct costar_can_data *data = dev->data;
 	uint8_t bytes[HEADER + CAN_MAX_DLEN];
 	struct can_frame frame;
+	uint32_t flags;
 	int length;
 
 	struct costar_can_tx tx;
@@ -400,8 +601,14 @@ static void costar_can_isr(const void *arg)
 		}
 		tx.callback(dev, started ? 0 : -ENETDOWN, tx.user_data);
 	}
-	while ((length = costar_chan_recv(data->channel, bytes, sizeof(bytes))) >= 0) {
+	while ((length = costar_chan_recv_flagged(data->channel, bytes, sizeof(bytes), &flags)) >= 0) {
 		if (!data->common.started) {
+			continue;
+		}
+		if (flags != 0) {
+			if (length >= (int)COSTAR_CAN_NEWS_SIZE) {
+				hear(dev, flags, bytes);
+			}
 			continue;
 		}
 		if (!decode(bytes, (size_t)length, data->common.mode, &frame)) {
@@ -427,11 +634,14 @@ static DEVICE_API(can, costar_can_api) = {
 	.add_rx_filter = costar_can_add_rx_filter,
 	.remove_rx_filter = costar_can_remove_rx_filter,
 	.get_state = costar_can_get_state,
+#ifdef CONFIG_CAN_MANUAL_RECOVERY_MODE
+	.recover = costar_can_recover,
+#endif
 	.get_core_clock = costar_can_get_core_clock,
 	.get_max_filters = costar_can_get_max_filters,
 	TIMING_LIMITS,
 #ifdef CONFIG_CAN_FD_MODE
-	.set_timing_data = costar_can_set_timing,
+	.set_timing_data = costar_can_set_timing_data,
 	.timing_data_min = {.sjw = 1, .prop_seg = 0, .phase_seg1 = 1, .phase_seg2 = 1, .prescaler = 1},
 	.timing_data_max = {.sjw = 16, .prop_seg = 0, .phase_seg1 = 32, .phase_seg2 = 16,
 			    .prescaler = 32},
@@ -454,6 +664,17 @@ static int costar_can_init(const struct device *dev)
 		LOG_ERR("%s raises IRQ %d on the board, not %u", config->costar_device,
 			costar_dev_irq(data->channel), config->irq);
 		return -EINVAL;
+	}
+	data->state = CAN_STATE_ERROR_ACTIVE;
+	k_sem_init(&data->recovered, 0, 1);
+	data->on_bus_medium = costar_chan_medium(data->channel) == COSTAR_MEDIUM_CAN;
+	if (data->on_bus_medium) {
+		/* Off the bus until can_start(). */
+		tell_bus(data, COSTAR_CAN_LEAVE, 0);
+		data->bitrate = config->common.bitrate;
+#ifdef CONFIG_CAN_FD_MODE
+		data->data_bitrate = config->common.bitrate_data;
+#endif
 	}
 	config->irq_config();
 	return 0;

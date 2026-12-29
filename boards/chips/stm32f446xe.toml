@@ -26,6 +26,22 @@ remove = true
 [peripheral.i2s3_ext]
 remove = true
 
+[peripheral.usb_otg_fs]
+endpoints = 6
+guid = 0x2000
+release = 0x4F54320A
+hwcfg2 = 0x229ED520
+hwcfg3 = 0x0200D1E8
+hwcfg4 = 0x17F08030
+
+[peripheral.usb_otg_hs]
+endpoints = 9
+guid = 0x2100
+release = 0x4F54320A
+hwcfg2 = 0x229FE190
+hwcfg3 = 0x03EED2E8
+hwcfg4 = 0x23F00030
+
 [peripheral.rcc]
 max_hclk_mhz = 180
 reset_AHB1LPENR = 0x606190FF

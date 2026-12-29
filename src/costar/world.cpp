@@ -7,6 +7,10 @@
 #include <stdexcept>
 #include <thread>
 
+#include "costar/chance.hpp"
+#include "costar.h"
+#include "costar_gpio.h"
+
 namespace costar {
 
 namespace {
@@ -81,6 +85,7 @@ void World::set_stack_check(const StackCheck& check) {
 void World::set_quantum(Time quantum) {
   if (quantum == 0) throw std::invalid_argument("the quantum must be positive");
   quantum_ = quantum;
+  changed_wiring();  // GPIO wires without a delay take one
 }
 
 void World::connect(Wire wire) {
@@ -90,7 +95,60 @@ void World::connect(Wire wire) {
     std::vector<size_t>& wires = wires_on_[endpoint.machine];
     if (wires.empty() || wires.back() != index) wires.push_back(index);
   }
+  if (wire.usb) {
+    const Endpoint &device = wire.endpoints.at(0), &host = wire.endpoints.at(1);
+    machine(device.machine).put_on(device.device, COSTAR_MEDIUM_USB, /*shows_packets=*/!machine(device.machine).has_firmware());
+    machine(host.machine).put_on(host.device, COSTAR_MEDIUM_USB);
+  }
   wires_.push_back(std::move(wire));
+  changed_wiring();
+}
+
+void World::connect_pins(GpioWire wire) {
+  const auto index = static_cast<uint32_t>(gpio_wires_.size());
+  for (WiredPin& pin : wire.pins) {
+    Machine& machine = this->machine(pin.device.machine);
+    if (pin.kind == WiredPin::Kind::Reset) continue;
+    if (pin.kind == WiredPin::Kind::Register) {
+      if (pin.drives) machine.wire_register(pin.device.device, pin.number);
+      continue;
+    }
+    const int dev = machine.devices().find(pin.device.device);
+    const uint32_t mask = 1u << pin.number;
+    machine.wire_pins(pin.device.device, mask, pin.drives && !pin.listens ? mask : 0);
+    pin.adds_itself = machine.devices().at(dev)->pins != 0;
+  }
+  GpioNet& net = gpio_wires_.emplace_back(std::move(wire));
+  for (const WiredPin& pin : net.wire().pins) {
+    if (!pin.drives && pin.kind != WiredPin::Kind::Pin) continue;
+    Machine& machine = this->machine(pin.device.machine);
+    const Endpoint& device = pin.device;
+    if (pin.kind == WiredPin::Kind::Pin) {
+      net.drive(device.machine, device.device, machine.pin_drive(device.device));
+      continue;
+    }
+    const auto& values = machine.devices().get<Registers>(device.device).values;
+    if (values.contains(pin.number)) net.drive(device.machine, device.device, pin.number, values.at(pin.number));
+  }
+  for (uint32_t i = 0; i < net.told.size(); ++i) {
+    if (!net.wire().pins[i].listens) continue;
+    net.told[i].level = net.level_at(i);
+    if (net.told[i].level == Level::Floating) continue;
+    events_.schedule(now_, net.wire().pins[i].device.machine, HostEvent::PinLevel{index, i, net.told[i].level, false, 0});
+  }
+  changed_wiring();
+}
+
+void World::connect_can(CanWire wire) {
+  CanBus& bus = can_buses_.emplace_back(std::move(wire));
+  can_steps_.push_back(kNever);
+  const auto index = static_cast<uint32_t>(can_buses_.size() - 1);
+  for (size_t node = 0; node < bus.wire().endpoints.size(); ++node) {
+    const Endpoint& endpoint = bus.wire().endpoints[node];
+    if (endpoint.machine >= can_on_.size()) can_on_.resize(endpoint.machine + 1);
+    can_on_[endpoint.machine].push_back(index);
+    if (machine(endpoint.machine).put_on(endpoint.device, COSTAR_MEDIUM_CAN)) bus.expect_to_join(node);
+  }
   changed_wiring();
 }
 
@@ -136,10 +194,137 @@ void World::apply(const HostEvent::RegisterChange& change) {
   const auto& values = machine.devices().get<Registers>(change.to.device).values;
   const auto found = values.find(change.reg);
   const uint32_t now = found == values.end() ? 0 : found->second;
-  const uint32_t then = (now & ~change.mask) | change.value;
-  // A board that runs ahead tells a pin driven low from one that nothing drives.
-  if (then == now && (found != values.end() || !machine.cpu().runs_ahead())) return;
-  machine.set_register(change.to.device, change.reg, then);
+  machine.set_register(change.to.device, change.reg, (now & ~change.mask) | change.value);
+}
+
+// ── GPIO wires ────────────────────────────────────────────────────────
+
+Time World::transit(const GpioWire& wire) const {
+  if (wire.delay != 0) return wire.delay;
+  const bool ahead = std::ranges::any_of(
+      wire.pins, [this](const WiredPin& pin) { return machine(pin.device.machine).cpu().runs_ahead(); });
+  return ahead ? quantum_ : 0;
+}
+
+void World::route_pins(Machine& sender) {
+  for (const PinChange& change : sender.take_pin_changes()) {
+    for (uint32_t index = 0; index < gpio_wires_.size(); ++index) {
+      GpioNet& net = gpio_wires_[index];
+      const auto shown = [&net] { return is_high(net.level()) ? 1u : is_low(net.level()) ? 0u : 2u; };
+      const uint32_t before = shown();
+      if (change.reg) {
+        net.drive(sender.id(), change.device, *change.reg, change.value);
+      } else {
+        net.drive(sender.id(), change.device, change.drive);
+      }
+      gpio_changed_.push_back(index);
+      const uint32_t level = shown();
+      if (level != before && !net.wire().name.empty()) {
+        trace_.record({change.at, sender.id(), "pin", level, std::format("{}={}", net.wire().name, "01z"[level])});
+      }
+      send_levels(index, change.at);
+    }
+  }
+}
+
+void World::send_levels(uint32_t index, Time at) {
+  GpioNet& net = gpio_wires_[index];
+  const GpioWire& wire = net.wire();
+  const Time transit = this->transit(wire);
+  const WiredPin& contacts = wire.pins[0];
+  const uint64_t whose = hashed_name(machine(contacts.device.machine).name());
+  for (uint32_t i = 0; i < net.told.size(); ++i) {
+    const WiredPin& pin = wire.pins[i];
+    if (!pin.listens) continue;
+    GpioNet::Told& told = net.told[i];
+    const Level level = net.level_at(i), before = told.level;
+    // Only a chip's port cares whether it is a driver or a resistor.
+    const bool flips = is_high(level) != is_high(before) || is_low(level) != is_low(before);
+    if (level == before || (!pin.adds_itself && !flips)) continue;
+    told.level = level;
+    const uint64_t change = ++told.changes;
+    const uint32_t to = pin.device.machine;
+    const Time arrives = time_add(at, transit);
+    if (arrives == kNever) continue;
+    events_.schedule(arrives, to, HostEvent::PinLevel{index, i, level, false, change});
+
+    std::vector<Time> edges(flips ? 2 * size_t{wire.bounce.edges} : 0);
+    for (size_t edge = 0; edge < edges.size(); ++edge) {
+      edges[edge] = 1 + hashed({wire.bounce.seed, whose, hashed_name(contacts.device.device), contacts.number, change, edge}) %
+                            wire.bounce.time;
+    }
+    std::ranges::sort(edges);
+    for (size_t edge = 0; edge < edges.size(); ++edge) {
+      const Level contact = edge % 2 == 0 ? before : level;
+      events_.schedule(time_add(arrives, edges[edge]), to, HostEvent::PinLevel{index, i, contact, true, change});
+    }
+  }
+}
+
+void World::apply(const HostEvent::PinLevel& event) {
+  GpioNet& net = gpio_wires_[event.wire];
+  const WiredPin& pin = net.wire().pins[event.pin];
+  GpioNet::Told& told = net.told[event.pin];
+  if (event.bounce && event.change < told.arrived) return;  // the contacts moved on
+  told.arrived = std::max(told.arrived, event.change);
+  Machine& machine = this->machine(pin.device.machine);
+  const uint32_t high = is_high(event.level) ? 1 : 0;
+  switch (pin.kind) {
+    case WiredPin::Kind::Reset: return machine.set_reset_pin(is_low(event.level));
+    case WiredPin::Kind::Register: return machine.set_register(pin.device.device, pin.number, high);
+    case WiredPin::Kind::Pin: break;
+  }
+  const Device& port = *machine.devices().at(machine.devices().find(pin.device.device));
+  if (port.pins != 0) {
+    machine.set_register(port.name, port.first_pin_register + pin.number, static_cast<uint32_t>(event.level));
+  } else {
+    apply(HostEvent::RegisterChange{pin.device, COSTAR_GPIO_INPUTS, 1u << pin.number, high << pin.number});
+  }
+}
+
+// Once all that happens at an instant did: a pin may hand its wire over to
+// another then.
+void World::record_contentions() {
+  for (const uint32_t index : gpio_changed_) {
+    GpioNet& net = gpio_wires_[index];
+    std::optional<std::string> drivers =
+        net.contention([this](uint32_t id) { return machine(id).name().empty() ? "m" + std::to_string(id) : machine(id).name(); });
+    if (drivers && !net.contended) {
+      const std::string& name = net.wire().name;
+      trace_.record({now_, net.wire().pins[0].device.machine, "contention", 0,
+                     (name.empty() ? "" : name + ": ") + std::move(*drivers)});
+    }
+    net.contended = drivers.has_value();
+  }
+  gpio_changed_.clear();
+}
+
+// ── CAN buses ─────────────────────────────────────────────────────────
+
+void World::route_can(const Endpoint& from, const Frame& frame, uint32_t flags, Time sent) {
+  for (uint32_t index = 0; index < can_buses_.size(); ++index) {
+    CanBus& bus = can_buses_[index];
+    const std::vector<Endpoint>& nodes = bus.wire().endpoints;
+    const auto node = std::ranges::find(nodes, from);
+    if (node == nodes.end()) continue;
+    bus.hear(static_cast<size_t>(node - nodes.begin()), frame, flags, sent);
+    follow_up(index);
+  }
+}
+
+void World::follow_up(uint32_t index) {
+  CanBus& bus = can_buses_[index];
+  for (Delivery& delivery : bus.take_deliveries()) {
+    const Time at = delivery.at;
+    const uint32_t to = delivery.to.machine;
+    events_.schedule(at, to, std::move(delivery));
+  }
+  const Time next = bus.next();
+  if (next == can_steps_[index]) return;
+  can_steps_[index] = next;
+  // Not for every machine: one that has nothing to do with the bus, or heard of
+  // nothing on it yet, may be further.
+  if (next != kNever) events_.schedule(next, kNoMachine, HostEvent::CanStep{index});
 }
 
 void World::add_plant(std::unique_ptr<Plant> plant, Time period) {
@@ -343,7 +528,7 @@ void World::step(Time at) {
   for (const uint32_t id : active_) {
     Machine& machine = *machines_[id];
     if (machine.awake()) machine.run();
-    if (machine.has_outbox()) senders_.push_back(id);
+    if (machine.has_outbox() || machine.has_pin_changes()) senders_.push_back(id);
     const Time next = machine.next_event();
     many ? instants_.set_leaf(id, next) : instants_.set(id, next);
   }
@@ -352,6 +537,7 @@ void World::step(Time at) {
   // one: it answers in another step, at this same time.
   for (const size_t index : models_waiting_) touched_.add(models_[index].first.machine);
   for (const uint32_t id : senders_) route_outputs(*machines_[id]);
+  if (!gpio_changed_.empty()) record_contentions();
 }
 
 void World::run_due_events() {
@@ -361,11 +547,18 @@ void World::run_due_events() {
     if (auto* action = std::get_if<HostEvent::Action>(&event.what)) {
       action->run();
     } else if (auto* delivery = std::get_if<Delivery>(&event.what)) {
-      machine(delivery->to.machine).deliver(delivery->to.device, std::move(delivery->frame));
+      machine(delivery->to.machine).deliver(delivery->to.device, std::move(delivery->frame), delivery->flags);
     } else if (const auto* timer = std::get_if<HostEvent::ModelTimer>(&event.what)) {
       models_[timer->model].second->wake(timer->part, timer->timer, timer->start, *this);
     } else if (const auto* change = std::get_if<HostEvent::RegisterChange>(&event.what)) {
       apply(*change);
+    } else if (const auto* level = std::get_if<HostEvent::PinLevel>(&event.what)) {
+      apply(*level);
+    } else if (const auto* turn = std::get_if<HostEvent::CanStep>(&event.what)) {
+      if (can_steps_[turn->bus] != event.at) continue;  // its plans changed
+      can_steps_[turn->bus] = kNever;
+      can_buses_[turn->bus].step(event.at);
+      follow_up(turn->bus);
     } else {
       const uint32_t index = std::get<HostEvent::PlantStep>(event.what).plant;
       plants_[index].plant->step(event.at, *this);
@@ -375,8 +568,9 @@ void World::run_due_events() {
   }
 }
 
-// `id` may be kEveryMachine.
+// `id` may be kEveryMachine, or kNoMachine.
 void World::catch_up(uint32_t id) {
+  if (id == kNoMachine) return;
   if (id != kEveryMachine) return machine(id).catch_up();
   for (const uint32_t ahead : ahead_) machines_[ahead]->catch_up();
 }
@@ -388,8 +582,8 @@ void World::run_models() {
     models_waiting_.erase(next);
     const auto& [endpoint, model] = models_[index];
     if (model->changed(*this)) model->look(*this);
-    while (std::optional<Frame> frame = machine(endpoint.machine).receive(endpoint.device)) {
-      model->receive(*frame, *this);
+    while (const std::optional<Arrived> arrived = machine(endpoint.machine).receive_flagged(endpoint.device)) {
+      model->receive_flagged(arrived->frame, arrived->flags, *this);
     }
     settle();
     next = models_waiting_.upper_bound(index);
@@ -404,24 +598,29 @@ void World::step_ahead(Time at) {
     touched_.add(id);
     route_outputs(*machines_[id]);
   }
+  if (!gpio_changed_.empty()) record_contentions();
 }
 
 void World::route_outputs(Machine& sender) {
+  if (sender.has_pin_changes()) route_pins(sender);
   if (!sender.has_outbox()) return;
-  for (auto& [sent, device, frame] : sender.take_outbox()) {
+  for (auto& [sent, device, frame, flags] : sender.take_outbox()) {
     const Endpoint from{sender.id(), device};
     for (auto& [endpoint, link] : bridges_) {
       if (endpoint == from) link->send(frame);
     }
+    if (!can_buses_.empty()) route_can(from, frame, flags, sent);
     if (from.machine >= wires_on_.size()) continue;
     for (const size_t index : wires_on_[from.machine]) {
       Wire& wire = wires_[index];
       if (!wire.attaches(from)) continue;
-      std::optional<std::vector<Delivery>> deliveries = wire.transmit(from, frame, sent);
+      size_t lost = 0;
+      std::optional<std::vector<Delivery>> deliveries = wire.transmit(from, frame, sent, flags, &lost);
       if (!deliveries) {
         trace_.record({sent, from.machine, "drop", static_cast<uint32_t>(frame.size()), device});
         continue;
       }
+      if (lost > 0) trace_.record({sent, from.machine, "drop", static_cast<uint32_t>(lost), device});
       const Time transit = wire.shortest_transit();
       for (Delivery& delivery : *deliveries) {
         const uint32_t to = delivery.to.machine;
@@ -477,8 +676,24 @@ Time World::next_quantum(Time sent) const {
 // left to happen.
 Time World::horizon_of(uint32_t id, Time at, Time limit) {
   std::optional<std::vector<Influence>>& influences = influences_[id];
-  if (!influences) influences = influences_on(id, machines_.size(), wires_, touches_);
-  Time horizon = std::min({limit, time_add(at, kLongestSlice), events_.next_for_every(), events_.next_for(id)});
+  if (!influences) {
+    std::vector<Path> paths;
+    for (const CanBus& bus : can_buses_) {
+      for (const Endpoint& from : bus.wire().endpoints) {
+        for (const Endpoint& to : bus.wire().endpoints) paths.push_back({from.machine, to.machine, bus.shortest_transit()});
+      }
+    }
+    for (const GpioNet& net : gpio_wires_) {
+      const std::vector<WiredPin>& pins = net.wire().pins;
+      for (size_t from = 0; from < pins.size(); ++from) {
+        for (size_t to = 0; to < pins.size(); ++to) {
+          if (net.reaches(from, to)) paths.push_back({pins[from].device.machine, pins[to].device.machine, transit(net.wire())});
+        }
+      }
+    }
+    influences = influences_on(id, machines_.size(), wires_, touches_, paths);
+  }
+  Time horizon = std::min({limit, time_add(at, kLongestSlice), events_.next_for_every(), next_for(id)});
   for (const auto& [other, at_once, delay] : *influences) {
     // Its own acts come back only after it sent something, and it stops then.
     const bool answers_only = other == id && machines_[id]->cpu().stops_to_send();
@@ -491,8 +706,16 @@ Time World::horizon_of(uint32_t id, Time at, Time limit) {
   return horizon;
 }
 
+// What a bus tells its nodes, it does at a turn or later.
+Time World::next_for(uint32_t id) const {
+  Time next = events_.next_for(id);
+  if (id >= can_on_.size()) return next;
+  for (const uint32_t bus : can_on_[id]) next = std::min(next, can_steps_[bus]);
+  return next;
+}
+
 Time World::next_act(uint32_t id) const {
-  return std::min({instants_.of(id), ahead_times_.of(id), ahead_sends_.of(id), events_.next_for(id)});
+  return std::min({instants_.of(id), ahead_times_.of(id), ahead_sends_.of(id), next_for(id)});
 }
 
 // ── What is next ──────────────────────────────────────────────────────
@@ -517,7 +740,7 @@ void World::settle_touched() const {
     }
     // Frames to route (sent by the host between runs, say) or to answer
     // (from a host link) need a step now.
-    bool frames_wait = machine.has_outbox();
+    bool frames_wait = machine.has_outbox() || machine.has_pin_changes();
     for (const size_t index : models_on_[id]) {
       const auto& [endpoint, model] = models_[index];
       if (!machine.has_received(endpoint.device) && !model->changed(*this)) continue;
@@ -661,7 +884,11 @@ void World::state(target::StateIo& io) {
     if (io.restoring()) wire.sender_busy_until.resize(senders);
     for (auto& [sender, until] : wire.sender_busy_until) io(sender.machine, sender.device, until);
     if (wire.radio) io(wire.radio->sent);
+    io(wire.sent_by);
   }
+  for (GpioNet& net : gpio_wires_) net.state(io);
+  for (CanBus& bus : can_buses_) bus.state(io);
+  io(can_steps_);
   for (const auto& [_, model] : models_) model->state(io);
   for (const RunningPlant& running : plants_) running.plant->state(io);
 
@@ -691,7 +918,7 @@ void World::state(target::StateIo& io) {
     } else if (kind == 1) {
       if (io.restoring()) event.what = Delivery{};
       auto& delivery = std::get<Delivery>(event.what);
-      io(delivery.at, delivery.to.machine, delivery.to.device, delivery.frame);
+      io(delivery.at, delivery.to.machine, delivery.to.device, delivery.frame, delivery.flags);
     } else if (kind == 2) {
       if (io.restoring()) event.what = HostEvent::PlantStep{};
       io(std::get<HostEvent::PlantStep>(event.what).plant);
@@ -699,6 +926,13 @@ void World::state(target::StateIo& io) {
       if (io.restoring()) event.what = HostEvent::ModelTimer{};
       auto& timer = std::get<HostEvent::ModelTimer>(event.what);
       io(timer.model, timer.part, timer.timer, timer.start);
+    } else if (kind == 5) {
+      if (io.restoring()) event.what = HostEvent::PinLevel{};
+      auto& level = std::get<HostEvent::PinLevel>(event.what);
+      io(level.wire, level.pin, level.level, level.bounce, level.change);
+    } else if (kind == 6) {
+      if (io.restoring()) event.what = HostEvent::CanStep{};
+      io(std::get<HostEvent::CanStep>(event.what).bus);
     } else {
       if (io.restoring()) event.what = HostEvent::RegisterChange{};
       auto& change = std::get<HostEvent::RegisterChange>(event.what);

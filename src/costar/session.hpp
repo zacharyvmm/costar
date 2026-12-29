@@ -45,6 +45,7 @@ struct DeviceSnapshot {
   size_t queued_frames = 0;                   // Channel
   std::map<uint32_t, uint32_t> registers = {};  // Registers
   Frame memory = {};                          // Memory
+  uint32_t pins = 0, first_pin_register = 0;  // as DeviceSpec's
 };
 
 struct MachineSnapshot {

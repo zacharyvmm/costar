@@ -137,6 +137,8 @@ void Rcc::reset_chip(ResetCause cause) {
   chip_.request_reset();
 }
 
+void Rcc::reset_pin_low() { cause_ = kPinReset; }
+
 // ── Registers ─────────────────────────────────────────────────────────
 
 uint32_t Rcc::value(uint32_t reg) const {
