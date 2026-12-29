@@ -3,10 +3,12 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <thread>
 
 #include "costar/target/riscv/decode.hpp"
 #include "costar/target/riscv/isa.hpp"
@@ -400,12 +402,48 @@ TEST_CASE("translate: a machine changes over to translated code while it runs") 
   const auto translation = translation_of(changing, translate::Mode::Auto);
   CHECK(translation->poll(0) == nullptr);
   changing.use(translation);
-  constexpr Time kPiece = 60'000'000;
-  Time end = 0;
-  while (translation->pending() && translation->poll(0) == nullptr && end < 200 * kPiece) changing.run(end += kPiece);
-  changing.run(end += kPiece);
-  CHECK(translation->failure() == "");
-  CHECK(translation->poll(0) != nullptr);
-  interpreted.run(end);
-  CHECK(state_of(changing) == state_of(interpreted));
+  // First what it was seen in, then everything, each while it goes on.
+  const auto run_both = [&](Time end) {
+    changing.run(end), interpreted.run(end);
+    CHECK(state_of(changing) == state_of(interpreted));
+  };
+  const auto wait_for = [&](unsigned made) {
+    for (int tries = 0; translation->made() < made && translation->failure().empty() && tries < 60'000; ++tries) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(translation->failure() == "");
+    REQUIRE(translation->made() == made);
+    return translation->poll(0)->table->function_count;
+  };
+  run_both(25'000'000);
+  const uint32_t hottest = wait_for(1);
+  run_both(50'000'000);
+  CHECK(changing.core().cycles() == 50'000'000);
+  run_both(110'000'000);
+  CHECK(wait_for(2) >= hottest);
+  run_both(120'000'000);
+
+  // The next machine begins with everything, or with as much as there is.
+  CHECK_FALSE(translation->pending());
+  System next(board(), image, out);
+  CHECK(translation_of(next, translate::Mode::Auto) == translation);
+}
+
+TEST_CASE("translate: only the functions that a program was seen in, if it says where") {
+  const ElfImage image = with_functions(busy_program().image(), kBusyFunctions);
+  Recorder out;
+  System system(board(), image, out);
+  const auto frontend = system.core().translator();
+  const auto functions = [&](std::vector<uint32_t> seen_at, uint32_t most_bytes = 100'000) {
+    return translate::translate(image, *frontend, "key", {.seen_at = std::move(seen_at), .most_bytes = most_bytes}).functions;
+  };
+  const uint32_t one = kBusyFunctions.at(0), other = kBusyFunctions.at(1);
+  CHECK(functions({}) == kBusyFunctions.size());
+  CHECK(functions({one, one + 4}) == 1);
+  CHECK(functions({one, other, other + 4}) == 2);
+  CHECK(functions({one, other, other + 4}, 1) == 1);  // there is always room for the hottest
+  CHECK(functions({0}) == 0);
+  std::vector<uint32_t> mostly_one(100, one);
+  mostly_one.push_back(other);
+  CHECK(functions(mostly_one) == 1);
 }

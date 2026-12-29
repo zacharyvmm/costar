@@ -1475,7 +1475,7 @@ what `test --artifacts` leaves of a scenario that failed.
   process; seek and clones replay it instead (§8). Real-time runs with bridges
   can't be saved either, since the other end isn't in the file.
 - The file is for the costar that wrote it, on the same kind of computer: it has the
-  version of its format (7) and of costar, the byte order and word size, and a
+  version of its format (8) and of costar, the byte order and word size, and a
   checksum. Another's is an error.
 - It is for a run that would have come to the same point and goes on the same way.
   `fingerprint.*` says what that depends on, and the file has a digest of each part:
@@ -1832,6 +1832,7 @@ src/costar/                         the engine (namespace costar)
   debug.*     costar_debug_worlds and breaks, for debuggers
   target/     binaries built for a microcontroller, on a simulated chip (§15)
     system.*, bus.*, elf.*, board.hpp, core.hpp, peripheral.hpp, catalog.cpp
+    loops.*        going round loops that wait many times at once
     cores.cpp, sharing.hpp   several cores: whose turn it is, and which memory they share
     target_cpu.*   a System as a Cpu
     image_file.*   the files that a machine's memories hold at first: ELF, HEX, S-record, UF2, uImage, raw
@@ -2546,10 +2547,13 @@ single- or double-precision FPU.
   plain `State`. The interpreter calls them; code generated from an ELF can
   call the same ones, and the top of `ops.hpp` says how.
 - **Speed.** Code is decoded once a page. Loads, stores and fetches go straight
-  to host memory while a page is known to be accessible in the current mode;
-  changing the MPU or SAU forgets that. Stores to decoded code, DMA and
-  remapping make it decode again. A breakpoint is checked only where one was
-  set.
+  to host memory while a page is known to be accessible in the current mode, and
+  so do exclusive accesses and the frames of exceptions. For devices the core
+  remembers that they may be accessed. All of that belongs to the MPU's settings:
+  an RTOS changes them with each thread switch, and finds what was known when it
+  comes back to them. Changing the SAU forgets everything. Stores to decoded
+  code, DMA and remapping make it decode again. A breakpoint is checked only
+  where one was set.
 - **SysTick is computed, not counted.** Its value is worked out when read, and
   the core stops at the cycle it reaches 0.
 - **Exceptions** follow the Armv8-M pseudocode with v6-M's and v7-M's
@@ -2565,7 +2569,7 @@ single- or double-precision FPU.
 - **What isn't there says so.** A lockup, an unpredictable instruction, or a
   register that would need something not modelled stops the machine with a
   message: single-stepping by DebugMonitor, AIRCR's `VECTRESET`. SysTick also
-  runs in deep sleep. Peripherals can't see whether an access was Secure.
+  runs in deep sleep, unless the chip stops the core's clock. Peripherals can't see whether an access was Secure.
 - **The Cortex-M7's caches** have no contents of their own: the core always reads what is
   in memory. Firmware sees their registers (`CCSIDR`, `CLIDR`, `CCR.DC`, the maintenance
   operations) and those of the TCMs and the peripheral port. What that hides is the
@@ -2574,9 +2578,58 @@ single- or double-precision FPU.
   DMA reads memory that the core wrote through a write-back cache and never cleaned, or
   when the core reads through the cache what DMA wrote since, without invalidating it. It
   is a check of what may go wrong: a real cache may have evicted the line in time. It goes
-  by addresses, so it misses what a core and DMA do to one memory by two addresses.
+  by addresses, so it misses what a core and DMA do to one memory by two addresses. The
+  warnings are the same for translated code and after a snapshot. With the check on, each
+  access to cached memory takes the slow way.
 - **Consoles.** Semihosting (console, clock, exit; no host files) and ITM's
   stimulus ports.
+
+### Loops that wait
+
+Most firmware spends most of its time in loops that do nothing but wait: for a flag
+in a status register, for a timer's count, or until a register has counted down.
+Both cores go round them many times at once (`target/loops.*`, and `loops.cpp` and
+`follower.cpp` of each core). It changes speed only: cycles, registers, memory,
+interrupts, traces and snapshots are those of executing every turn.
+
+- **Noticing.** A core looks closer when the same instruction loads from a device
+  three times within 10,000 cycles, or when a short loop whose instructions only
+  count or wait jumps back. Translated code counts the turns of the latter.
+- **Recording.** It executes one turn an instruction at a time. `Follower` tells
+  `LoopRecorder` what each does. Every value is a sum of what registers, memory and
+  devices held when the turn began, so at its end it is known what grows from turn to
+  turn, by how much, and which comparisons decided where it went. Calls, the stack,
+  counters in memory and masked interrupts are followed as well. An instruction that
+  uses a value in another way, such as a shift, makes the loop one that is only the
+  same while that value is.
+- **Skipping.** `Loop::skip()` works out for how many turns all of that stays so, up
+  to the next interrupt, deadline or horizon. It adds what they would have counted
+  and lets their cycles pass. The last of them is executed, which leaves flags and
+  temporary registers as they should be.
+- **Devices.** `Peripheral::steady()` says what a register reads as until when, if
+  nothing happens before and if reading it has no effect, not even the first time: a
+  status register whose reading is part of clearing it is steady once it was read. A model
+  that doesn't say so is asked every time, so a loop on its registers is executed as it is. The
+  core's own counters (`CYCCNT`, SysTick, `mcycle`, `time`) are understood too, SysTick
+  only while the chip gives the core a clock.
+- **A deadline in every cycle** leaves no room to skip anything, as while the RP2040's DMA
+  copies. A core that finds itself in such a loop tells the chip (`Chip::work_beside()`):
+  the peripheral whose deadline is next may then do at once what it would do later
+  (`Peripheral::work_ahead()`), if the loop reads nothing that shows it, no other core is
+  awake and no other deadline comes before. The result is that of doing each thing at its time.
+  An Arm core goes on recording a turn after such a deadline, unless something that the turn
+  has loaded or stored was changed.
+- **Several cores.** A core skips turns only within the time it may run by itself: up
+  to where another core's instruction, its wake-up or the end of the quantum comes. It
+  uses only memory that no other core uses, and registers that it may read at that
+  moment. Loops with exclusive accesses are executed as they are.
+- **The outside** acts between two runs, so a frame, a pin's level or a USB packet is
+  seen in the first turn after it.
+- **Not** with an observer or a watchpoint, and not in loops that use floating
+  point, `SVC` or `WFI`. Those that can't be skipped are tried ever more rarely, and so
+  are those that never have room for more than a few turns, as on a board that runs in
+  slices of 50 ns.
+  `Core::skip_loops(false)` turns it off, for tests.
 
 ### Several cores in one chip
 
@@ -2663,6 +2716,8 @@ first, and always gets them.
 `tests/target/cores_test.cpp` runs random programs on two cores, with shared memory,
 exclusives, events and interrupts between them, at four quanta: each in several slices,
 translated or not, and through snapshots, and compares all reports and the final state.
+Others wait in loops for each other, for registers and for time, and are compared with
+themselves without skipping.
 
 **Tools.** GDB sees each core as a thread: `info threads`, `thread 2`, and breakpoints
 that name the one that stopped. All cores stop together, a step steps the chosen core,
@@ -2751,7 +2806,7 @@ ELF ─Frontend::decode→ blocks ─program.cpp→ C++ ─Compiler→ library.s
   after every call it checks that they suffice up to the next such place;
   otherwise it returns, and the interpreter does the rest. After a load or store
   that reached a peripheral it returns if the core has to look at something, such
-  as an interrupt.
+  as an interrupt. The same goes for instructions that mask interrupts on Arm.
 - **The interpreter stays in charge.** It enters a function where one begins,
   and executes whatever isn't translated: code without a function symbol or that
   is copied to RAM, exception returns, `WFI`, and code whose bytes aren't those
@@ -2775,7 +2830,7 @@ ELF ─Frontend::decode→ blocks ─program.cpp→ C++ ─Compiler→ library.s
 
 | `translate` | |
 |---|---|
-| `"auto"` | The default in scenarios: use the cache, else interpret, and compile in the background once the firmware has run 100 million instructions. |
+| `"auto"` | The default in scenarios: use the cache, else interpret, and compile in the background: after 20 million instructions the functions that most of them were in, and after 100 million everything. |
 | `"wait"` | Compile first, then run. |
 | `"off"` | Interpret. |
 
@@ -2784,6 +2839,11 @@ It is a machine's key in a scenario, and `--translate` of `costar run` and
 fills the cache without running anything, for CI; it fails if some firmware
 can't be translated. Without a compiler, or without symbols in the ELF file, the
 interpreter goes on, and costar says so once on stderr.
+
+To know which functions those are, `System` notes where the program is every
+10,000 instructions. They are a library of their own, in the cache as well: the
+next run begins with it if there is none with everything. What it calls that isn't
+in it is interpreted.
 
 The cache is `~/.cache/costar` (`XDG_CACHE_HOME`; `%LOCALAPPDATA%` on Windows).
 An entry's key is a digest of the firmware, the core's configuration, the
@@ -3016,9 +3076,12 @@ stub has `others = "zero"`.
 
 `costar_target_tests` needs no tools and no firmware. It replays a committed
 program of random instructions with the state that QEMU ended in, and compares
-translated code with the interpreter on them if there is a C++ compiler. The other
-tests are registered in CTest, with the label `riscv` or `arm`, if CMake finds
-their tools:
+translated code with the interpreter on them if there is a C++ compiler.
+`loops_test.cpp` runs random programs that wait with and without skipping, and holds
+every board's models to what `steady()` says after random writes, erases, transfers and
+conversions, with serial partners that answer and clocks that stop: a new model that says
+something wrong of its registers fails there. The other tests are registered in CTest, with
+the label `riscv` or `arm`, if CMake finds their tools:
 
 | Tests | Compare with | Needs |
 |---|---|---|
@@ -3896,8 +3959,9 @@ holds here too. ELF files as the Pico SDK or Zephyr makes them for flash run as 
   up to the next instant at which a core executes something or another event comes are
   moved at once, as if one after the other, as long as both addresses of each are plain memory
   that no core is ahead with. An item that reads or writes a register always goes in its own
-  cycle. So a copy costs little while the cores sleep, and an event for each item while they
-  run.
+  cycle. So a copy costs little while the cores sleep, or while one of them sleeps and the
+  other polls `BUSY`, `INTR` or the last word until it is over. Else it is an event for each
+  item.
 - **Pins.** SIO, PIO and PWM drive them, with pulls, overrides and the outside, and PIO
   programs see each other's pins, and those that a wire on the board joins
   (`jumpers = "2:3 4:5"`). UART, SPI and I2C don't: they are on their own channels, as

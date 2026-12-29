@@ -32,6 +32,7 @@ Tier::Tier(const Bus& bus, std::shared_ptr<const Library> library)
   first_ = std::ranges::min(made, {}, &LibraryTable::Function::first).first;
   end_ = std::ranges::max(made, {}, &LibraryTable::Function::end).end;
   for (Context::Known& known : context_.known) known = {.address = 1, .function = 0};  // no instruction's
+  std::ranges::fill(context_.patience, Context::kFirstPatience);
   find_pages();
   find_memories();
 }

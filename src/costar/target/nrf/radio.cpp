@@ -685,6 +685,7 @@ class Radio final : public Model, public PacketReceiver {
   // ── Registers ───────────────────────────────────────────────────────
 
   uint32_t value(uint32_t reg) const override { return reg == STATE ? static_cast<uint32_t>(state_) : reg_(reg); }
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
 
   void on_write(uint32_t reg, uint32_t value) override {
     switch (reg) {

@@ -82,6 +82,11 @@ class RtcV3 final : public Rtc {
 
   bool stamps_tampers() const override { return (Rtc::value(CR) & kStampOnTamper) != 0; }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    const bool shows_status = reg == v3::ICSR || reg == v3::SR || reg == v3::MISR;
+    return Rtc::steady_until(shows_status ? uint32_t{ISR} : moved(reg).value_or(TR));
+  }
+
   uint32_t on_read(uint32_t reg) override {
     const auto old = moved(reg);
     return old ? Rtc::on_read(*old) : value(reg);
@@ -125,6 +130,7 @@ class Tamp final : public Model {
     reg_(CR1) = registers().front().reset;
   }
 
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   uint32_t value(uint32_t reg) const override {
     if (rtc_ == nullptr) return 0;
     if (reg >= BKP0R) return rtc_->backup((reg - BKP0R) / 4);

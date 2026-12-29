@@ -119,6 +119,7 @@ void System::use(std::shared_ptr<translate::Translation> translation) {
   for (Lane& lane : lanes_) {
     const bool same = &lane == &lanes_.front() || kind(lane) == kind(lanes_.front());
     lane.translation = same ? lanes_.front().translation : nullptr;
+    lane.translations = 0;
   }
   translation_ = lanes_[present_].translation;
 }
@@ -209,18 +210,31 @@ System::Stop System::run_awake(Time horizon) {
   return Stop::Stopped;
 }
 
-// Without translated code, a piece at a time while there may be some soon.
+// A piece at a time while there may be translated code soon, or more of it.
+// None of this can be seen in what the core does.
 void System::run_core(uint64_t budget) {
-  constexpr uint64_t kPiece = 10'000'000;
-  if (translation_ != nullptr) {
-    if (auto library = translation_->poll(0)) core_->use(std::move(library));
-    else if (translation_->pending()) budget = std::min(budget, kPiece);
+  if (translation_ == nullptr) return core_->run(budget);
+  const bool pending = translation_->pending();  // before the next line: there may be a last one
+  if (const unsigned made = translation_->made(); made != std::exchange(lanes_[present_].translations, made)) {
+    core_->use(translation_->poll(0));
   }
-  const uint64_t before = core_->cycles();
-  core_->run(budget);
-  if (translation_ == nullptr) return;
-  translation_->poll(core_->cycles() - before);
-  if (!translation_->pending()) translation_ = nullptr;
+  if (!pending) {
+    translation_ = nullptr;
+    return core_->run(budget);
+  }
+
+  const bool samples = translation_->wants_samples();
+  const uint64_t piece = samples ? 9'973 : 200'000;  // a prime, so as not to be in step with a loop
+  if (until_report_ == 0 || until_report_ > piece) until_report_ = piece;
+  const auto executed = [&] { return core_->cycles() - core_->skipped(); };
+  const uint64_t before = executed();
+  // A core that is ahead has this one run until the epoch ends, however long:
+  // finish_epoch() counts on it.
+  core_->run(ahead_ ? budget : std::min(budget, until_report_));
+  until_report_ -= std::min(until_report_, executed() - before);
+  if (until_report_ != 0) return;
+  if (samples) translation_->sample(core_->pc());
+  translation_->poll(piece);
 }
 
 void System::run_deadlines() {
@@ -393,16 +407,59 @@ Time System::undisturbed_until() const {
   return std::max(until, now);
 }
 
+// Only for the one whose deadline is next, and only while the others do nothing: what
+// it does early is then seen by nobody.
+void System::work_beside(const Waiter& waiter) {
+  if (next_deadline_ == kNever) return;  // as with no parts at all
+  const Part& worker = parts_[last_scheduled_];
+  if (worker.deadline != next_deadline_ || !worker.peripheral->works_ahead()) return;
+  if (sent_ || reset_requested_ || stopped() || pause_at_ != kNoPause || epoch_ends_ != kNever) return;
+  Time until = horizon_;
+  for (const Part& part : parts_) {
+    if (&part != &worker) until = std::min(until, part.deadline);
+  }
+  for (size_t lane = 0; lane < lanes_.size(); ++lane) {
+    if (lane != present_) until = std::min(until, due(lane));
+  }
+  if (until <= next_deadline_) return;
+  until = std::min(until, time_at(core_->cycles() + waiter.cycles()));
+  if (until <= next_deadline_) return;
+
+  Ahead ahead{.until = until, .registers = {}, .uses = {}};
+  const Bus& bus = *lanes_[present_].bus;
+  for (const uint32_t address : waiter.registers()) {
+    if (const auto offset = bus.offset_in(*worker.peripheral, address)) ahead.registers.push_back(*offset);
+  }
+  ahead.uses = [&](uint32_t address, uint32_t size) {
+    for (uint64_t at = address; at < uint64_t{address} + size; at = (at / Bus::kPageSize + 1) * Bus::kPageSize) {
+      const auto part = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{address} + size, (at / Bus::kPageSize + 1) * Bus::kPageSize) - at);
+      const uint8_t* const memory = bus.fetch(static_cast<uint32_t>(at), part);
+      if (memory == nullptr || waiter.uses(memory, part)) return true;
+    }
+    return false;
+  };
+  worker.peripheral->work_ahead(ahead);
+}
+
 void System::schedule(Peripheral& peripheral, Time at) {
-  const auto part = std::ranges::find_if(parts_, [&](const Part& p) { return p.peripheral.get() == &peripheral; });
-  if (part == parts_.end()) throw std::logic_error(peripheral.name() + ": schedule() before the board is built");
-  const Time before = next_deadline_, was = std::exchange(part->deadline, at);
-  if (at <= before) {
+  const Time before = std::exchange(part_of(peripheral).deadline, at);
+  if (at == before) return;
+  if (at < next_deadline_) {
     next_deadline_ = at;
-  } else if (was == before) {
+    core_->request_stop();  // its budget reaches past the new deadline
+  } else if (before == next_deadline_) {
     find_next_deadline();
   }
-  if (next_deadline_ < before) core_->request_stop();  // its budget reaches past the new deadline
+}
+
+System::Part& System::part_of(const Peripheral& peripheral) {
+  const auto is_it = [&](const Part& part) { return part.peripheral.get() == &peripheral; };
+  if (last_scheduled_ >= parts_.size() || !is_it(parts_[last_scheduled_])) {
+    const auto part = std::ranges::find_if(parts_, is_it);
+    if (part == parts_.end()) throw std::logic_error(peripheral.name() + ": schedule() before the board is built");
+    last_scheduled_ = static_cast<size_t>(part - parts_.begin());
+  }
+  return parts_[last_scheduled_];
 }
 
 void System::map_alias(uint32_t base, uint32_t target, uint32_t size) {

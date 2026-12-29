@@ -383,6 +383,13 @@ class Quadspi final : public Model {
     return reg_(reg);
   }
 
+  // Bytes cross the wires without anybody looking, up to the next event.
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    if (reg == DR) return std::nullopt;
+    if (waiting_ || step_at_ == kNever) return kNever;
+    return chip_.now() < step_at_ ? std::optional(step_at_) : std::nullopt;
+  }
+
   uint32_t on_read(uint32_t reg) override {
     move_bytes();
     const uint32_t result = value(reg);

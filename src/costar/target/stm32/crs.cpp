@@ -170,6 +170,12 @@ class Crs final : public Model {
 
   // ── Registers ───────────────────────────────────────────────────────
 
+  std::optional<Time> steady_until(uint32_t) const override {
+    if (!on()) return kNever;
+    const Time next = std::min({next_zero(), next_miss(), next_pulse()});
+    return next > chip_.now() ? std::optional(next) : std::nullopt;  // else it has come, but nobody has looked
+  }
+
   uint32_t on_read(uint32_t reg) override {
     sync();
     settle();

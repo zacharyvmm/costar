@@ -1321,6 +1321,27 @@ TEST_CASE("stm32 sdmmc v2: blocks are written and read back by its own DMA") {
   CHECK(board.warnings() == 0);
 }
 
+// A loop that polls BUSYD0 is skipped until then, and nothing else comes at that time.
+TEST_CASE("stm32 sdmmc v2: the status says until when the card is busy") {
+  CardBoard board;
+  board.write("sdmmc1.DLEN", 512);
+  board.write("sdmmc1.DCTRL", 9u << 4);
+  board.write("sdmmc1.IDMABASE0", kAxiSram);
+  board.write("sdmmc1.IDMACTRL", 1);
+  CHECK(board.command(24, 100, kShort | kWithData) == 0x40);
+  board.wait("sdmmc1.STA", 1u << 8, 1u << 8, 10'000, 1000);
+  constexpr uint32_t kBusy = 1u << 20;
+  const uint32_t status = board.address("sdmmc1.STA");
+  const auto said = board.system().bus().steady(status, 4);
+  REQUIRE(said);
+  CHECK((said->value & kBusy) != 0);
+  REQUIRE(said->until < board.now() + 1'000'000);
+  board.run_ns(said->until - board.now() - 100);
+  CHECK(board.read(status) == said->value);
+  board.run_ns(200);
+  CHECK((board.read(status) & kBusy) == 0);
+}
+
 TEST_CASE("stm32 sdmmc v2: the card takes a block length of up to 512 bytes") {
   CardBoard board;
   const uint32_t block_length_error = 1u << 29;

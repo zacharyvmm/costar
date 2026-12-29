@@ -209,6 +209,7 @@ class Xosc final : public ClockSource {
     stable_at_ = kNever;
     of_->source_changed();
   }
+  std::optional<Time> steady_until(uint32_t reg) const override { return reg == COUNT ? std::nullopt : std::optional(kNever); }
   uint32_t value(uint32_t reg) const override {
     if (reg == STATUS) return (stable_ ? bit(31) : 0) | (on_ ? bit(12) : 0);
     if (reg == COUNT) {
@@ -287,6 +288,9 @@ class Rosc final : public ClockSource {
     random_ ^= random_ << 13, random_ ^= random_ >> 7, random_ ^= random_ << 17;
     return static_cast<uint32_t>(random_ >> 40) & 1;
   }
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == RANDOMBIT || reg == COUNT ? std::nullopt : std::optional(kNever);
+  }
   uint32_t value(uint32_t reg) const override {
     if (reg == STATUS) return off() ? 0 : bit(31) | bit(16) | bit(12);
     if (reg == RANDOMBIT) return static_cast<uint32_t>(random_ >> 40) & 1;
@@ -338,6 +342,7 @@ class Pll final : public ClockSource {
     crystal_ = &part<ClockSource>("xosc");
   }
   void on_reset() override { of_->source_changed(); }
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   uint32_t value(uint32_t reg) const override { return reg == CS ? reg_(CS) | (locked() ? kLock : 0) : reg_(reg); }
   void on_write(uint32_t reg, uint32_t value) override {
     reg_(reg) = value;

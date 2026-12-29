@@ -18,6 +18,7 @@ class WordPeripheral : public Peripheral {
   uint32_t read(uint32_t offset, unsigned width) final;
   void write(uint32_t offset, uint32_t value, unsigned width) final;
   std::optional<uint32_t> peek(uint32_t offset, unsigned width) const final;
+  std::optional<Steady> steady(uint32_t offset, unsigned width) const final;
 
  protected:
   virtual uint32_t read_word(uint32_t offset) { return value(offset).value_or(0); }
@@ -25,6 +26,8 @@ class WordPeripheral : public Peripheral {
   // What the register at `offset` holds, without side effects; nullopt if
   // there is none.
   virtual std::optional<uint32_t> value(uint32_t offset) const = 0;
+  // Until when read_word() returns the same, for steady().
+  virtual std::optional<Time> steady_until(uint32_t offset) const { return (void)offset, std::nullopt; }
 
   void unsupported(const std::string& what) { chip_.unsupported(name() + ": " + what); }
 };

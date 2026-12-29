@@ -451,6 +451,9 @@ class I2c final : public Model {
     update();
     return result;
   }
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == DATA_CMD || cleared_by(reg) != 0 ? std::nullopt : std::optional(kNever);
+  }
   uint32_t value(uint32_t reg) const override {
     switch (reg) {
       case DATA_CMD: return received_.empty() ? 0 : received_.front();

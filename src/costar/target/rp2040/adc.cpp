@@ -123,6 +123,7 @@ class Adc final : public Model {
     update();
     return result;
   }
+  std::optional<Time> steady_until(uint32_t reg) const override { return reg == FIFO ? std::nullopt : std::optional(kNever); }
   uint32_t value(uint32_t reg) const override {
     switch (reg) {
       case CS: return reg_(CS) | ((reg_(CS) & kOn) != 0 && ends_ == kNever ? kReady : 0);

@@ -38,6 +38,11 @@ class Hsem final : public Model {
     return reg_(reg);
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    const bool takes = reg >= RLR && reg < IER && reg_(reg - RLR) == 0;
+    return takes ? std::nullopt : std::optional(kNever);
+  }
+
   uint32_t on_read(uint32_t reg) override {
     if (reg >= RLR && reg < IER && reg_(reg - RLR) == 0) reg_(reg - RLR) = kLock | core_id_ << 8;
     return value(reg);

@@ -50,6 +50,9 @@ class Iwdg final : public Model {
     if (reg == SR) return chip_.now() < updating_until_ ? reg_(SR) : 0;
     return reg_(reg);
   }
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == SR && chip_.now() < updating_until_ ? updating_until_ : kNever;
+  }
 
   void on_write(uint32_t reg, uint32_t value) override {
     if (reg == SR) return;

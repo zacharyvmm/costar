@@ -162,6 +162,10 @@ uint32_t Watchdog::value(uint32_t reg) const {
   return reg_(reg);
 }
 
+std::optional<Time> Watchdog::steady_until(uint32_t reg) const {
+  return reg == watchdog::CTRL ? std::nullopt : std::optional(kNever);
+}
+
 void Watchdog::on_write(uint32_t reg, uint32_t value) {
   switch (reg) {
     case watchdog::CTRL: {

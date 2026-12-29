@@ -316,6 +316,27 @@ TEST_CASE("stm32 tim: with CNT above ARR it counts to its maximum first, however
   CHECK(count_after(false) == (10'000 - 536) % 100);
 }
 
+TEST_CASE("stm32 tim: two timers may start each other, but not reset each other for ever") {
+  TestBoard board;
+  board.clock({"tim2", "tim3"});
+  const auto join = [&board](uint32_t output, uint32_t mode) {
+    for (const char* timer : {"tim2", "tim3"}) board.write(timer + std::string(".CR2"), output << 4);
+    board.write("tim2.SMCR", 2u << 4 | mode);  // ITR2: TIM3
+    board.write("tim3.SMCR", 1u << 4 | mode);  // ITR1: TIM2
+  };
+  SUBCASE("start") {
+    join(1, 6);  // TRGO: CEN; trigger mode
+    board.write("tim2.CR1", kOn);
+    CHECK((board.read("tim3.CR1") & kOn) != 0);
+    CHECK_FALSE(board.unsupported(""));
+  }
+  SUBCASE("reset") {
+    join(0, 4);  // TRGO: a reset; reset mode
+    board.write("tim2.EGR", 1);
+    CHECK(board.unsupported("in a ring"));
+  }
+}
+
 TEST_CASE("stm32 tim: a slave may start to listen after its master runs") {
   TestBoard board;
   board.clock({"tim2", "tim3"});

@@ -66,6 +66,8 @@ class Rcc : public Model {
 
  protected:
   using Model::Model;
+  // An oscillator is ready by on_time(), in every family.
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
 
   [[noreturn]] void unknown_clock(const Model& part) const;
   // Whether RCC's enable registers let this clock through.

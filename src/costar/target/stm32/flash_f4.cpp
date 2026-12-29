@@ -75,6 +75,9 @@ class FlashF4 final : public Flash {
 
   void on_write(uint32_t reg, uint32_t value) override;
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == SR && chip_.now() < busy_until_ ? busy_until_ : kNever;
+  }
   void on_reset() override;
   bool in_backup_domain(uint32_t reg) const override;
   void on_time() override;

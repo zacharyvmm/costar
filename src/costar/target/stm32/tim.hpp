@@ -71,7 +71,10 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
 
   uint64_t input_rate(const Rcc& rcc) const override;
   uint32_t on_read(uint32_t reg) override;
+  uint32_t shown_count(uint32_t count) const;
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t reg) const override;
+  uint32_t steady_value(uint32_t reg) const override;
   void on_write(uint32_t reg, uint32_t value) override;
   void on_reset() override;
   void on_clock() override;
@@ -95,6 +98,7 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   uint32_t selected_trigger() const;
   Timer* master(uint32_t selected) const;
   bool counts_clock() const;
+  uint64_t counts_since_sync() const;
   void sync();
   void restart_clock();
   bool flags_matches() const;
@@ -187,6 +191,7 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   uint32_t commutated_enables_ = 0;
   std::array<uint32_t, 4> commutated_modes_{};
   std::array<bool, 2> trigger_levels_{};  // of TRGO and TRGO2
+  unsigned nested_ = 0;       // calls of triggered(), one in another
   bool gate_ = false;         // gated mode: the trigger input's level
   uint32_t pins_ = 0;         // levels of the channels' pins
   uint32_t inputs_ = 0;       // levels of TI1 to TI4

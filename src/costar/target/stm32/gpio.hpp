@@ -85,6 +85,7 @@ class Gpio : public Model {
 
   uint32_t on_read(uint32_t reg) override { return value(reg); }
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   void on_write(uint32_t reg, uint32_t value) override;
   void connect() override;
   void on_state(StateIo& io) override;

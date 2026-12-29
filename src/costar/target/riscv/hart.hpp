@@ -11,6 +11,7 @@
 #include "costar/target/board.hpp"
 #include "costar/target/bus.hpp"
 #include "costar/target/core.hpp"
+#include "costar/target/loops.hpp"
 #include "costar/target/peripheral.hpp"
 #include "costar/target/riscv/clic.hpp"
 #include "costar/target/riscv/code_cache.hpp"
@@ -67,6 +68,9 @@ class Hart final : public Core {
   std::span<const Touch> watched() const override { return watched_; }
   bool observe(InstructionObserver* observer) override;
   bool observe_exceptions(ExceptionObserver* observer) override { return exceptions_ = observer, true; }
+
+  void skip_loops(bool on) override;
+  uint64_t skipped() const override { return skipped_; }
 
   std::shared_ptr<const translate::Frontend> translator() const override;
   void use(std::shared_ptr<const translate::Library> library) override;
@@ -131,6 +135,7 @@ class Hart final : public Core {
   const Insn* find_code(uint32_t pc);
   const Insn* decode_here(uint32_t pc);
   const Insn* decode_alone(uint32_t pc);
+  bool closes_waiting_loop(const Insn& insn, uint32_t pc, const uint8_t* memory) const;
   bool executable(uint32_t address);
   CodePage& code_page(uint32_t page, const uint8_t* memory);
   std::optional<uint32_t> forbidden_part(uint32_t address, unsigned width, Access access) const;
@@ -142,6 +147,23 @@ class Hart final : public Core {
   void check_watchpoints(uint32_t address, unsigned width, Watch kind);
   void memory_changed(uint32_t address, uint32_t size);
   void flush_tlbs();
+
+  // ── Loops that wait (loops.cpp) ─────────────────────────────────────
+  struct LoopView;
+  struct Recording;
+  struct EndRecording {
+    void operator()(Recording* recording) const;
+  };
+  bool met_loop(uint32_t at);
+  void met_long_loop(translate::Context& context);  // that translated code was in
+  void go_round();  // skip turns if that's possible, or record one
+  bool turn_allowed(MetLoop& met);
+  uint64_t loop_mode() const;
+  void follow();
+  void recording_failed();
+  void stop_recording();
+  void forget_loops();
+  std::optional<SteadyRegister> steady_csr(uint32_t number) const;
 
   // ── Translated code (hart.cpp) ──────────────────────────────────────
   void allow_nothing_yet();
@@ -258,6 +280,12 @@ class Hart final : public Core {
   std::array<DirectMemory, 2> direct_memory_;        // of user and machine mode
   std::array<std::optional<bool>, 2> code_allowed_;  // likewise: they may execute all translated code
   bool tier_stale_ = true;                           // prepare_tier() has something to do
+  MetLoops met_loops_;
+  MetLoop* waiting_ = nullptr;  // for go_round()
+  std::unique_ptr<Recording, EndRecording> recording_;
+  bool skips_loops_ = true;
+  uint64_t skipped_ = 0;
+  uint64_t code_version_ = 0, protection_version_ = 1;  // count changes
 };
 
 // Adds the RISC-V cores and their peripherals to the catalog.

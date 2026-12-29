@@ -48,6 +48,7 @@ class Model : public Peripheral {
   uint32_t read(uint32_t offset, unsigned width) final;
   void write(uint32_t offset, uint32_t value, unsigned width) final;
   std::optional<uint32_t> peek(uint32_t offset, unsigned width) const final;
+  std::optional<Steady> steady(uint32_t offset, unsigned width) const final;
   void reset() final;
   void before_chip_reset() override { if (!power_on_) before_reset(); }
   void reset_pin_low() override { by_pin_ = true; }
@@ -77,6 +78,8 @@ class Model : public Peripheral {
   virtual bool aliases_read() const { return false; }
   // What on_read() would return, without its side effects.
   virtual uint32_t value(uint32_t reg) const { return reg_(reg); }
+  // Until when on_read() returns the same, for steady().
+  virtual std::optional<Time> steady_until(uint32_t reg) const { return (void)reg, std::nullopt; }
   // The chip or RESETS is about to reset it, or RESETS to let it go: its registers
   // are still what they were.
   virtual void before_reset() {}

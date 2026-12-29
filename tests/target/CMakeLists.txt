@@ -18,6 +18,8 @@ add_executable(costar_target_tests ../main.cpp
   links_test.cpp
   usb_test.cpp
   lookahead_test.cpp
+  loops_test.cpp
+  polls_test.cpp
   i2c_let_go_test.cpp
   nrf_core_test.cpp
   nrf_serial_test.cpp
@@ -74,6 +76,9 @@ foreach(case IN ITEMS "freertos=arm: FreeRTOS keeps*" "instructions=arm: random 
                       "rp2040_snapshots=rp2040: a snapshot at any time*" "rp2040=rp2040:*"
                       "translate_freertos=translate: FreeRTOS*" "translate_arm_random=translate: random Arm*"
                       "translate_arm=translate: *Arm*" "translate=translate:*"
+                      "loops_registers=loops: registers stay*" "loops_registers_small=loops: registers of the small*"
+                      "loops_registers_large=loops: registers of the large*" "loops_debugging=loops: breakpoints*"
+                      "loops=loops:*" "polls=polls:*"
                       "two_boards=two boards:*" "stm32_clocks=stm32* clocks:*" "stm32_flash=stm32* flash:*" "stm32=stm32*")
   string(REGEX MATCH "^([a-z0-9_]+)=(.*)$" matched "${case}")
   add_test(NAME costar_target_tests_${CMAKE_MATCH_1} COMMAND costar_target_tests "-tc=${CMAKE_MATCH_2}" "-tce=${taken}")

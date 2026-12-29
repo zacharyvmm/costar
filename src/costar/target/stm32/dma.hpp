@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +48,8 @@ class DmaController : public Model {
 
  protected:
   using Model::Model;
+  // In every family, only writes and items that move change the registers.
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   void done(Route route) {
     for (const User& u : users_) {
       if (u.route.stream == route.stream && u.route.channel == route.channel) u.user->dma_done();

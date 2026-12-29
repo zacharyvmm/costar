@@ -153,6 +153,13 @@ class Sdio final : public Model {
     return status;
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    if (reg >= FIFO) return std::nullopt;
+    // The second version shows how long the card is busy, for which there may be no deadline.
+    const Time card_ready = v2_ && card_ ? card_->busy_until() : 0;
+    return reg == STA && chip_.now() < card_ready ? card_ready : kNever;
+  }
+
   uint32_t on_read(uint32_t reg) override {
     const uint32_t result = value(reg);
     if (reg >= FIFO && receiving() && !fifo_.empty()) {

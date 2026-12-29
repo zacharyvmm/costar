@@ -351,15 +351,16 @@ uint32_t IoBank::value(uint32_t reg) const {
 }
 
 // Whoever looks for edges in INTR, with no interrupt enabled, gets all from then on.
-uint32_t IoBank::on_read(uint32_t reg) {
+uint32_t IoBank::newly_polled(uint32_t reg) const {
   const uint32_t word = (reg - interrupts()) / 4;
-  if (reg >= interrupts() && word < words_ && pwm_ != nullptr) {
-    const uint32_t polled = polled_ | (0xFFu << 8 * word & mask_);
-    if (polled != polled_) {
-      reconfigures();
-      polled_ = polled;
-      pwm_->watched_pins_changed();
-    }
+  return reg >= interrupts() && word < words_ && pwm_ != nullptr ? 0xFFu << 8 * word & mask_ & ~polled_ : 0;
+}
+
+uint32_t IoBank::on_read(uint32_t reg) {
+  if (const uint32_t polled = newly_polled(reg); polled != 0) {
+    reconfigures();
+    polled_ |= polled;
+    pwm_->watched_pins_changed();
   }
   return value(reg);
 }

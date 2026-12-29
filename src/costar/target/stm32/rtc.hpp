@@ -67,6 +67,7 @@ class Rtc : public Model, public PinListener {
   Rtc(Chip& chip, const PeripheralSpec& spec, Registers shown);
 
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t reg) const override;
   // Reading the time (or sub-seconds) holds all three until the date is read.
   uint32_t on_read(uint32_t reg) override;
   void on_write(uint32_t reg, uint32_t value) override;

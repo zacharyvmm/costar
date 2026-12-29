@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <istream>
+#include <memory>
 #include <stdexcept>
 
 namespace costar::target {
@@ -20,32 +22,58 @@ constexpr size_t kSymbolSize = 16;
 // Bounds-checked little-endian reads from the file.
 class Reader {
  public:
-  Reader(std::span<const uint8_t> bytes, const std::string& name) : bytes_(bytes), name_(name) {}
+  Reader(std::span<const uint8_t> bytes, const std::string& name) : bytes_(bytes.data()), size_(bytes.size()), name_(name) {}
+  // Reads what is asked for: most of a file is debug information, usually.
+  Reader(std::istream& file, uint64_t size, const std::string& name)
+      : bytes_(nullptr), size_(size), name_(name), file_(&file),
+        buffer_(std::make_unique_for_overwrite<uint8_t[]>(size)), blocks_(size / kBlock + 1) {
+    bytes_ = buffer_.get();
+  }
 
   std::span<const uint8_t> range(uint64_t offset, uint64_t size) const {
-    if (offset > bytes_.size() || size > bytes_.size() - offset) fail("is truncated or malformed");
-    return bytes_.subspan(offset, size);
+    if (offset > size_ || size > size_ - offset) fail("is truncated or malformed");
+    if (file_ != nullptr && size != 0) {
+      for (uint64_t block = offset / kBlock; block <= (offset + size - 1) / kBlock; ++block) {
+        if (!blocks_[block]) read(block);
+      }
+    }
+    return {bytes_ + offset, static_cast<size_t>(size)};
   }
-  uint32_t word(uint64_t offset) const {
-    const auto b = range(offset, 4);
-    return b[0] | b[1] << 8 | b[2] << 16 | static_cast<uint32_t>(b[3]) << 24;
+  uint32_t word(uint64_t offset) const { return word_in(range(offset, 4), 0); }
+  static uint32_t word_in(std::span<const uint8_t> b, size_t at) {
+    return b[at] | b[at + 1] << 8 | b[at + 2] << 16 | static_cast<uint32_t>(b[at + 3]) << 24;
   }
   uint16_t half(uint64_t offset) const {
     const auto b = range(offset, 2);
     return static_cast<uint16_t>(b[0] | b[1] << 8);
   }
-  uint8_t byte(uint64_t offset) const { return range(offset, 1)[0]; }
   // The NUL-terminated string at `offset` of `table`.
   static std::string text(std::span<const uint8_t> table, uint32_t offset) {
     if (offset >= table.size()) return {};
     const auto from = table.begin() + offset;
-    return {from, std::find(from, table.end(), uint8_t{0})};
+    const auto* end = static_cast<const uint8_t*>(std::memchr(&*from, 0, table.size() - offset));
+    return {from, end == nullptr ? table.end() : from + (end - &*from)};
   }
   [[noreturn]] void fail(const std::string& why) const { throw std::runtime_error(name_ + ": " + why); }
 
  private:
-  std::span<const uint8_t> bytes_;
+  static constexpr uint64_t kBlock = 16 * 1024;
+
+  void read(uint64_t block) const {
+    const uint64_t from = block * kBlock, size = std::min(kBlock, size_ - from);
+    file_->seekg(static_cast<std::streamoff>(from));
+    if (!file_->read(reinterpret_cast<char*>(buffer_.get() + from), static_cast<std::streamsize>(size))) {
+      fail("can't be read");
+    }
+    blocks_[block] = true;
+  }
+
+  const uint8_t* bytes_;
+  uint64_t size_;
   const std::string& name_;
+  std::istream* file_ = nullptr;
+  std::unique_ptr<uint8_t[]> buffer_;
+  mutable std::vector<bool> blocks_;  // that have been read
 };
 
 bool has_target_header(std::span<const uint8_t> b) {
@@ -73,6 +101,11 @@ void read_segments(const Reader& file, ElfImage& image) {
 void read_symbols(const Reader& file, ElfImage& image) {
   const uint32_t sections = file.word(32);
   const uint16_t size = file.half(46), count = file.half(48);
+  std::vector<uint32_t> code_ends(count);  // by section, 0: it has no code
+  for (uint16_t i = 0; i < count; ++i) {
+    const uint64_t header = uint64_t{sections} + uint64_t{i} * size;
+    if ((file.word(header + 8) & kSectionCode) != 0) code_ends[i] = file.word(header + 12) + file.word(header + 20);
+  }
   for (uint16_t i = 0; i < count; ++i) {
     const uint64_t header = uint64_t{sections} + uint64_t{i} * size;
     if (file.word(header + 4) != kSymbolTable) continue;
@@ -80,26 +113,38 @@ void read_symbols(const Reader& file, ElfImage& image) {
     if (link >= count) file.fail("has a symbol table without strings");
     const uint64_t strings = uint64_t{sections} + uint64_t{link} * size;
     const auto names = file.range(file.word(strings + 16), file.word(strings + 20));
-    for (uint32_t at = 0; at + kSymbolSize <= bytes; at += kSymbolSize) {
-      const uint64_t symbol = uint64_t{from} + at;
-      std::string name = Reader::text(names, file.word(symbol));
+    const uint32_t entries = bytes / kSymbolSize;
+    const auto symbols = file.range(from, uint64_t{entries} * kSymbolSize);
+    image.symbols.reserve(image.symbols.size() + entries);
+    for (uint32_t n = 0; n < entries; ++n) {
+      const auto symbol = symbols.subspan(n * kSymbolSize, kSymbolSize);
+      std::string name = Reader::text(names, Reader::word_in(symbol, 0));
       if (name.empty()) continue;
-      const uint8_t type = file.byte(symbol + 12) & 0xf;
+      const uint8_t type = symbol[12] & 0xf;
       const auto kind = type == 2   ? ElfImage::Symbol::Kind::Function
                         : type == 1 ? ElfImage::Symbol::Kind::Object
                                     : ElfImage::Symbol::Kind::Other;
-      uint32_t address = file.word(symbol + 4);
+      uint32_t address = Reader::word_in(symbol, 4);
       if (kind == ElfImage::Symbol::Kind::Function && image.machine == ElfImage::kArm) address &= ~1u;
-      uint32_t code_end = 0;
-      const uint16_t section = file.half(symbol + 14);
-      if (const bool global = file.byte(symbol + 12) >> 4 != 0; global && section < count) {
-        const uint64_t its = uint64_t{sections} + uint64_t{section} * size;
-        if ((file.word(its + 8) & kSectionCode) != 0) code_end = file.word(its + 12) + file.word(its + 20);
-      }
-      image.symbols.push_back({std::move(name), address, file.word(symbol + 8), kind, 0, code_end});
+      const auto section = static_cast<uint16_t>(symbol[14] | symbol[15] << 8);
+      const bool global = symbol[12] >> 4 != 0;
+      const uint32_t code_end = global && section < count ? code_ends[section] : 0;
+      image.symbols.push_back({std::move(name), address, Reader::word_in(symbol, 8), kind, 0, code_end});
     }
   }
   std::ranges::stable_sort(image.symbols, {}, &ElfImage::Symbol::address);
+}
+
+ElfImage parse(const Reader& file, uint64_t size) {
+  if (size < kHeaderSize || !has_target_header(file.range(0, kHeaderSize))) {
+    file.fail("is not a 32-bit little-endian Arm or RISC-V executable");
+  }
+  ElfImage image;
+  image.machine = file.half(18);
+  image.entry = file.word(24);
+  read_segments(file, image);
+  read_symbols(file, image);
+  return image;
 }
 
 }  // namespace
@@ -135,22 +180,14 @@ bool is_target_elf(const std::filesystem::path& file) {
 ElfImage load_elf(const std::filesystem::path& file) {
   std::error_code error;
   const uintmax_t size = std::filesystem::file_size(file, error);
-  std::vector<uint8_t> bytes(error ? 0 : size);
   std::ifstream in(file, std::ios::binary);
-  const bool read = in && in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-  if (error || !read) throw std::runtime_error(file.string() + ": can't be read");
-  return parse_elf(bytes, file.string());
+  const std::string name = file.string();
+  if (error || !in) throw std::runtime_error(name + ": can't be read");
+  return parse(Reader(in, size, name), size);
 }
 
 ElfImage parse_elf(std::span<const uint8_t> bytes, const std::string& name) {
-  const Reader file(bytes, name);
-  if (!has_target_header(bytes)) file.fail("is not a 32-bit little-endian Arm or RISC-V executable");
-  ElfImage image;
-  image.machine = file.half(18);
-  image.entry = file.word(24);
-  read_segments(file, image);
-  read_symbols(file, image);
-  return image;
+  return parse(Reader(bytes, name), bytes.size());
 }
 
 std::optional<DebugLink> debug_link(std::span<const uint8_t> elf, const std::string& name) {

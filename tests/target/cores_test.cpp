@@ -103,6 +103,39 @@ class Own final : public Peripheral {
   uint32_t accesses = 0;
 };
 
+constexpr uint32_t kStatus = 0x4004'0000;    // registers that loops wait for: see Status::value()
+class Status final : public Peripheral {
+ public:
+  using Peripheral::Peripheral;
+  uint32_t read(uint32_t offset, unsigned) override { return value(offset); }
+  void write(uint32_t offset, uint32_t value, unsigned) override {
+    if (offset == 4) latch_ = value & 3;
+    if (offset == 8) own_[chip_.core_index()] = value & 3;
+  }
+  std::optional<Steady> steady(uint32_t offset, unsigned) const override {
+    const Time phase_ends = (chip_.now() / kPhase + 1) * kPhase;
+    return Steady{value(offset), offset == 0 ? phase_ends : kNever};
+  }
+  bool is_private(uint32_t offset) const override { return offset == 8; }
+  void reset() override {}
+  void state(StateIo& io) override { io(latch_, own_); }
+
+ private:
+  static constexpr Time kPhase = 2500;
+  uint32_t value(uint32_t offset) const {
+    switch (offset) {
+      case 0: return static_cast<uint32_t>(chip_.now() / kPhase % 4);
+      case 4: return latch_;                    // what any core wrote last
+      case 8: return own_[chip_.core_index()];  // what this one did
+      case 12: return chip_.core_index() ^ latch_;
+      default: return 0;
+    }
+  }
+
+  uint32_t latch_ = 0;
+  std::array<uint32_t, 2> own_{};
+};
+
 // Power control whose own registers have no clock while the chip sleeps deeply, and that ends
 // such a sleep by an interrupt, line 9, some time after the first word was written.
 class PowerControl final : public Peripheral {
@@ -158,7 +191,8 @@ struct Pair {
     board.peripherals = {{.type = "probe", .name = "probe", .base = Probe::kBase, .size = 0x400},
                          {.type = "control", .name = "control", .base = kReleases, .size = 0x400},
                          {.type = "flasher", .name = "flasher", .base = kFlashWord, .size = 0x400},
-                         {.type = "own", .name = "own", .base = kRam - 0x400, .size = 0x400}};
+                         {.type = "own", .name = "own", .base = kRam - 0x400, .size = 0x400},
+                         {.type = "status", .name = "status", .base = kStatus, .size = 0x400}};
     if (sleeper) board.peripherals.push_back({.type = "power", .name = "power", .base = PowerControl::kBase, .size = 0x400});
     types = catalog();
     types.peripherals["power"] = [this](Chip& chip, const PeripheralSpec& spec) {
@@ -172,6 +206,7 @@ struct Pair {
       return std::make_unique<Flasher>(chip, spec.name);
     };
     types.peripherals["own"] = [](Chip& chip, const PeripheralSpec& spec) { return std::make_unique<Own>(chip, spec.name); };
+    types.peripherals["status"] = [](Chip& chip, const PeripheralSpec& spec) { return std::make_unique<Status>(chip, spec.name); };
     image.machine = ElfImage::kArm;
     image.segments.push_back({0, bytes_of(vectors[0]), false});
     image.segments.push_back({0x800, bytes_of(vectors[1]), false});
@@ -407,6 +442,56 @@ Code random_program(unsigned seed, unsigned core) {
   return code.poke(kCell + 0x100 + 4 * core, 1).stay();
 }
 
+// Loops that wait for memory, registers and interrupts, for a while at most, and
+// what ends the other core's.
+Code waiting_program(unsigned seed, unsigned core) {
+  std::mt19937 random(seed * 2 + core + 1000);
+  const auto pick = [&](unsigned below) { return static_cast<unsigned>(random() % below); };
+  Code code;
+  if (core == 0) code.poke(kReleases, 1);
+  code.poke(kIser, 1u << 7);
+  code.set(4, kCell).set(5, kRam + 0x5000 + 0x1000 * core).set(6, Probe::kReport).set(7, 1 + pick(5));
+  const size_t loop = code.halfwords.size();
+  for (unsigned n = 0; n < 60; ++n) {
+    // Until the word is `wanted`, or for `turns`.
+    const auto wait = [&](uint32_t address, unsigned wanted, bool exclusively = false) {
+      code.set(2, address).set(1, 1 + pick(600));
+      const size_t top = code.halfwords.size();
+      exclusively ? code.raw({0xE852, 0x0F00}) : code.load(0, 2);
+      code.raw({static_cast<uint16_t>(0x2800 | wanted), 0xD001, 0x3901});  // cmp r0, #; beq out; subs r1, #1
+      const auto turn = static_cast<uint32_t>(code.halfwords.size() - top);
+      code.raw({static_cast<uint16_t>(0xD100 | ((0u - turn - 2) & 0xFF))});  // bne
+      code.store(1, 6);
+    };
+    const uint32_t shared = kCell + 4 * pick(4), own = kRam + 0x5000 + 0x1000 * core;
+    switch (pick(13)) {
+      case 0: wait(shared, pick(4)); break;
+      case 1: wait(kStatus, pick(4)); break;
+      case 2: wait(kStatus + 4, pick(4)); break;
+      case 3: wait(kStatus + 8, pick(4)); break;
+      case 4: wait(kStatus + 12, pick(4)); break;
+      case 5: wait(own, pick(4)); break;                          // the handler counts there
+      case 6: wait(shared, pick(4), /*exclusively=*/true); break;
+      case 7: code.set(2, shared).set(3, pick(4)).store(3, 2); break;
+      case 8: code.set(2, kStatus + 4).set(3, pick(4)).store(3, 2); break;
+      case 9: code.set(2, kStatus + 8).set(3, pick(4)).store(3, 2); break;
+      case 10: code.set(1, 1 + pick(900)).raw({0x3901, 0xD1FD}).store(1, 6); break;  // subs r1, #1; bne
+      case 11: code.set(2, kSignals).set(3, (1 - core) << 8 | 7 << 1 | 1).store(3, 2); break;
+      default: pick(2) == 0 ? code.raw({0xBF40, 0xBF20}) : code.raw({0xBF20}); break;  // sev, wfe; or it sleeps
+    }
+  }
+  code.raw({0x3F01});  // subs r7, #1
+  const auto up = static_cast<uint32_t>(code.halfwords.size() - loop);
+  code.raw({0xD000}).back(up + 1);  // beq over the branch back
+  return code.raw({0xBF30, 0xE7FD});  // wfi; b back to it
+}
+
+// Counts to 3 in the core's own memory, and round again.
+Code waiting_handler(unsigned core) {
+  return Code().set(2, kSignals).set(3, core << 8 | 7 << 1).store(3, 2).set(2, kRam + 0x5000 + 0x1000 * core).load(3, 2)
+      .raw({0x3301, 0xF003, 0x0303}).store(3, 2).give_back();  // adds r3, #1; and r3, r3, #3
+}
+
 // The interrupt from the other core: acknowledge it, and count it in shared memory.
 Code random_handler(unsigned core) {
   return Code().set(2, kSignals).set(3, core << 8 | 7 << 1).store(3, 2).set(2, kCell + 0x20).load(3, 2)
@@ -416,6 +501,7 @@ Code random_handler(unsigned core) {
 struct Outcome {
   std::vector<Probe::Report> reports;
   std::vector<uint8_t> state;
+  uint64_t skipped = 0;
 };
 
 struct How {
@@ -423,21 +509,55 @@ struct How {
   bool translated = false;
   std::string second = "m4";
   uint64_t second_hz = 1'000'000'000;
+  bool waits = false, skips = true;
 };
 
 Outcome run_random(unsigned seed, const How& how) {
   Pair pair(how.quantum, how.second);
   for (const unsigned core : {0u, 1u}) {
-    pair.at(core, 1, random_program(seed, core)).at(core, 16 + 7, random_handler(core));
+    pair.at(core, 1, how.waits ? waiting_program(seed, core) : random_program(seed, core));
+    pair.at(core, 16 + 7, how.waits ? waiting_handler(core) : random_handler(core));
   }
   System& system = pair.start(how.second_hz);
   if (how.translated) system.use(translation_of(system));
+  for (const unsigned core : {0u, 1u}) system.core(core).skip_loops(how.skips);
   pair.run(60'000, how.slice);
   CHECK_MESSAGE(!system.stopped(), system.failure());
-  return {pair.reports(), system.save()};
+  return {pair.reports(), system.save(), system.core(0).skipped() + system.core(1).skipped()};
 }
 
 }  // namespace
+
+TEST_CASE("cores: waiting for each other, they do the same whether loops are skipped or not") {
+  const bool translates = can_translate();
+  std::mt19937 random(11);
+  for (const Time quantum : {Time{1}, Time{100}, Time{1000}}) {
+    uint64_t skipped = 0;
+    for (unsigned seed = 0; seed < 16; ++seed) {
+      How how{.quantum = quantum, .waits = true, .skips = false};
+      if (seed % 3 == 1) how.second = "m7", how.second_hz = 333'000'000;
+      if (seed % 3 == 2) how.second = "m33", how.second_hz = 2'500'000'000;
+      const Outcome every_turn = run_random(seed, how);
+      CHECK(every_turn.reports.size() > 5);
+      CHECK(every_turn.skipped == 0);
+      how.skips = true;
+      for (const Time slice : {Time{0}, Time{0}, Time{17}, Time{1 + random() % 3000}}) {
+        CAPTURE(seed);
+        CAPTURE(quantum);
+        CAPTURE(slice);
+        CAPTURE(how.translated);
+        how.slice = slice;
+        const Outcome fast = run_random(seed, how);
+        REQUIRE(report_difference(every_turn.reports, fast.reports) == "");
+        REQUIRE(difference(every_turn.state, fast.state) == "");
+        skipped += fast.skipped;
+        how.translated = translates && seed < 6 && !how.translated;
+      }
+    }
+    CAPTURE(quantum);
+    CHECK(skipped > 50'000);
+  }
+}
 
 TEST_CASE("cores: random programs do the same in any slices, at any quantum") {
   std::mt19937 random(7);
@@ -475,6 +595,31 @@ TEST_CASE("cores: translated programs do what interpreted ones do") {
         REQUIRE(difference(interpreted.state, translated.state) == "");
       }
     }
+  }
+}
+
+// The library of translated code is ready at some time or other, and until then
+// a core runs a piece at a time.
+TEST_CASE("cores: what is left when the firmware ends doesn't depend on whether translation goes on") {
+  if (!can_translate()) return;
+  const auto left = [](Time ends, bool translates) {
+    Pair pair(/*quantum=*/50'000);
+    Code first = Code().poke(kReleases, 1).set(3, static_cast<uint32_t>(ends));
+    first.raw({0x3B01, 0xD1FD});  // subs r3, #1; bne
+    pair.at(0, 1, first.set(1, 0x20026).raw({0x2018, 0xBEAB}).stay());  // SYS_EXIT
+    pair.at(1, 1, Code().set(1, kRam).raw({0x3001, 0x6008, 0xE7FC}));  // adds r0, #1; str r0, [r1]; b
+    System& system = pair.start();
+    system.core().skip_loops(false);
+    if (translates) system.use(translation_of(system, translate::Mode::Auto));
+    pair.run(1'000'000);
+    CHECK(system.stopped());
+    return std::pair(pair.word(kRam), system.core(1).cycles());
+  };
+  for (Time ends = 100; ends < 30'000; ends += 1'777) {
+    CAPTURE(ends);
+    const auto expected = left(ends, false);
+    CHECK(expected.first > 1'000);
+    CHECK(left(ends, true) == expected);
   }
 }
 
@@ -1810,6 +1955,78 @@ TEST_CASE("cores: a snapshot in the middle of the second core's circle knows how
       CHECK(said == all.said);
     }
   }
+}
+
+TEST_CASE("cores: hooks, breakpoints and watchpoints see every turn of a loop on either core, also from a snapshot in it") {
+  struct Seen {
+    std::vector<std::string> said;
+    std::vector<uint8_t> state;
+    uint64_t skipped = 0;
+  };
+  // Two cores that wait, until `middle` with nobody looking; then all look at the very
+  // loops that the cores are in, and a snapshot goes on in a machine that knows others.
+  const auto look = [](unsigned seed, Time quantum, bool skips, bool translated) {
+    Pair pairs[] = {Pair(quantum), Pair(quantum)};
+    for (Pair& pair : pairs) {
+      for (const unsigned core : {0u, 1u}) pair.at(core, 1, waiting_program(seed, core)).at(core, 16 + 7, waiting_handler(core));
+      System& system = pair.start();
+      if (translated) system.use(translation_of(system));
+      for (const unsigned core : {0u, 1u}) system.core(core).skip_loops(skips);
+    }
+    Pair &pair = pairs[0], &later = pairs[1];
+    const Time middle = 3000 + 1234 * (seed % 7);
+    pair.run(middle);
+    later.run(middle + 5000);
+    const uint32_t places[] = {pair.system->core(0).pc(), pair.system->core(1).pc()};
+    const unsigned hooked = seed % 2;
+    const auto place = [](uint32_t address) { return std::vector<std::string>{std::format("0x{:x}", address)}; };
+    std::vector<Hook> hooks = {{.on = Hook::On::Address, .what = place(places[hooked]), .name = "here", .after = seed % 3}};
+    if (seed % 3 == 0) hooks.push_back({.on = Hook::On::Watch, .what = place(kCell), .name = "word", .size = 4});
+    Told before(pair, hooks), after(later, {}, /*attached=*/false);
+
+    Seen seen;
+    const auto stops = [&seen](Pair& pair, Time end, int most) {
+      while (most-- > 0 && pair.system->run(end) == System::Stop::Breakpoint) {
+        const size_t core = pair.system->present_core();
+        seen.said.push_back(std::format("{} {} {:x}", core, pair.system->core(core).cycles(), pair.system->core(core).pc()));
+      }
+    };
+    pair.system->set_breakpoint(places[1 - hooked], true);
+    stops(pair, middle + 2000, 1 + static_cast<int>(seed % 5));
+    go_on(after, state_of(before.hooks), pair.system->save());
+    later.system->set_breakpoint(places[1 - hooked], true);
+    stops(later, middle + 4000, 100'000);
+    later.system->set_breakpoint(places[1 - hooked], false);
+    after.hooks.remove("here");
+    after.hooks.remove("word");
+    stops(later, middle + 30'000, 1);
+
+    for (const Told* const told : {&before, &after}) seen.said.insert(seen.said.end(), told->said.begin(), told->said.end());
+    seen.state = later.system->save();
+    seen.skipped = later.system->core(0).skipped() + later.system->core(1).skipped();
+    return seen;
+  };
+  const bool translates = can_translate();
+  uint64_t skipped = 0, said = 0;
+  for (const Time quantum : {Time{1}, Time{100}, Time{1000}}) {
+    for (unsigned seed = 0; seed < 14; ++seed) {
+      CAPTURE(quantum);
+      CAPTURE(seed);
+      const Seen every_turn = look(seed, quantum, false, false);
+      CHECK(every_turn.skipped == 0);
+      said += every_turn.said.size();
+      for (const bool translated : {false, true}) {
+        if (translated && !(translates && seed < 3)) continue;
+        CAPTURE(translated);
+        const Seen fast = look(seed, quantum, true, translated);
+        REQUIRE(fast.said == every_turn.said);
+        REQUIRE(difference(every_turn.state, fast.state) == "");
+        skipped += fast.skipped;
+      }
+    }
+  }
+  CHECK(said > 5'000);
+  CHECK(skipped > 50'000);
 }
 
 TEST_CASE("cores: hooks change though a core was put in reset where a debugger had stopped it") {

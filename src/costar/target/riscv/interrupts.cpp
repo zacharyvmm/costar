@@ -1,6 +1,7 @@
 // The CLINT and PLIC, for one hart.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <format>
 
 #include "costar/target/riscv/interrupts.hpp"
@@ -25,6 +26,7 @@ class Clint final : public WordPeripheral, public Timer {
   }
 
   uint64_t time() const override { return ticks_at(chip_.now(), hz_) + ahead_; }
+  Time next_tick() const override { return time_of_tick(ticks_at(chip_.now(), hz_) + 1, hz_); }
 
   void reset() override {
     software_ = false;
@@ -48,6 +50,12 @@ class Clint final : public WordPeripheral, public Timer {
       case kMtime + 4: return static_cast<uint32_t>(time() >> 32);
       default: return std::nullopt;
     }
+  }
+
+  std::optional<Time> steady_until(uint32_t offset) const override {
+    if (offset != kMtime && offset != kMtime + 4) return kNever;
+    const uint64_t to_carry = (uint64_t{1} << 32) - static_cast<uint32_t>(time());
+    return offset == kMtime ? next_tick() : time_of_tick(ticks_at(chip_.now(), hz_) + to_carry, hz_);
   }
 
   void write_word(uint32_t offset, uint32_t value) override {

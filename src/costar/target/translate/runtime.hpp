@@ -19,6 +19,9 @@ struct Exit {
 inline constexpr uint64_t kTrapped = uint64_t{1} << 32;
 // The core has to look for interrupts and requests before going on.
 inline constexpr uint64_t kLeave = uint64_t{1} << 33;
+// The address begins a loop that only waits, and has done so for a while: the
+// core may know a shorter way (loops.hpp).
+inline constexpr uint64_t kWaits = uint64_t{1} << 34;
 
 // Runs from `pc`, one of the function's entries, with `left` cycles to go.
 // Registers are in Context::state, except while it runs.  A function returns
@@ -59,6 +62,11 @@ struct Context {
   static constexpr uint32_t kKnown = 512;
   Known known[kKnown];
 
+  // By where a loop that waits begins: after how many turns it says so.
+  static constexpr uint32_t kLoops = 64, kFirstPatience = 128;
+  uint32_t patience[kLoops];
+  uint32_t& patience_at(uint32_t address) { return patience[address / 2 % kLoops]; }
+
   // ── The core ────────────────────────────────────────────────────────
   // `pc` is the instruction doing it, and `left` the cycles left before it.
   void* core;
@@ -70,6 +78,12 @@ struct Context {
   // Executes one instruction, with the registers in `state`.
   Exit (*execute)(Context&, uint32_t pc, uint64_t left);
   void (*raise)(Context&, uint32_t cause, uint32_t value);
+  // Of the Arm cores: the registers that mask interrupts and those that tell
+  // the mode, by MRS's number; and whether a store-exclusive will succeed.
+  uint32_t (*read_special)(Context&, uint32_t number);
+  Outcome (*write_mask)(Context&, uint32_t number, uint32_t value, uint32_t pc, uint64_t left);
+  uint32_t* exclusive;
+  bool other_cores;  // may spoil that: the core has to do it
   // The number of the function with this entry, 0 if there is none.
   uint32_t (*find)(Context&, uint32_t address);
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -110,6 +111,27 @@ std::vector<Function> find_functions(const ElfImage& firmware) {
     functions.push_back(std::move(function));
   }
   return functions;
+}
+
+// Leaves those that nearly all of the time went into, or as many as there is room for.
+void keep_hottest(std::vector<Function>& functions, const std::vector<uint32_t>& seen_at, uint32_t most_bytes) {
+  std::map<uint32_t, size_t> times;  // by address
+  size_t all = 0;
+  for (const uint32_t pc : seen_at) {
+    const auto after = std::ranges::upper_bound(functions, pc, {}, &Function::address);
+    if (after == functions.begin() || pc >= std::prev(after)->limit) continue;
+    ++times[std::prev(after)->address];
+    ++all;
+  }
+  std::ranges::stable_sort(functions, std::ranges::greater{}, [&](const Function& f) { return times[f.address]; });
+  size_t kept = 0, covered = 0;
+  for (uint32_t bytes = 0; kept < functions.size() && covered < all - all / 50; ++kept) {
+    bytes += functions[kept].limit - functions[kept].address;
+    if (bytes > most_bytes && kept != 0) break;
+    covered += times[functions[kept].address];
+  }
+  functions.erase(functions.begin() + static_cast<std::ptrdiff_t>(kept), functions.end());
+  std::ranges::sort(functions, {}, &Function::address);
 }
 
 // Every address of code that the firmware's data mentions: jump tables are
@@ -229,6 +251,11 @@ class BlockFinder {
       block.successors = last.targets;
     }
     if (last.flow == Flow::Jump && inside(last.target)) block.successors.push_back(last.target);
+    constexpr uint32_t kLongestWait = 64;  // bytes
+    if (last.flow == Flow::Jump && last.conditional && last.target < last.address && inside(last.target) &&
+        last.address - last.target <= kLongestWait) {
+      last.waits = frontend_.may_wait(last.target, last.address, code_at(firmware_, last.target));
+    }
     const uint32_t next = block.end();
     if (goes_on(last) && decoded_.contains(next)) {
       if (resumes(last)) block.resumes = next;
@@ -537,6 +564,9 @@ class Writer {
         add("  std::remove_cvref_t<decltype(s.{})> saved_{}_{};\n", frontend_.register_name(number), group, number);
       });
     }
+    for (const auto& [address, block] : function.blocks) {
+      if (block.instructions.back().waits) add("  uint32_t turns_{:x} = 0;\n", block.instructions.back().address);
+    }
     // Most often it is called.
     add("  if (pc == {:#x}) [[likely]] {{ {}goto L_{:x}; }}\n", function.address,
         moves("L", function.blocks.at(function.address).needed), function.address);
@@ -727,7 +757,13 @@ class Writer {
     if (opened) add("  {}{{\n", last.conditional ? "if (taken(how)) " : "");
     switch (last.flow) {
       case Flow::Next: break;
-      case Flow::Jump: add("  {}\n", go_to(last.target, changed, places)); break;
+      case Flow::Jump:
+        if (last.waits) {
+          add("  if (++turns_{:x} > c.patience_at({:#x})) [[unlikely]] {}\n", last.address, last.target,
+              exit(std::format("{:#x} | kWaits", last.target), "left", changed, places));
+        }
+        add("  {}\n", go_to(last.target, changed, places));
+        break;
       case Flow::Return: add("  {}return {{next_pc(s), left}};\n", saves(changed, places)); break;
       case Flow::Interpret: add("  {}\n", exit(std::format("{:#x}", last.address), "left", changed, places)); break;
       case Flow::JumpRegister:
@@ -804,6 +840,7 @@ std::string library_table(const std::vector<Function>& functions, const std::str
 
 Source translate(const ElfImage& firmware, const Frontend& frontend, const std::string& key, const SourceOptions& options) {
   std::vector<Function> functions = find_functions(firmware);
+  if (!options.seen_at.empty()) keep_hottest(functions, options.seen_at, options.most_bytes);
   const std::vector<uint32_t> mentioned = mentioned_addresses(firmware, frontend);
   BlockFinder blocks(firmware, frontend, mentioned);
   std::map<uint32_t, uint32_t> numbers;

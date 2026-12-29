@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <format>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -20,8 +21,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Interpreting takes a second for some of these, and compiling a few.
-constexpr uint64_t kWorthTranslating = 100'000'000;
+// Interpreting takes a second for some hundred millions of instructions,
+// compiling the hottest functions about as long, and everything a lot longer.
+constexpr uint64_t kWorthBeginning = 20'000'000, kWorthTranslating = 100'000'000;
+constexpr uint32_t kHottestBytes = 8'000;
 
 // All that the generated code depends on.
 std::string digest_of(const ElfImage& firmware, const Frontend& frontend) {
@@ -84,7 +87,8 @@ std::shared_ptr<Translation> Translation::of(const ElfImage& firmware, std::stri
 }
 
 Translation::Translation(const ElfImage& firmware, std::string_view name, std::shared_ptr<const Frontend> frontend)
-    : name_(name), frontend_(std::move(frontend)), firmware_(firmware), source_digest_(digest_of(firmware_, *frontend_)) {}
+    : name_(name), frontend_(std::move(frontend)), firmware_(firmware),
+      source_digest_(digest_of(firmware_, *frontend_)), hottest_digest_(Digest().add(source_digest_).add("hottest").hex()) {}
 
 Translation::~Translation() {
   stop_ = true;
@@ -94,29 +98,45 @@ Translation::~Translation() {
 // ── For the machines ──────────────────────────────────────────────────
 
 std::shared_ptr<const Library> Translation::poll(uint64_t instructions) {
+  const uint64_t executed = executed_.fetch_add(instructions) + instructions;
+  const unsigned half = std::max(1u, os::usable_processors() / 2);  // the rest is for simulating
   const State state = state_;
-  if (state == State::Failed || state == State::Working) return nullptr;
-  if (state == State::NotStarted) {
-    if (interpreted_.fetch_add(instructions) + instructions < kWorthTranslating) return nullptr;
-    // Half of the host is for simulating.
-    const std::lock_guard lock(mutex_);
-    if (state_ != State::NotStarted) return nullptr;
-    state_ = State::Working;
-    worker_ = std::thread([this] { work(std::max(1u, os::usable_processors() / 2)); });
-    return nullptr;
-  }
+  const bool begins = state == State::NotStarted && executed >= kWorthBeginning;
+  const bool goes_on = state == State::Partly && executed >= kWorthTranslating;
+  if (begins || goes_on) start(state, half);
+  if (made_ == 0) return nullptr;
   const std::lock_guard lock(mutex_);
   return library_;
 }
 
+void Translation::sample(uint32_t address) {
+  const std::lock_guard lock(mutex_);
+  seen_at_.push_back(address);
+}
+
+// Goes on from the state `from`, unless somebody else has.
+void Translation::start(State from, unsigned jobs) {
+  const std::lock_guard lock(mutex_);
+  if (state_ != from) return;
+  if (worker_.joinable()) worker_.join();  // it has ended
+  const bool begins = from == State::NotStarted && !seen_at_.empty();
+  state_ = begins ? State::Beginning : State::Working;
+  worker_ = std::thread([this, begins, jobs] { work(begins ? State::Partly : State::Ready, jobs); });
+}
+
 void Translation::finish() {
-  std::unique_lock lock(mutex_);
-  if (state_ == State::NotStarted) {
-    state_ = State::Working;
-    worker_ = std::thread([this] { work(os::usable_processors()); });
+  while (pending()) {
+    const State state = state_;
+    if (state == State::Beginning || state == State::Working) {
+      state_.wait(state);
+    } else {
+      {
+        const std::lock_guard lock(mutex_);
+        seen_at_.clear();  // everything at once
+      }
+      start(state, os::usable_processors());
+    }
   }
-  lock.unlock();
-  while (state_ == State::Working) state_.wait(State::Working);
 }
 
 std::string Translation::failure() const {
@@ -129,7 +149,9 @@ std::string Translation::failure() const {
 void Translation::look_in_cache() {
   try {
     const std::optional<Compiler> compiler = Compiler::find();
-    if (load({source_digest_, compiler ? compiler->digest() : ""})) state_ = State::Ready;
+    const std::string compiler_digest = compiler ? compiler->digest() : "";
+    if (load({source_digest_, compiler_digest})) state_ = State::Ready;
+    else if (load({hottest_digest_, compiler_digest})) state_ = State::Partly;
   } catch (const std::exception&) {
     // Said by make(), if it comes to that.
   }
@@ -139,29 +161,38 @@ bool Translation::load(const CacheKey& key) {
   std::shared_ptr<void> loaded = Cache().load(key);
   if (loaded == nullptr) return false;
   const auto* table = static_cast<const LibraryTable*>(os::library_symbol(loaded.get(), "costar_translation"));
-  if (table == nullptr || table->key != source_digest_) return false;
+  if (table == nullptr || table->key != key.source) return false;
   auto library = std::make_shared<Library>();
   library->table = table;
   library->loaded = std::move(loaded);
   std::ranges::copy_if(firmware_.segments, std::back_inserter(library->code), &ElfImage::Segment::executable);
   const std::lock_guard lock(mutex_);
   library_ = std::move(library);
+  ++made_;
   return true;
 }
 
-void Translation::work(unsigned jobs) {
-  State end = State::Failed;
+void Translation::work(State end, unsigned jobs) {
   try {
-    make(jobs);
-    end = State::Ready;
+    if (end == State::Partly) {
+      std::vector<uint32_t> seen_at;
+      {
+        const std::lock_guard lock(mutex_);
+        seen_at = seen_at_;
+      }
+      make(hottest_digest_, {.instructions_per_file = 500, .seen_at = std::move(seen_at), .most_bytes = kHottestBytes}, jobs);
+    } else {
+      make(source_digest_, {}, jobs);
+    }
   } catch (const std::exception& error) {
     if (!stop_) fail(error.what());
+    end = State::Failed;
   }
   state_ = end;
   state_.notify_all();
 }
 
-void Translation::make(unsigned jobs) {
+void Translation::make(const std::string& digest, const SourceOptions& options, unsigned jobs) {
   const auto is_function = [](const ElfImage::Symbol& symbol) { return symbol.kind == ElfImage::Symbol::Kind::Function; };
   if (std::ranges::none_of(firmware_.symbols, is_function)) {
     throw std::runtime_error("it has no symbols, which say where its functions are (it was stripped)");
@@ -169,7 +200,7 @@ void Translation::make(unsigned jobs) {
   const std::optional<Compiler> compiler = Compiler::find();
   if (!compiler) throw std::runtime_error("there is no C++ compiler (install one, or set COSTAR_CXX)");
   const Cache cache;
-  const CacheKey key{source_digest_, compiler->digest()};
+  const CacheKey key{digest, compiler->digest()};
 
   // Another process may be at it.
   std::optional<host::FileLock> lock;
@@ -179,8 +210,11 @@ void Translation::make(unsigned jobs) {
   }
   if (load(key)) return;
 
-  const Source source = translate(firmware_, *frontend_, source_digest_);
-  if (source.files.empty()) throw std::runtime_error("none of its functions is where it runs");
+  const Source source = translate(firmware_, *frontend_, digest, options);
+  if (source.files.empty()) {
+    if (!options.seen_at.empty()) return;  // it was in others: perhaps not for long
+    throw std::runtime_error("none of its functions is where it runs");
+  }
   const fs::path directory = cache.work(key);
   if (!host::make_private_directory(directory)) throw std::runtime_error("cannot write to " + directory.string());
   const std::optional<fs::path> library = compiler->compile(source.files, directory, jobs, stop_);

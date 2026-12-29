@@ -18,6 +18,7 @@ class System::PartChip final : public Chip {
       : system_(system), owner_(owner), irq_cores_(std::move(irq_cores)) {}
 
   Time now() const override { return system_.now(); }
+  uint64_t cycles_until(Time at) const override { return system_.cycles_until(at); }
   void set_irq(unsigned line, bool level) override {
     for (const unsigned core : irq_cores_) system_.set_irq_of(core, line, level);
   }
@@ -34,6 +35,7 @@ class System::PartChip final : public Chip {
     return system_.memory_for(owner_, address, size, write);
   }
   Time undisturbed_until() const override { return system_.undisturbed_until(); }
+  void work_beside(const Waiter& waiter) override { system_.work_beside(waiter); }
   std::optional<Time> program(uint32_t address, std::span<const uint8_t> bytes) override {
     return system_.program_for(owner_, address, bytes);
   }

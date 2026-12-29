@@ -5,6 +5,7 @@
 
 #include "arm/thumb.hpp"
 #include "costar/target/arm/stellaris.hpp"
+#include "translate.hpp"
 
 using namespace costar;
 using namespace costar::target;
@@ -418,6 +419,158 @@ TEST_CASE("arm: memory shared with DMA through the Cortex-M7's data cache is che
   CHECK(problem(with(region(0x0B).then(send))).find("DMA reads") != std::string::npos);
 }
 
+namespace {
+
+// Programs that use memory first, then change what the data cache holds of it, and
+// then share it with DMA; and what has to be said of each.
+struct LateCache {
+  std::string name;
+  Code code;
+  std::string said;  // "": nothing
+};
+
+// Each calls functions of CheckedMachine, so often that translated code is used: before and
+// after the change.
+constexpr uint32_t kBuffer = 0x2000'1000, kTouch = 0x1400, kSend = 0x1800, kReceive = 0x1C00;
+constexpr uint32_t kConstantInRam = 0x2000'2000;
+
+Code call(uint32_t function, unsigned times = 1) {
+  Code code;
+  for (unsigned n = 0; n < times; ++n) code.set(3, function | 1).raw({0x4798});  // BLX r3
+  return code;
+}
+
+Code in_order(std::initializer_list<Code> parts) {
+  Code code;
+  for (const Code& part : parts) code.then(part);
+  return code.stay();
+}
+
+std::vector<LateCache> late_caches() {
+  constexpr uint32_t kMpuControl = 0xE000'ED94, kCacr = 0xE000'EF9C;
+  const Code cache_on = Code().poke(kCcr, 0x5'0200), cache_off = Code().poke(kCcr, 0x4'0200);
+  const Code mpu_on = Code().poke(kMpuControl, 5), mpu_off = Code().poke(kMpuControl, 0);
+  // 0x20001000, 256 bytes, all access; the default memory map for the rest.
+  const auto region = [&](uint32_t attributes) {
+    return Code().poke(0xE000'ED9C, kBuffer | 0x10).poke(0xE000'EDA0, 0x0300'000F | attributes << 16).then(mpu_on);
+  };
+  const Code written_back = region(0x0B), shared = region(0x0F);
+  const Code touch = call(kTouch, 12), send = call(kSend), receive = call(kReceive);
+  const std::string sent = "DMA reads 0x20001004", received = "the core reads 0x20001004";
+  return {
+      {"write, cache on", in_order({touch, cache_on, touch, send}), sent},
+      {"read, cache on", in_order({touch, cache_on, touch, receive}), received},
+      {"MPU, cache on", in_order({written_back, touch, cache_on, touch, send}), sent},
+      {"MPU, cache on, MPU off and on", in_order({written_back, touch, cache_on, mpu_off, mpu_on, touch, send}), sent},
+      {"MPU on, cache on, MPU off", in_order({touch, written_back, cache_on, mpu_off, touch, send}), sent},
+      {"cache on, off and on", in_order({cache_on, cache_off, touch, cache_on, touch, send}), sent},
+      {"shared, then cached by CACR.SIWT", in_order({shared, cache_on, touch, Code().poke(kCacr, 1), touch, receive}), received},
+      {"cache on, off", in_order({cache_on, touch, cache_off, touch, send}), ""},
+      {"a constant in the line of a buffer",
+       in_order({cache_on, touch, call(kConstantInRam), Code().poke(Probe::kDmaWrite, kConstantInRam + 12)
+                                                            .set(2, kConstantInRam).load(3, 2, 12)}),
+       "the core reads 0x2000200c"},
+  };
+}
+
+// All of them in one image, which is translated at once.
+struct LateCacheBoard {
+  LateCacheBoard() : programs(late_caches()), machine("m7") {
+    machine.board().core.params["cache_check"] = true;
+    for (MemorySpec& memory : machine.board().memories) memory.size = 64 * 1024;  // snapshots are taken often
+    // The buffer's page is written and read, but not the bytes that DMA uses.
+    REQUIRE(machine.at(100, Code().poke(kBuffer + 0x80, 1).set(2, kBuffer).load(3, 2, 0x40).give_back()) == kTouch);
+    REQUIRE(machine.at(101, Code().poke(kBuffer + 4, 7).poke(Probe::kDmaRead, kBuffer + 4).give_back()) == kSend);
+    const Code look = Code().set(2, kBuffer).load(3, 2, 4);
+    REQUIRE(machine.at(102, Code(look).poke(Probe::kDmaWrite, kBuffer + 4).then(look).give_back()) == kReceive);
+    Functions functions = {kTouch, kSend, kReceive, kConstantInRam};
+    for (unsigned n = 0; n < programs.size(); ++n) functions.push_back(machine.at(200 + n, programs[n].code));
+    entries.assign(functions.begin() + 4, functions.end());
+    image = machine.image();
+    // LDR r2, [pc, #4]; BX lr; two NOPs; the constant, and in its line a buffer.
+    image.segments.push_back(
+        {kConstantInRam, {0x01, 0x4A, 0x70, 0x47, 0x00, 0xBF, 0x00, 0xBF, 0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0}, true});
+    image = with_functions(std::move(image), functions);
+  }
+
+  std::vector<LateCache> programs;
+  Machine machine;
+  ElfImage image;
+  Functions entries;  // of the programs
+};
+
+struct LateCacheRun {
+  LateCacheRun(LateCacheBoard& board, size_t program)
+      : system(board.machine.board(), board.image, console, 0, board.machine.types()) {
+    system.core().write_register(15, board.entries[program]);
+  }
+  bool ends_like(LateCacheRun& other) {
+    return console.problem == other.console.problem && system.save() == other.system.save();
+  }
+  Console console;
+  System system;
+};
+
+constexpr Time kLateCacheEnd = 500, kLateCacheStep = 7;
+
+}  // namespace
+
+TEST_CASE("arm: the data cache's check sees memory that was used before the cache was turned on") {
+  LateCacheBoard board;
+  for (size_t n = 0; n < board.programs.size(); ++n) {
+    CAPTURE(board.programs[n].name);
+    LateCacheRun whole(board, n);
+    whole.system.run(kLateCacheEnd);
+    const std::string expected = board.programs[n].said, said = whole.console.problem;
+    CAPTURE(said);
+    CHECK((expected.empty() ? said.empty() : said.find(expected) != std::string::npos));
+    CHECK(whole.system.core().pc() == board.entries[n] + 2 * (board.programs[n].code.halfwords.size() - 1));  // its end
+
+    LateCacheRun sliced(board, n);
+    while (sliced.system.now() < kLateCacheEnd) sliced.system.run(sliced.system.now() + 1);
+    CHECK(sliced.ends_like(whole));
+
+    // A snapshot changes nothing, for the machine that goes on or for another.
+    std::vector<Time> different;
+    for (Time at = 1; at < kLateCacheEnd; at += kLateCacheStep) {
+      LateCacheRun first(board, n), second(board, n);
+      first.system.run(at);
+      second.console.problem = first.console.problem;
+      second.system.restore(first.system.save());
+      first.system.run(kLateCacheEnd), second.system.run(kLateCacheEnd);
+      if (!first.ends_like(whole) || !second.ends_like(whole)) different.push_back(at);
+    }
+    CHECK(different == std::vector<Time>{});
+  }
+}
+
+TEST_CASE("translate: Arm code gets the same warnings of the data cache whenever it is translated") {
+  if (!can_translate()) return;
+  LateCacheBoard board;
+  System first(board.machine.board(), board.image, board.machine.console, 0, board.machine.types());
+  const auto translation = translation_of(first);
+  REQUIRE(translation->failure() == "");
+  const auto library = translation->poll(0);
+  REQUIRE(library != nullptr);
+  for (size_t n = 0; n < board.programs.size(); ++n) {
+    CAPTURE(board.programs[n].name);
+    LateCacheRun interpreted(board, n);
+    interpreted.system.run(kLateCacheEnd);
+    const std::string expected = board.programs[n].said, said = interpreted.console.problem;
+    CHECK((expected.empty() ? said.empty() : said.find(expected) != std::string::npos));
+    // It may be ready at any time.
+    std::vector<Time> different;
+    for (Time at = 0; at < kLateCacheEnd; at += kLateCacheStep) {
+      LateCacheRun translated(board, n);
+      if (at != 0) translated.system.run(at);
+      translated.system.core().use(library);
+      translated.system.run(kLateCacheEnd);
+      if (!translated.ends_like(interpreted)) different.push_back(at);
+    }
+    CHECK(different == std::vector<Time>{});
+  }
+}
+
 // ── What isn't modelled is refused ────────────────────────────────────
 
 TEST_CASE("arm: what can't be done stops the machine and says so") {
@@ -599,6 +752,70 @@ TEST_CASE("arm: an instruction across two pages follows a change of its second h
   system.bus().load(at + 2, std::vector<uint8_t>{0x22});
   m.run(200);
   CHECK(system.core().read_register(0) == 0x22);
+}
+
+TEST_CASE("arm: what the MPU allows follows its registers, to settings seen before and new ones") {
+  constexpr uint32_t kPages = Machine::kRam + 0x8000, kPage = 0x1000, kRbar = 0xE000'ED9C, kMmfar = 0xE000'ED34;
+  for (const uint32_t pages : {2, 3, 40}) {  // fewer than a core remembers, and more
+    for (const Time slice : {0, 1, 7}) {
+      CAPTURE(pages);
+      CAPTURE(slice);
+      Machine m("m4");
+      // Each turn takes one page away, then reads that and the next, which the turn before had taken or read.
+      m.at(1, Code().poke(kShcsr, 1 << 16).poke(kRbar + 4, 11 << 1 | 1).poke(kRbar - 8, 5)
+                  .set(1, kPage).set(2, kPages + pages * kPage).set(4, kRbar).set(5, kPages).set(6, kPages).set(7, 200)
+                  .raw({0x1873}).store(6, 4).load(0, 6).load(0, 3)           // r3 = r6 + r1
+                  .raw({0x001E, 0x4293, 0xD100, 0x002E, 0x3F01, 0xD1F5})     // r6 = r3 == r2 ? r5 : r3; until --r7 is 0
+                  .stay());
+      m.at(4, Code().raw({0x9806, 0x3002, 0x9006})  // go on after the load
+                  .set(1, kMmfar).load(0, 1).set(1, Probe::kReport).store(0, 1).give_back());
+      m.start();
+      m.run(10'000, slice);
+      Values expected;
+      for (uint32_t turn = 0; turn < 200; ++turn) expected.push_back(kPages + turn % pages * kPage);
+      CHECK(m.values() == expected);
+    }
+  }
+}
+
+TEST_CASE("arm: a block may cross pages, and faults where the MPU forbids the second") {
+  constexpr uint32_t kSecond = Machine::kRam + 0x8400, kRbar = 0xE000'ED9C, kMmfar = 0xE000'ED34;
+  constexpr uint16_t kStoreFour = 0xC50F, kLoadFour = 0xCD0F;  // STMIA/LDMIA r5!, {r0-r3}
+  for (uint32_t before = 0; before <= 4; ++before) {  // words in the first page
+    CAPTURE(before);
+    const uint32_t base = kSecond - 4 * before;
+    Machine m("m4");
+    Code code;
+    Values expected;
+    const auto registers = [&](uint32_t from) {
+      for (uint32_t r = 0; r < 4; ++r) code.set(r, from + r);
+      code.set(5, base);
+    };
+    const auto round = [&](uint32_t from) {
+      registers(from);
+      code.raw({kStoreFour});
+      registers(0);
+      code.raw({kLoadFour}).set(6, Probe::kReport);
+      for (uint32_t r = 0; r < 4; ++r) code.store(r, 6);
+      code.store(5, 6);
+      expected.insert(expected.end(), {from, from + 1, from + 2, from + 3, base + 16});
+    };
+    round(10);  // through the bus at first, then directly
+    round(20);
+    code.poke(kShcsr, 1 << 16).poke(kRbar, kSecond).poke(kRbar + 4, 9 << 1 | 1).poke(kRbar - 8, 5);
+    for (const uint16_t access : {kLoadFour, kLoadFour, kStoreFour, kStoreFour}) {
+      registers(30);
+      code.raw({access}).set(6, Probe::kReport).store(5, 6);
+      if (before < 4) expected.push_back(kSecond);  // from the handler
+      expected.push_back(before < 4 ? base : base + 16);
+    }
+    m.at(1, code.stay());
+    m.at(4, Code().raw({0x9806, 0x3002, 0x9006})  // go on after the access
+                .set(1, kMmfar).load(0, 1).set(1, Probe::kReport).store(0, 1).give_back());
+    m.start();
+    m.run(10'000);
+    CHECK(m.values() == expected);
+  }
 }
 
 // ── Snapshots ─────────────────────────────────────────────────────────

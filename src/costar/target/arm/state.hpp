@@ -24,6 +24,15 @@ struct State {
   uint32_t s[32];  // D<n> is s[2n] (low word) and s[2n + 1]
 };
 
+// What MRS and MSR call the special registers (SYSm).
+namespace special {
+enum Special : uint32_t {
+  kIpsr = 5, kMsp = 8, kPsp = 9, kMspLimit = 10, kPspLimit = 11,
+  kPrimask = 16, kBasepri = 17, kBasepriMax = 18, kFaultmask = 19, kControl = 20,
+  kNonSecure = 0x80, kSpNonSecure = 0x98,
+};
+}  // namespace special
+
 inline uint64_t read_d(const State& s, unsigned n) { return uint64_t{s.s[2 * n + 1]} << 32 | s.s[2 * n]; }
 inline void write_d(State& s, unsigned n, uint64_t value) {
   s.s[2 * n] = static_cast<uint32_t>(value);

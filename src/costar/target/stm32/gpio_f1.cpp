@@ -81,6 +81,7 @@ class Afio final : public Model, public ExtiPorts {
  private:
   enum : uint32_t { EVCR = 0x00, MAPR = 0x04, EXTICR1 = 0x08, EXTICR4 = 0x14, MAPR2 = 0x1C };
 
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   // RM0008 says of MAPR.SWJ_CFG that reads are undefined; ST's examples wait until it
   // reads as they wrote it.
   uint32_t value(uint32_t reg) const override { return reg_(reg); }

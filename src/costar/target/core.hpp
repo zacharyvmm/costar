@@ -151,6 +151,12 @@ class Core {
   // As observe(), but it slows nothing.
   virtual bool observe_exceptions(ExceptionObserver* observer) { return observer == nullptr; }
 
+  // Go round loops that only wait many times at once (see loops.hpp), as a
+  // core does unless told otherwise.  Nothing but the speed changes.
+  virtual void skip_loops(bool on) { (void)on; }
+  // Cycles that passed so, of all since the core was made.
+  virtual uint64_t skipped() const { return 0; }
+
   // ── Translated code ─────────────────────────────────────────────────
   // How to translate firmware for this core; nullptr: it can't.
   virtual std::shared_ptr<const translate::Frontend> translator() const { return nullptr; }

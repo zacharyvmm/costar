@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "costar/target/riscv/decode.hpp"
+#include "costar/target/riscv/follower.hpp"
 #include "costar/target/riscv/ops.hpp"
 
 namespace costar::target::translate {
@@ -153,6 +154,10 @@ Instruction RiscvFrontend::decode(uint32_t address, std::span<const uint8_t> cod
   out.code = std::format("RUN({}, {:#x}, @, {}, {}, {}, {}, {}, {}, {}, {:#x})", riscv::name(insn.op), address,
                          insn.length, insn.rd, insn.rs1, insn.rs2, insn.rs3, insn.rm, insn.imm, insn.bits);
   return out;
+}
+
+bool RiscvFrontend::may_wait(uint32_t start, uint32_t jump, std::span<const uint8_t> code) const {
+  return riscv::may_wait(isa_, start, jump, code.data());
 }
 
 std::string RiscvFrontend::register_name(size_t number) const {

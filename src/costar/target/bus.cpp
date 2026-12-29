@@ -190,6 +190,11 @@ bool Bus::is_memory(uint32_t address, size_t size) const {
   return true;
 }
 
+std::optional<uint32_t> Bus::offset_in(const Peripheral& peripheral, uint32_t address) const {
+  const Range* const io = range(address);
+  return io != nullptr && io->peripheral == &peripheral ? std::optional(address - io->base) : std::nullopt;
+}
+
 bool Bus::copy_in(uint32_t address, std::span<const uint8_t> from, uint8_t* Page::* side) {
   const uint32_t start = address;
   while (!from.empty()) {
@@ -215,6 +220,14 @@ std::optional<uint32_t> Bus::peek(uint32_t address, unsigned width) const {
   if (is_elsewhere(address, width)) return elsewhere_->peek(address, width);
   if (io == nullptr || address % width != 0) return std::nullopt;
   return io->peripheral->peek(address - io->base, width);
+}
+
+std::optional<Steady> Bus::steady(uint32_t address, unsigned width) const {
+  const Range* io = range(address);
+  if (io == nullptr || address % width != 0 || direct_read(address, 1) != nullptr) return std::nullopt;
+  const bool is_held = sharing_ != nullptr && !turn_ && !is_private(address, address + width - 1);  // if it is read
+  if (is_held) return std::nullopt;
+  return io->peripheral->steady(address - io->base, width);
 }
 
 void Bus::state(StateIo& io) {

@@ -115,6 +115,7 @@ class SyscfgV2 final : public Model, public ExtiPorts, public DmaRemap {
     return either;
   }
 
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   uint32_t value(uint32_t reg) const override {
     if (reg >= kInterruptLines && family_ != "wb") return pending((reg - kInterruptLines) / 4);
     if (family_ == "l0" && reg == 0x20) return reg_(reg) | bit(30);  // the reference voltage is ready

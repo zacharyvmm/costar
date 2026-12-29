@@ -98,6 +98,10 @@ class FlashL0 final : public Flash {
   }
   void on_state(StateIo& io) override { io(keys_, locked_out_, words_, busy_until_, seen_); }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == SR && chip_.now() < busy_until_ ? busy_until_ : kNever;
+  }
+
   uint32_t value(uint32_t reg) const override {
     if (reg == SR && chip_.now() < busy_until_) return (reg_(SR) | kBusy) & ~(kVoltageOff | kReady);
     return reg == PDKEYR || reg == PEKEYR || reg == PRGKEYR || reg == OPTKEYR ? 0 : reg_(reg);

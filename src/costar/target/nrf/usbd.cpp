@@ -154,6 +154,10 @@ class Usbd final : public Model, private UsbController {
 
   // ── Registers ───────────────────────────────────────────────────────
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == FRAMECNTR ? port_.next_frame(chip_.now()) : kNever;
+  }
+
   uint32_t value(uint32_t reg) const override {
     if (reg == FRAMECNTR) return port_.frame_number(chip_.now());
     if (reg == DTOGGLE) {

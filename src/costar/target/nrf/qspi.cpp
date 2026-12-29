@@ -176,6 +176,8 @@ class Qspi final : public Model {
     return uint32_t{shown_status_} << 24 | (ready_ ? bit(3) : 0) | (flash_.sleeps_ ? bit(2) : 0);
   }
 
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
+
   void on_write(uint32_t reg, uint32_t value) override {
     if (reg == STATUS) return;
     if (reg == IFCONFIG1 && (value & bit(24)) != (reg_(IFCONFIG1) & bit(24))) flash_.sleeps_ = (value & bit(24)) != 0;

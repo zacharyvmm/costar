@@ -240,6 +240,15 @@ class Sio final : public Model {
     return result;
   }
 
+  // GPIO_IN may show what PWM does at the moment.
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    const bool reading_acts = reg == FIFO_RD || reg == DIV_QUOTIENT || (reg >= INTERP0 && reg < SPINLOCK0) ||
+                              (reg >= SPINLOCK0 && (taken_ & bit((reg - SPINLOCK0) / 4)) == 0);
+    const bool moves = reg == GPIO_IN && bank0_->pwm_pins() != 0;
+    if (reading_acts || moves) return std::nullopt;
+    const Time division_ends = cores_[me()].divider.ready_at;
+    return reg == DIV_CSR && chip_.now() < division_ends ? division_ends : kNever;
+  }
   uint32_t value(uint32_t reg) const override {
     const PerCore& core = cores_[me()];
     if (reg >= SPINLOCK0) {

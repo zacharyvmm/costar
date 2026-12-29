@@ -106,7 +106,8 @@ class RtcF1 final : public Model {
     const uint64_t needed = (wanted - base_count_) * (uint64_t{prescaler_} + 1);
     uint64_t all = needed <= base_ticks_ ? 0 : needed - base_ticks_;
     if (left_out_ != 0) {
-      all = all * (uint64_t{1} << 20) / ((uint64_t{1} << 20) - left_out_);
+      const uint64_t kept = (uint64_t{1} << 20) - left_out_;  // of every 2^20; all * 2^20 may be too large
+      all = all / kept * (uint64_t{1} << 20) + all % kept * (uint64_t{1} << 20) / kept;
       while (all > 0 && base_ticks_ + all - (all * left_out_ >> 20) >= needed) --all;
       while (base_ticks_ + all - (all * left_out_ >> 20) < needed) ++all;
     }
@@ -146,6 +147,17 @@ class RtcF1 final : public Model {
   }
 
   // ── Registers ───────────────────────────────────────────────────────
+
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    const Time now = chip_.now();
+    if (reg == DIVH || reg == DIVL) return std::nullopt;
+    if (reg != CRL && reg != CNTH && reg != CNTL) return kNever;
+    Time until = time_of(count(now) + 1);
+    if (reg != CRL) return until;
+    if (now < synchronised_at_) until = std::min(until, synchronised_at_);
+    if (now < written_at_) until = std::min(until, written_at_);
+    return until;
+  }
 
   uint32_t value(uint32_t reg) const override {
     const Time now = chip_.now();
@@ -268,6 +280,8 @@ class Bkp final : public Model, public PinListener {
   void pin_changed(const Gpio&, unsigned, bool) override { look_at_pin(); }
 
  private:
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
+
   enum : uint32_t { RTCCR = 0x2C, CR = 0x30, CSR = 0x34 };
   // CR
   static constexpr uint32_t kTamperOn = bit(0), kActiveLow = bit(1);

@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "costar/target/board_file.hpp"
+#include "costar/target/system.hpp"
+#include "costar/target/target_cpu.hpp"
 #include "costar/world.hpp"
 
 using namespace costar;
@@ -40,6 +42,7 @@ struct Setup {
   bool leader_first = true;  // in the world
   Time quantum = 1'000, latency = 0;
   std::optional<int64_t> slave_hz = {};
+  bool skips = true;  // loops that wait
   bool beside_spi = false;  // another wire, of SPI, on which nothing happens
 };
 
@@ -47,6 +50,9 @@ struct Outcome {
   std::string leader, follower;  // their consoles
   std::string problems;
   Time end = 0;
+  std::string history;                      // the whole trace
+  std::vector<std::vector<uint8_t>> states;  // of both, at the end
+  uint64_t skipped = 0;                     // cycles
 };
 
 std::string board_file(Chip chip) {
@@ -118,6 +124,13 @@ Outcome run(const Setup& setup) {
   const uint32_t leader = setup.leader_first ? 0 : 1;
   world.connect({.endpoints = {{leader, device(setup.leads)}, {1 - leader, device(setup.follows)}}, .latency = setup.latency});
   if (setup.beside_spi) world.connect({.endpoints = {{0, "spi1"}, {1, "spi1"}}});
+  world.run_until(0);
+  std::array<target::System*, 2> systems{};
+  for (uint32_t id = 0; id < 2; ++id) {
+    systems[id] = dynamic_cast<target::TargetCpu&>(world.machine(id).cpu()).system();
+    REQUIRE(systems[id] != nullptr);
+    for (size_t core = 0; core < systems[id]->cores(); ++core) systems[id]->core(core).skip_loops(setup.skips);
+  }
 
   Outcome out;
   size_t read = 0;
@@ -126,6 +139,7 @@ Outcome run(const Setup& setup) {
     const std::vector<TraceRecord>& records = world.trace().records();
     for (; read < records.size(); ++read) {
       const TraceRecord& r = records[read];
+      out.history += format(r) + "\n";
       const std::string text = *r.text;
       const bool is_console = text.starts_with("uart1 ") || text.starts_with("usart2 ") || text.starts_with("usart3 ");
       if (r.label == "tx" && is_console) {
@@ -138,6 +152,10 @@ Outcome run(const Setup& setup) {
         out.problems += format(r) + "\n";
       }
     }
+  }
+  for (target::System* system : systems) {
+    out.states.push_back(system->save());
+    for (size_t core = 0; core < system->cores(); ++core) out.skipped += system->core(core).skipped();
   }
   fs::remove_all(folder);
   return out;
@@ -288,4 +306,31 @@ TEST_CASE("two boards: I2C reaches the newer STM32s' parts and comes from them")
       }
     }
   }
+}
+
+TEST_CASE("two boards: nothing changes if loops that wait for the other board are skipped") {
+  constexpr std::array<std::array<Chip, 2>, 7> kSome = {
+      {{Chip::Rp2040, Chip::Rp2040}, {Chip::Rp2040, Chip::Stm32}, {Chip::Stm32, Chip::Rp2040}, {Chip::G474, Chip::Stm32},
+       {Chip::G071, Chip::Rp2040}, {Chip::F767, Chip::G474}, {Chip::H743, Chip::Rp2040}}};
+  uint64_t skipped = 0;
+  for (const auto& [leads, follows] : kSome) {
+    for (const Link link : {Link::Spi, Link::Uart, Link::I2c}) {
+      for (const Time latency : {0, 700}) {
+        CAPTURE(static_cast<int>(leads));
+        CAPTURE(static_cast<int>(follows));
+        CAPTURE(static_cast<int>(link));
+        CAPTURE(latency);
+        Setup setup{.link = link, .leads = leads, .follows = follows, .hz = link == Link::Spi ? 500'000u : 100'000u, .latency = latency};
+        const Outcome skips = run(setup);
+        setup.skips = false;
+        const Outcome every_turn = run(setup);
+        CHECK(every_turn.skipped == 0);
+        skipped += skips.skipped;
+        CHECK(skips.end == every_turn.end);
+        CHECK((skips.history == every_turn.history));
+        CHECK((skips.states == every_turn.states));
+      }
+    }
+  }
+  CHECK(skipped > 5'000'000);
 }
