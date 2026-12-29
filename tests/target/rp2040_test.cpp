@@ -1162,6 +1162,123 @@ TEST_CASE("rp2040 watchdog: PSM.WDSEL chooses the chip, with or without its osci
   CHECK(other.unsupported("WDSEL"));
 }
 
+// ── What PSM turns off ────────────────────────────────────────────────
+
+namespace {
+constexpr uint32_t kSioStage = bit(14), kProc0Stage = bit(15), kProc1Stage = bit(16), kAllStages = 0x1FFFF;
+}
+
+TEST_CASE("rp2040 psm: firmware resets SIO and core 1 from core 0, as embassy-rp does before main()") {
+  PicoBoard board;
+  const auto resets = [&](unsigned core) { return dynamic_cast<SleepingCore&>(board.system().core(core)).resets; };
+  board.write("uart0.UARTIBRD", 67);
+  board.function(2, 5);
+  CHECK(board.read("sio.SPINLOCK31") == bit(31));  // a critical section that a reset cut short
+  board.write("sio.GPIO_OUT", bit(2));
+  board.write("sio.GPIO_OE", bit(2));
+  board.write("sio.GPIO_HI_OUT", 1);
+  board.write("sio.DIV_UDIVIDEND", 100);
+  board.write("sio.DIV_UDIVISOR", 7);
+  board.write("sio.INTERP0_BASE0", 9);
+  board.write("sio.INTERP1_CTRL_LANE0", bit(15));
+  for (int i = 0; i < 9; ++i) board.write("sio.FIFO_WR", 5);  // one too many
+  CHECK((board.read("sio.FIFO_ST") & 6) == 4);
+  CHECK(board.irq(15, 0));
+  CHECK(board.irq(16, 1));
+  CHECK(board.level(2) == 1);
+  const unsigned first = resets(0), second = resets(1);
+
+  board.write("psm.FRCE_ON", kProc0Stage);
+  CHECK(board.read("psm.DONE") == kAllStages);
+  board.write("psm.FRCE_OFF", kSioStage | kProc1Stage);
+  CHECK(board.read("psm.FRCE_OFF") == (kSioStage | kProc1Stage));
+  CHECK(board.read("psm.DONE") == (kAllStages & ~(kSioStage | kProc1Stage)));
+  CHECK_FALSE(board.system().in_reset(0));
+  CHECK(board.system().in_reset(1));
+  CHECK((board.output("gpio", 1) & bit(2)) == 0);  // the pin is let go at once
+  CHECK_FALSE(board.irq(15, 0));
+  CHECK(board.warnings("sio") == 0);
+  board.write("sio.GPIO_OE", bit(2));  // lost, and a bug
+  CHECK(board.warnings("sio") == 1);
+
+  board.write("psm.FRCE_OFF", 0);
+  CHECK(board.read("psm.DONE") == kAllStages);
+  board.write("psm.FRCE_ON", 0);
+  CHECK(board.read("psm.DONE") == kAllStages);
+  CHECK_FALSE(board.system().in_reset(0));
+  CHECK_FALSE(board.system().in_reset(1));
+  CHECK(resets(0) == first);
+  CHECK(resets(1) == second + 1);
+  CHECK_FALSE(board.irq(16, 1));
+
+  for (const char* const name : {"SPINLOCK_ST", "GPIO_OUT", "GPIO_OE", "GPIO_HI_OUT", "DIV_UDIVIDEND", "DIV_UDIVISOR",
+                                 "DIV_QUOTIENT", "INTERP0_BASE0", "INTERP1_CTRL_LANE0"}) {
+    CAPTURE(name);
+    CHECK(board.read(std::string("sio.") + name) == 0);
+  }
+  CHECK(board.read("sio.FIFO_ST") == 2);
+  CHECK(board.read("sio.DIV_CSR") == 1);
+  CHECK(board.read("sio.SPINLOCK31") == bit(31));
+  CHECK(board.read("uart0.UARTIBRD") == 67);  // nothing else was reset
+  CHECK(board.read("gpio.GPIO2_CTRL") == 5);
+  CHECK_FALSE(board.system().stopped());
+}
+
+TEST_CASE("rp2040 psm: a stage follows the one before it into reset, unless it is forced on") {
+  struct Case {
+    uint32_t on, off, in_reset;
+  };
+  for (const Case& it : {
+           Case{0, kSioStage, kSioStage | kProc0Stage | kProc1Stage},
+           Case{0, kProc0Stage, kProc0Stage | kProc1Stage},
+           Case{0, kProc1Stage, kProc1Stage},
+           Case{kProc0Stage, kSioStage, kSioStage},  // core 1 follows core 0, which runs
+           Case{kProc1Stage, kSioStage, kSioStage | kProc0Stage},
+           Case{kProc1Stage, kProc0Stage, kProc0Stage},
+           Case{kAllStages, kSioStage | kProc1Stage, kSioStage | kProc1Stage},  // off wins
+           Case{kAllStages, 0, 0},
+       }) {
+    CAPTURE(it.on);
+    CAPTURE(it.off);
+    PicoBoard board;
+    const auto check = [&](uint32_t in_reset) {
+      CHECK(board.read("psm.DONE") == (kAllStages & ~in_reset));
+      CHECK(board.system().in_reset(0) == ((in_reset & kProc0Stage) != 0));
+      CHECK(board.system().in_reset(1) == ((in_reset & kProc1Stage) != 0));
+    };
+    board.write("psm.FRCE_ON", it.on);
+    check(0);
+    board.write(board.address("psm.FRCE_OFF") + kSet, it.off);
+    check(it.in_reset);
+    board.write(board.address("psm.FRCE_OFF") + kClear, it.off);
+    check(0);
+  }
+
+  PicoBoard board;  // FRCE_ON is let go too early
+  board.write("psm.FRCE_ON", kProc0Stage);
+  board.write("psm.FRCE_OFF", kSioStage);
+  CHECK_FALSE(board.system().in_reset(0));
+  board.write("psm.FRCE_ON", 0);
+  CHECK(board.system().in_reset(0));
+  CHECK(board.system().in_reset(1));
+  // A watchdog that resets core 1 doesn't start it while the chain holds it.
+  board.write("psm.WDSEL", kProc1Stage);
+  board.write("watchdog.CTRL", bit(31));
+  CHECK(board.system().in_reset(1));
+  CHECK_FALSE(board.system().stopped());
+}
+
+TEST_CASE("rp2040 psm: turning anything before SIO off isn't supported") {
+  for (unsigned stage = 0; stage < 14; ++stage) {
+    CAPTURE(stage);
+    PicoBoard board;
+    board.write("psm.FRCE_ON", kAllStages);
+    board.write("psm.FRCE_OFF", bit(stage) | kProc1Stage);
+    CHECK(board.unsupported("FRCE_OFF"));
+    CHECK_FALSE(board.system().in_reset(1));
+  }
+}
+
 // ── Peripherals ───────────────────────────────────────────────────────
 
 TEST_CASE("rp2040 pwm: a gate that is high already counts from the start") {

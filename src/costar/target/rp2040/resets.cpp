@@ -48,7 +48,7 @@ namespace psm {
 enum : uint32_t { FRCE_ON = 0x0, FRCE_OFF = 0x4, WDSEL = 0x8, DONE = 0xC };
 constexpr uint32_t kAll = 0x1FFFF;
 constexpr uint32_t kRosc = bit(0), kXosc = bit(1), kClocks = bit(2);
-constexpr unsigned kProc0 = 15, kProc1 = 16;
+constexpr unsigned kSio = 14, kProc0 = 15, kProc1 = 16, kStages = 17;
 }  // namespace psm
 
 Psm::Psm(Chip& chip, const PeripheralSpec& spec)
@@ -59,6 +59,16 @@ Psm::Psm(Chip& chip, const PeripheralSpec& spec)
 void Psm::connect() {
   rosc_ = &part<ClockSource>("rosc");
   xosc_ = &part<ClockSource>("xosc");
+  sio_ = &part<Model>("sio");
+}
+
+uint32_t Psm::in_reset() const {
+  const uint32_t on = reg_(psm::FRCE_ON), off = reg_(psm::FRCE_OFF);
+  uint32_t stages = off;
+  for (unsigned n = 1; n < psm::kStages; ++n) {
+    if ((stages & bit(n - 1)) != 0 && (on & bit(n)) == 0) stages |= bit(n);
+  }
+  return stages;
 }
 
 bool Psm::watchdog_fired() {
@@ -77,23 +87,24 @@ bool Psm::watchdog_fired() {
     const uint32_t mask = bit(psm::kProc0 + core);
     if ((chosen & mask) == 0 || core >= chip_.core_count()) continue;
     chip_.hold_in_reset(core, true);
-    if ((reg_(psm::FRCE_OFF) & mask) == 0) chip_.hold_in_reset(core, false);
+    if ((in_reset() & mask) == 0) chip_.hold_in_reset(core, false);
   }
   return false;
 }
 
-uint32_t Psm::value(uint32_t reg) const { return reg == psm::DONE ? ~reg_(psm::FRCE_OFF) & psm::kAll : reg_(reg); }
+uint32_t Psm::value(uint32_t reg) const { return reg == psm::DONE ? ~in_reset() & psm::kAll : reg_(reg); }
 
 void Psm::on_write(uint32_t reg, uint32_t value) {
-  if (reg == psm::FRCE_OFF && (value & ~(bit(psm::kProc0) | bit(psm::kProc1))) != 0) {
-    return unsupported(std::format("FRCE_OFF can only turn a core off, and firmware wrote 0x{:x}", value));
+  if (reg == psm::FRCE_OFF && (value & (bit(psm::kSio) - 1)) != 0) {
+    return unsupported(std::format("FRCE_OFF can only turn SIO and the cores off, and firmware wrote 0x{:x}", value));
   }
-  const uint32_t before = reg_(reg);
+  const uint32_t before = in_reset();
   reg_(reg) = value;
-  if (reg != psm::FRCE_OFF) return;
+  const uint32_t after = in_reset(), changed = before ^ after;
+  if ((changed & bit(psm::kSio)) != 0) sio_->hold_in_reset((after & bit(psm::kSio)) != 0);
   for (const unsigned core : {0u, 1u}) {
     const uint32_t mask = bit(psm::kProc0 + core);
-    if (((before ^ value) & mask) != 0 && core < chip_.core_count()) chip_.hold_in_reset(core, (value & mask) != 0);
+    if ((changed & mask) != 0 && core < chip_.core_count()) chip_.hold_in_reset(core, (after & mask) != 0);
   }
 }
 

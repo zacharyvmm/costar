@@ -3997,6 +3997,12 @@ bus priorities, drive strengths, clock outputs on pins, and sleeping clocks.
 `DORMANT` stops the machine. A watchdog can reset the whole chip, with or without
 its oscillators, or a core, or what RESETS names; another choice in `PSM.WDSEL` is refused.
 
+Firmware can use `PSM.FRCE_OFF` to reset SIO, PROC0 or PROC1. A reset propagates
+through those stages in that order until it meets a stage kept on by
+`PSM.FRCE_ON`. For example, forcing PROC0 on lets firmware reset SIO and PROC1
+while core 0 continues to run. Resetting SIO releases the spinlocks and clears
+the FIFOs. Forcing earlier stages off stops the machine.
+
 **Two boards on one bus.** UART, SPI and I2C pass whole items, not levels, between a Pico and
 whatever is at the other end: another Pico, or a board with another chip. What follows from that:
 - *Settings of the two ends* aren't compared: a baud rate, parity or number of bits that differs, or
