@@ -331,6 +331,20 @@ TEST_CASE("translate: what doesn't work is said, and the interpreter runs") {
 #endif
 }
 
+TEST_CASE("translate: a resumed build may have different functions in the same file") {
+  if (!can_translate()) return;
+  const fs::path directory = kCache + "/resume";
+  fs::remove_all(directory);
+  const auto compiler = translate::Compiler::find();
+  const std::atomic<bool> stop = false;
+  const std::string first = "int first() { return 1; }";
+  const std::string second = "int second() { return 2; }";
+  REQUIRE(compiler->compile({first}, directory, 1, stop).has_value());
+  // A stale object for file 0 would give the linker two definitions of first.
+  CHECK(compiler->compile({second, first}, directory, 1, stop).has_value());
+  fs::remove_all(directory);
+}
+
 TEST_CASE("translate: the cache gives back only what was put there") {
   if (!can_translate()) return;
   const fs::path directory = kCache + "/small";
