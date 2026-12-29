@@ -94,7 +94,8 @@ class Clint final : public WordPeripheral, public Timer {
 // can be programmed but interrupts nobody.
 //
 // Parameters: sources, the highest source number (52); priority_bits (3);
-// contexts (1).
+// contexts (1). With no priority bits, all sources have fixed priority
+// one and the threshold is zero, as on Mi-V.
 class Plic final : public WordPeripheral, public InterruptController {
  public:
   Plic(Chip& chip, const PeripheralSpec& spec) : WordPeripheral(chip, spec.name) {
@@ -120,7 +121,8 @@ class Plic final : public WordPeripheral, public InterruptController {
   }
 
   void reset() override {
-    std::ranges::fill(priority_, 0u);
+    std::ranges::fill(priority_, largest_priority_ == 0 ? 1u : 0u);
+    priority_[0] = 0;  // no interrupt
     std::ranges::fill(contexts_, Context{});
     level_ = pending_ = in_service_ = {};
     update();
@@ -198,7 +200,7 @@ class Plic final : public WordPeripheral, public InterruptController {
   void write_word(uint32_t offset, uint32_t value) override {
     if (offset < kPending) {
       const uint32_t source = offset / 4;
-      if (source != 0 && source <= sources_) priority_[source] = value & largest_priority_;
+      if (source != 0 && source <= sources_ && largest_priority_ != 0) priority_[source] = value & largest_priority_;
     } else if (offset >= kContext) {
       Context& context = contexts_[(offset - kContext) / kContextStride];
       if (offset % kContextStride == kClaim) {

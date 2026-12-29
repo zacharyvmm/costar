@@ -8,6 +8,7 @@ add_executable(costar_target_tests ../main.cpp
   arm/translate_test.cpp
   board_file_test.cpp
   cores_test.cpp
+  coreuart_test.cpp
   bus_test.cpp
   calls_test.cpp
   coverage_test.cpp

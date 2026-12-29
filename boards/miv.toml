@@ -1,0 +1,61 @@
+# Mi-V as configured for the FreeRTOS SoftConsole Renode demo. One hart,
+# CoreUARTapb (polled) and two CoreTimers. No CoreGPIO or flash controller.
+name = "miv"
+
+[core]
+type = "rv32"
+isa = "rv32imaf_zicsr_zifencei"
+hz = 66_000_000
+irq_lines = 32
+
+# The demo uses the debug area at address zero as RAM.
+[memory.debug_area]
+base = 0
+size = 0x1000
+
+[memory.small_rom]
+base = 0x1000
+size = 0xf000
+writable = false
+
+[memory.flash]
+base = 0x60000000
+size = 0x40000
+writable = false
+
+[memory.ddr]
+base = 0x80000000
+size = 0x4000000
+
+[peripheral.clint]
+type = "riscv-clint"
+base = 0x44000000
+size = 0x10000
+timebase_hz = 66_000_000
+
+[peripheral.plic]
+type = "riscv-plic"
+base = 0x40000000
+size = 0x4000000
+sources = 31
+priority_bits = 0  # fixed priority 1, lower source number wins
+
+[peripheral.uart]
+type = "miv-coreuart"
+base = 0x70001000
+size = 0x1000
+clock_hz = 66_000_000
+
+[peripheral.timer0]
+type = "miv-coretimer"
+base = 0x70003000
+size = 0x1000
+irqs = [30]
+clock_hz = 66_000_000
+
+[peripheral.timer1]
+type = "miv-coretimer"
+base = 0x70004000
+size = 0x1000
+irqs = [31]
+clock_hz = 66_000_000
