@@ -1,0 +1,19 @@
+# ST's P-NUCLEO-WB55 (MB1355), which Zephyr calls nucleo_wb55rg.
+#
+# LEDs: PB5 blue, PB0 green, PB1 red.  Buttons: PC4, PD0, PD1, low when pressed.
+# Console: usart1 (PB6, PB7).  The Arduino header's SPI is spi1 with its chip select on
+# PA4 (D10), its I2C is i2c1 (PB8, PB9).
+include = "chips/stm32wb55xg.toml"
+
+[peripheral.rcc]
+hse_hz = 32_000_000
+lse_hz = 32_768
+
+[peripheral.gpioc]
+pulled_up = 0x0010  # button 1
+
+[peripheral.gpiod]
+pulled_up = 0x0003  # buttons 2 and 3
+
+[peripheral.spi1]
+cs = "gpioa.4"

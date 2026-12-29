@@ -36,6 +36,7 @@ uint64_t CortexM::next_zero(const Bank& bank) const {
 
 // Make `tick_value` the count now.  True: it got to 0 since last time.
 bool CortexM::sync_tick(bool secure) {
+  if (ticks_stopped_) return false;
   Bank& bank = bank_[secure];
   const uint64_t now = tick_now(bank);
   const uint64_t elapsed = now - bank.tick_anchor;
@@ -69,6 +70,7 @@ void CortexM::write_tick_control(bool secure, uint32_t value) {
 // none is wanted, nothing needs doing at any time.
 void CortexM::ticks_changed() {
   tick_due_ = UINT64_MAX;
+  if (ticks_stopped_) return;
   for (unsigned secure = 0; secure <= isa_.security; ++secure) {
     const Bank& bank = bank_[secure];
     const bool pending = (bank.pending >> kSysTick & 1) != 0;
@@ -77,6 +79,15 @@ void CortexM::ticks_changed() {
     if (tick != UINT64_MAX) tick_due_ = std::min(tick_due_, tick * tick_divider(bank));
   }
   if (tick_due_ < slice_end_) cut();
+}
+
+void CortexM::stop_timers(bool stopped) {
+  if (stopped) run_ticks();
+  for (unsigned secure = 0; secure <= isa_.security; ++secure) {
+    if (stopped) sync_tick(secure != 0); else bank_[secure].tick_anchor = tick_now(bank_[secure]);
+  }
+  ticks_stopped_ = stopped;
+  ticks_changed();
 }
 
 void CortexM::run_ticks() {

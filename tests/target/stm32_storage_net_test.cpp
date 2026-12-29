@@ -129,6 +129,91 @@ TEST_CASE("stm32 sdio: errors: no card, a reader that is too slow, lines that di
   }
 }
 
+TEST_CASE("stm32 sdio: a command stands still without a clock, and one before the end of time isn't over at once") {
+  for (const bool at_the_end : {false, true}) {
+    CAPTURE(at_the_end);
+    CardBoard board;
+    run_at_168_mhz(board);
+    board.clock({"sdio"});
+    board.write("sdio.POWER", 3);
+    board.write("sdio.CLKCR", 118 | 1u << 8);
+    CHECK(command(board, 0, 0, 0) == 0x80);
+    board.write("sdio.ICR", 0x00C0'07FF);
+    board.write("sdio.ARG", 0x1AA);
+    if (at_the_end) board.system().run(kNever - 5'000);
+    board.write("sdio.CMD", 8 | kShort | 1u << 10);
+    if (at_the_end) {
+      board.system().run(kNever - 1'000);
+      CHECK((board.peek("sdio.STA") & 0xC5) == 0);
+      continue;
+    }
+    board.run_us(100);
+    board.stop_clock("sdio");
+    board.run_ms(10);
+    CHECK((board.peek("sdio.STA") & 0xC5) == 0);
+    board.clock({"sdio"});
+    CHECK((board.read("sdio.STA") & 0xC5) == 0);
+    CHECK(board.wait("sdio.STA", 0x40, 0x40) > 100'000);  // 48 and 8 + 48 clocks of 400 kHz are 260 us
+    CHECK(board.read("sdio.RESP1") == 0x1AA);
+  }
+}
+
+TEST_CASE("stm32 sdio: a word of data stands still without a clock, and one before the end of time isn't sent at once") {
+  for (const bool at_the_end : {false, true}) {
+    CAPTURE(at_the_end);
+    CardBoard board;
+    identify(board);
+    CHECK(command(board, 25, 100, kShort) == 0x40);
+    board.write("sdio.CLKCR", 118 | 1u << 8 | 1u << 11);  // 400 kHz: a word on 4 lines takes 20 us
+    if (at_the_end) board.system().run(kNever - 5'000);
+    board.write("sdio.DLEN", 512);
+    board.write("sdio.DCTRL", 9u << 4 | 1);
+    board.write("sdio.FIFO", 1);
+    board.write("sdio.FIFO", 2);
+    if (at_the_end) {
+      board.system().run(kNever - 1'000);
+    } else {
+      board.run_us(10);
+      board.stop_clock("sdio");
+      board.run_ms(10);
+    }
+    CHECK(board.peek("sdio.DCOUNT") == 512);
+    if (at_the_end) continue;
+    board.clock({"sdio"});
+    CHECK(board.read("sdio.DCOUNT") == 512);
+    board.run_us(15);
+    CHECK(board.read("sdio.DCOUNT") == 508);
+  }
+}
+
+// ── QUADSPI and its flash chip ────────────────────────────────────────
+
+TEST_CASE("stm32 quadspi: a command stands still without a clock, and one before the end of time isn't over at once") {
+  for (const bool at_the_end : {false, true}) {
+    CAPTURE(at_the_end);
+    TestBoard board("nucleo_l476rg", [](BoardSpec& b) { part_of(b, "quadspi").params["flash"] = std::string("n25q128a"); });
+    board.clock({"quadspi"});
+    board.write("quadspi.DCR", 23u << 16);
+    board.write("quadspi.CR", 255u << 24 | 1);  // 4 MHz / 256: each byte takes 512 us
+    board.write("quadspi.DLR", 2);
+    if (at_the_end) board.system().run(kNever - 5'000);
+    board.write("quadspi.CCR", 1u << 26 | 1u << 24 | 1u << 8 | 0x9F);  // read the chip's name
+    if (at_the_end) {
+      board.system().run(kNever - 1'000);
+      CHECK((board.peek("quadspi.SR") & 2) == 0);
+      continue;
+    }
+    board.run_us(1500);
+    board.stop_clock("quadspi");
+    board.run_ms(100);
+    CHECK((board.peek("quadspi.SR") & 2) == 0);
+    board.clock({"quadspi"});
+    CHECK((board.read("quadspi.SR") & 2) == 0);
+    CHECK(board.wait("quadspi.SR", 2, 2) == doctest::Approx(548'000).epsilon(0.02));  // of 4 x 512 us
+    CHECK((board.read("quadspi.DR") & 0xFF'FFFF) == 0x18BA20);
+  }
+}
+
 // ── Ethernet (ch. 33) ─────────────────────────────────────────────────
 
 namespace {
@@ -238,6 +323,36 @@ TEST_CASE("stm32 eth: a frame goes out with its checksums, and its descriptor co
   CHECK((board.read("eth.DMASR") & 0x1'0001) == 0x1'0001);
   board.write("eth.DMASR", 0x1'0005);
   CHECK_FALSE(board.irq(61));
+}
+
+TEST_CASE("stm32 eth: a frame on its way out stands still without a clock, and isn't over at once at the end of time") {
+  for (const bool at_the_end : {false, true}) {
+    CAPTURE(at_the_end);
+    EthBoard board;
+    const Frame frame = udp(kBroadcast);
+    store(board, kTxData, frame);
+    board.write(kTx, 1u << 31 | 1u << 30 | 3u << 28 | 1u << 21);
+    board.write(kTx + 4, static_cast<uint32_t>(frame.size()));
+    board.write(kTx + 8, kTxData);
+    if (at_the_end) board.system().run(kNever - 3'000);
+    board.set("eth.DMAOMR", 1u << 13);
+    if (at_the_end) {
+      board.system().run(kNever - 500);
+      CHECK((board.read(kTx) >> 31) == 1);
+      continue;
+    }
+    board.run_us(2);
+    board.stop_clock("eth");
+    board.run_us(100);
+    CHECK((board.read(kTx) >> 31) == 1);
+    CHECK_FALSE(board.irq(61));
+    board.clock({"eth"});
+    board.run_us(3);
+    CHECK((board.read(kTx) >> 31) == 1);
+    board.run_us(3);
+    CHECK((board.read(kTx) >> 31) == 0);
+    CHECK(board.irq(61));
+  }
 }
 
 TEST_CASE("stm32 eth: received frames are filtered, padded, and stored with their FCS") {

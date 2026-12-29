@@ -50,6 +50,9 @@ class System::PartChip final : public Chip {
   unsigned core_index() const override { return static_cast<unsigned>(system_.present_); }
   void hold_in_reset(unsigned core, bool on) override { chip().hold_in_reset(core, on); }
   void signal_event() override { chip().signal_event(); }
+  void send_event() override {
+    for (const unsigned core : irq_cores_) system_.influence({Influence::Kind::Event, core, 0, false});
+  }
   void send(std::string_view device, Frame frame) override { chip().send(device, std::move(frame)); }
   void set_output(std::string_view device, uint32_t reg, uint32_t value) override { chip().set_output(device, reg, value); }
   void trace(std::string_view label, uint32_t value, std::string text) override { chip().trace(label, value, std::move(text)); }

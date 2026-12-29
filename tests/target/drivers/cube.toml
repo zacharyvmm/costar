@@ -1,7 +1,9 @@
-# ST's examples for the F4 boards (STM32CubeF4, Projects/), unmodified HAL and LL
+# ST's examples for its boards (Projects/ in STM32CubeF4, L4, G0 and F1), unmodified HAL and LL
 # programs, and how to tell that each works.  run_suites.py cube builds them with
 # the files and options of their STM32CubeIDE projects.
 #
+#   also      the projects of other boards that have the same example; one that is wired
+#             otherwise has a table with its own values: { project = "...", run = [...] }
 #   sees      on the board's first LED: "led on" (and it stays on), "led off",
 #             "led toggles"; "says" and "runs": what `run` checks
 #   press     when the user button is pressed, in milliseconds, for 50 ms;
@@ -18,6 +20,7 @@ run = ["--at", "0:adc1.8=1650", "--expect", "uhADCxConvertedValue=2045:2050", "-
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/DAC/DAC_SignalsGeneration"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB"]
 sees = "runs"
 press = [100]
 run = ["--watch", "dac1.0", "--until", "(#20)"]
@@ -54,6 +57,7 @@ press = [300]
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/TIM/TIM_TimeBase"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 run = ["--ms", "20000"]
 
@@ -80,24 +84,30 @@ run = ["--at", "0:adc1.10=825", "--expect", "uhADCxConvertedValue=1020:1026", "-
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/CRC/CRC_Example"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/Cortex/CORTEXM_MPU"
+also = ["NUCLEO-L476RG"]
 sees = "led toggles"
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/Cortex/CORTEXM_SysTick"
+also = ["NUCLEO-L476RG"]
 sees = "led toggles"
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/DMA/DMA_FLASHToRAM"
+also = ["NUCLEO-G071RB"]
 sees = "led on"
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/FLASH/FLASH_EraseProgram"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 run = ["--ms", "30000"]
+timeout = 600
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/GPIO/GPIO_Demo"
@@ -106,6 +116,7 @@ press = [500, 1500]  # the second makes LED1 blink
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/GPIO/GPIO_EXTI"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB"]
 sees = "led toggles"
 press = [100, 300, 500, 700, 900, 1100, 1300, 1500]
 
@@ -132,26 +143,41 @@ press = [2000]  # the watchdog resets it after the button
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/RCC/RCC_ClockConfig"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 press = [300]
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/RTC/RTC_Calendar"
+also = ["NUCLEO-G071RB"]
 sees = "led on"
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/RTC/RTC_Tamper"
+also = [
+  { project = "NUCLEO-L476RG", run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#10)", "--ms", "5000"] },
+  { project = "NUCLEO-G071RB", run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#10)", "--ms", "5000"] },
+]
 sees = "runs"
 press = [1000]
 run = ["--watch", "gpiob.16", "--until", "gpiob.16 = 1 (#10)", "--ms", "5000"]  # it blinks ten times faster
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_DMA"
+also = [
+  { project = "NUCLEO-L476RG", run = ["--watch", "tim1.7", "--until", "(#4)"] },
+  { project = "NUCLEO-G071RB", run = ["--watch", "tim1.7", "--until", "(#4)"] },
+  { project = "STM32F103RB-Nucleo", run = ["--watch", "tim1.7", "--until", "(#4)"] },
+]
 sees = "runs"
 run = ["--watch", "tim3.7", "--until", "(#4)"]
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_InputCapture"
+also = [
+  { project = "NUCLEO-L476RG", run = ["--signal", "tim1.1=20000:5000", "--expect", "uwFrequency=49900:50100", "--ms", "100"] },
+  { project = "NUCLEO-G071RB", run = ["--signal", "tim1.1=20000:5000", "--expect", "uwFrequency=49900:50100", "--ms", "100"] },
+]
 sees = "runs"
 run = ["--signal", "tim3.1=20000:5000", "--expect", "uwFrequency=49900:50100", "--ms", "100"]
 
@@ -162,21 +188,34 @@ run = ["--signal", "tim3.1=100000:40000", "--expect", "uwFrequency=9990:10010", 
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_OCActive"
+also = [
+  { project = "NUCLEO-L476RG", run = ["--watch", "tim1.1", "--until", "tim1.1 = 4294967295 ", "--no-sooner", "990"] },
+  { project = "NUCLEO-G071RB", run = ["--watch", "tim1.1", "--until", "tim1.1 = 4294967295 ", "--no-sooner", "990"] },
+]
 sees = "runs"
 run = ["--watch", "gpiob.23", "--until", "gpiob.23 = 1 ", "--steady", "2500", "--watch", "gpiob.30", "--fail", "gpiob.30 = 1 "]
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_OCToggle"
+also = ["NUCLEO-L476RG"]
 sees = "runs"
 run = ["--expect", "uhCapture=1:65535", "--ms", "1000"]  # the last match's
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_OnePulse"
+also = [
+  { project = "NUCLEO-L476RG", run = ["--at", "100:tim1.17=1", "--watch", "tim1.1", "--until", "tim1.1 = 3072063 "] },
+  { project = "NUCLEO-G071RB", run = ["--at", "100:tim1.17=1", "--watch", "tim1.1", "--until", "tim1.1 = 49153000 "] },
+]
 sees = "runs"
 run = ["--at", "100:tim3.17=1", "--watch", "tim3.1", "--until", "tim3.1 = 2730723 "]  # 49152 counts at 18 MHz
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/TIM/TIM_PWMOutput"
+also = [
+  { project = "NUCLEO-L476RG", run = ["--watch", "tim1.1", "--watch", "tim1.4", "--until", "tim1.4 = 15563 "] },
+  { project = "NUCLEO-G071RB", run = ["--watch", "tim1.1", "--watch", "tim1.4", "--until", "tim1.4 = 15358 "] },
+]
 sees = "runs"
 run = ["--watch", "tim3.1", "--watch", "tim3.4", "--until", "tim3.4 = 16600 "]
 
@@ -187,142 +226,175 @@ run = ["--until", "retarget the C library printf function to the UART"]
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/UART/UART_ReceptionToIdle_CircularDMA"
+also = ["NUCLEO-L476RG"]
 sees = "says"
 run = ["--type", "@1000=hello costar", "--until", "hello costar"]
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples/WWDG/WWDG_Example"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [2000]  # the watchdog resets it after the button
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples_LL/CORTEX/CORTEX_MPU"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB"]
 sees = "led toggles"
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples_LL/DAC/DAC_GenerateConstantSignal_TriggerSW"
+also = ["NUCLEO-L476RG"]
 sees = "runs"
 press = [500, 1000, 1500, 2000, 2500]
 run = ["--watch", "dac1.0", "--until", "dac1.0 = 2474"]
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples_LL/DAC/DAC_GenerateWaveform_TriggerHW"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB"]
 sees = "runs"
 press = [500]
 run = ["--watch", "dac1.0", "--until", "(#20)"]
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples_LL/DAC/DAC_GenerateWaveform_TriggerHW_Init"
+also = ["NUCLEO-L476RG"]
 sees = "runs"
 press = [500]
 run = ["--watch", "dac1.0", "--until", "(#20)"]
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples_LL/RNG/RNG_GenerateRandomNumbers"
+also = ["NUCLEO-L476RG"]
 sees = "led on"
 press = [1000]
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples_LL/RNG/RNG_GenerateRandomNumbers_IT"
+also = ["NUCLEO-L476RG"]
 sees = "led on"
 press = [1000]
 
 [[suite]]
 example = "STM32F429ZI-Nucleo/Examples_MIX/ADC/ADC_SingleConversion_TriggerSW_IT"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB"]
 sees = "led on"
 press = [1000]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_AnalogWatchdog"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--at", "0:adc1.9=1650", "--at", "1000:adc1.9=3000"] },
+]
 sees = "led on"
 run = ["--at", "0:adc1.4=1650", "--at", "1000:adc1.4=3000"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_ContinuousConversion_TriggerSW"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]
 run = ["--at", "0:adc1.4=1650"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_ContinuousConversion_TriggerSW_Init"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]
 run = ["--at", "0:adc1.4=1650"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_GroupsRegularInjected"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]
 run = ["--at", "0:adc1.4=1650"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_MultiChannelSingleConversion"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]
 run = ["--at", "0:adc1.4=1650"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_SingleConversion_TriggerSW"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]
 run = ["--at", "0:adc1.4=1650"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_SingleConversion_TriggerSW_DMA"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led on"
 presses = 64  # each converts once, and fills the buffer
 run = ["--at", "0:adc1.4=1650"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_SingleConversion_TriggerSW_IT"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]
 run = ["--at", "0:adc1.4=1650"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_SingleConversion_TriggerTimer_DMA"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 press = [100]
 run = ["--at", "0:adc1.4=1650"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/ADC/ADC_TemperatureSensor"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--expect", "hADCxConvertedData_Temperature_DegreeCelsius=29:31"] },
+]
 sees = "led on"
 press = [1000]
 run = ["--expect", "hADCxConvertedData_Temperature_DegreeCelsius=24:26"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/CRC/CRC_CalculateAndCheck"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/DMA/DMA_CopyFromFlashToMemory"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/DMA/DMA_CopyFromFlashToMemory_Init"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/EXTI/EXTI_ToggleLedOnIT"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 press = [100, 300, 500, 700, 900, 1100, 1300, 1500]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/EXTI/EXTI_ToggleLedOnIT_Init"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 press = [100, 300, 500, 700, 900, 1100, 1300, 1500]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/GPIO/GPIO_InfiniteLedToggling"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/GPIO/GPIO_InfiniteLedToggling_Init"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_OneBoard_AdvCommunication_DMAAndIT"
+also = ["NUCLEO-L476RG"]  # the F1's needs a debugger, for semihosting
 sees = "runs"
 press = [1000]
 run = ["--link", "i2c1=i2c3", "--ms", "5000", "--watch", "gpioa.21",
@@ -330,266 +402,380 @@ run = ["--link", "i2c1=i2c3", "--ms", "5000", "--watch", "gpioa.21",
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_OneBoard_Communication_DMAAndIT"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--link", "i2c1=i2c3"] },
+]
 sees = "led on"
 press = [1000]
 run = ["--link", "i2c1=i2c2"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_OneBoard_Communication_IT"
+also = [
+  "NUCLEO-G071RB", "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--link", "i2c1=i2c3"] },
+]
 sees = "led on"
 press = [1000]
 run = ["--link", "i2c1=i2c2"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_OneBoard_Communication_IT_Init"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--link", "i2c1=i2c3"] },
+]
 sees = "led on"
 press = [1000]
 run = ["--link", "i2c1=i2c2"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_OneBoard_Communication_PollingAndIT"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--link", "i2c1=i2c3"] },
+]
 sees = "led on"
 press = [1000]
 run = ["--link", "i2c1=i2c2"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/IWDG/IWDG_RefreshUntilUserEvent"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]  # the watchdog resets it after the button
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/PWR/PWR_EnterStopMode"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led off"
 run = ["--ms", "20000"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/RCC/RCC_OutputSystemClockOnMCO"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 press = [100, 300, 500, 700, 900, 1100, 1300]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/RCC/RCC_UseHSEasSystemClock"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--set", "rcc.hse_hz=8000000"] },
+]
 sees = "led on"
 press = [1000]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/RCC/RCC_UseHSI_PLLasSystemClock"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 press = [1000]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/RTC/RTC_Alarm"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB"]
 sees = "led on"
 run = ["--ms", "40000"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/RTC/RTC_Alarm_Init"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB"]
 sees = "led on"
 run = ["--ms", "40000"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/RTC/RTC_Calendar"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led on"
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/RTC/RTC_Tamper"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1500]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/RTC/RTC_TimeStamp"
+also = ["NUCLEO-L476RG"]
 sees = "runs"
 press = [1500]
 run = ["--expect", "aShowTimeStamp=893006129:893006129", "--ms", "3000"]  # "11:5", of 11:59:5x
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/SPI/SPI_OneBoard_HalfDuplex_DMA"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--set", "spi1.cs=low", "--link", "spi1=spi3"] },
+]
 sees = "led on"
 press = [1000]
 run = ["--set", "spi1.cs=low", "--link", "spi1=spi2"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/SPI/SPI_OneBoard_HalfDuplex_DMA_Init"
+also = [
+  { project = "STM32F103RB-Nucleo", run = ["--set", "spi1.cs=low", "--set", "spi2.slave_hz=8000000", "--link", "spi1=spi2"] },
+  { project = "NUCLEO-L476RG", run = ["--set", "spi1.cs=low", "--link", "spi1=spi3"] },
+]
 sees = "led on"
 press = [1000]
 run = ["--set", "spi1.cs=low", "--link", "spi1=spi2"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/SPI/SPI_OneBoard_HalfDuplex_IT"
+also = [
+  "NUCLEO-G071RB", "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--set", "spi1.cs=low", "--link", "spi1=spi3"] },
+]
 sees = "led on"
 press = [1000]
 run = ["--set", "spi1.cs=low", "--link", "spi1=spi2"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_BreakAndDeadtime"
+also = [
+  "NUCLEO-L476RG",
+  { project = "NUCLEO-G071RB", run = ["--watch", "tim1.1", "--until", "tim1.1 = 49715 "] },
+  { project = "STM32F103RB-Nucleo", run = ["--watch", "tim1.1", "--until", "tim1.1 = 49778 "] },
+]
 sees = "runs"
 run = ["--watch", "tim1.1", "--until", "tim1.1 = 49800 "]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_DMA"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--watch", "tim1.7", "--until", "(#4)"] },
+]
 sees = "runs"
 run = ["--watch", "tim3.7", "--until", "(#4)"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_InputCapture"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--pwm", "tim2.0=tim1.0", "--expect", "uwMeasuredFrequency=1990:2010", "--ms", "500"] },
+]
 sees = "runs"
 run = ["--pwm", "tim2.0=tim3.0", "--expect", "uwMeasuredFrequency=1990:2010", "--ms", "500"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_OnePulse"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "runs"
 press = [100]
 run = ["--expect", "uwMeasuredDelay=49:51", "--expect", "uwMeasuredPulseLength=49:51", "--ms", "500"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_OutputCompare"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "runs"
 press = [100]
 run = ["--expect", "iOCMode=1:1", "--expect", "uwCompareMatchCount=1:1000000", "--ms", "1000"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_PWMOutput"
+also = [
+  "NUCLEO-G071RB", "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--watch", "tim2.1", "--until", "tim2.1 = 2900000 "] },
+]
 sees = "runs"
 press = [100, 300, 500]
 run = ["--watch", "tim2.1", "--until", "tim2.1 = 3000000 "]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_PWMOutput_Init"
+also = [
+  "NUCLEO-G071RB", "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--watch", "tim2.1", "--until", "tim2.1 = 2900000 "] },
+]
 sees = "runs"
 press = [100, 300, 500]
 run = ["--watch", "tim2.1", "--until", "tim2.1 = 3000000 "]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/TIM/TIM_TimeBase"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Rx_IT"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 run = ["--console", "usart2", "--type", "@1000=S"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Rx_IT_Init"
+also = [
+  "NUCLEO-L476RG", "STM32F103RB-Nucleo",
+  { project = "NUCLEO-G071RB", run = ["--console", "usart1", "--type", "@1000=S"] },
+]
 sees = "led on"
 run = ["--console", "usart2", "--type", "@1000=S"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Rx_IT_Continuous"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "runs"
 press = [100]
 run = ["--type", "reception buffers.=costar has it", "--until", "costar has i"]  # its buffer holds 12
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Tx"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]
 run = ["--console", "usart1"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_Tx_IT"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]
 run = ["--console", "usart1"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_Communication_TxRx_DMA"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]
 run = ["--console", "usart2", "--type", "string ...=END"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/USART/USART_HardwareFlowControl"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]
 run = ["--console", "usart1", "--type", "will end program=S"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/UTILS/UTILS_ConfigureSystemClock"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 press = [1000]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/UTILS/UTILS_ReadDeviceInfo"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "runs"
 run = ["--expect", "aShowLotNumber=544501580:544501580", "--ms", "100"]  # "Lot ", the last it writes
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/WWDG/WWDG_RefreshUntilUserEvent"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "led on"
 press = [1000]  # the watchdog resets it after the button
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/CRC/CRC_CalculateAndCheck"
+also = ["STM32F103RB-Nucleo"]
 sees = "led on"
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/DMA/DMA_FLASHToRAM"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led on"
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/I2C/I2C_OneBoard_ComSlave7_10bits_IT"
+also = [
+  "NUCLEO-G071RB", "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--link", "i2c1=i2c3"] },
+]
 sees = "led off"
 press = [500, 2000]
 run = ["--link", "i2c1=i2c2"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/PWR/PWR_STOP"
+also = ["STM32F103RB-Nucleo"]
 sees = "led toggles"
 press = [7000]
 run = ["--ms", "30000"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/TIM/TIM_6Steps"
+also = ["NUCLEO-L476RG", "STM32F103RB-Nucleo"]
 sees = "runs"
 run = ["--watch", "tim1.0", "--until", "(#4)"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/TIM/TIM_PWMInput"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-G071RB", run = ["--pwm", "tim1.0=tim2.1", "--expect", "uwFrequency=1980:2020", "--expect", "uwDutyCycle=49:51", "--ms", "100"] },
+]
 sees = "runs"
 run = ["--pwm", "tim2.0=tim3.1", "--expect", "uwFrequency=1980:2020", "--expect", "uwDutyCycle=49:51", "--ms", "100"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/UART/UART_HyperTerminal_IT"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "says"
 run = ["--type", "keyboard :=0123456789", "--until", "Example Finished"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/UART/UART_HyperTerminal_TxPolling_RxIT"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "says"
 run = ["--type", "keyboard ...=0123456789", "--until", "0123456789"]
 
 [[suite]]
 example = "STM32F401RE-Nucleo/Examples/GPIO/GPIO_Demo"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB"]
 sees = "led toggles"
 
 [[suite]]
 example = "STM32F401RE-Nucleo/Examples/GPIO/GPIO_IOToggle"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 
 [[suite]]
 example = "STM32F401RE-Nucleo/Examples/HAL/HAL_TimeBase_RTC_ALARM"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-G071RB", run = ["--set", "rcc.hse_hz=8000000"] },  # with the crystal that the board has room for
+]
 sees = "led toggles"
 
 [[suite]]
 example = "STM32F401RE-Nucleo/Examples/HAL/HAL_TimeBase_RTC_WKUP"
+also = [
+  { project = "NUCLEO-G071RB", run = ["--set", "rcc.hse_hz=8000000"] },  # with the crystal that the board has room for
+]
 sees = "led toggles"
 
 [[suite]]
 example = "STM32F401RE-Nucleo/Examples/HAL/HAL_TimeBase_TIM"
+also = ["NUCLEO-L476RG", "NUCLEO-G071RB", "STM32F103RB-Nucleo"]
 sees = "led toggles"
 
 [[suite]]
 example = "STM32F401RE-Nucleo/Examples/TIM/TIM_PWMInput"
+also = [
+  { project = "NUCLEO-L476RG", run = ["--signal", "tim3.1=100000:40000", "--expect", "uwFrequency=9990:10010", "--expect", "uwDutyCycle=39:41", "--ms", "100"] },
+  { project = "NUCLEO-G071RB", run = ["--signal", "tim1.1=100000:40000", "--expect", "uwFrequency=9990:10010", "--expect", "uwDutyCycle=39:41", "--ms", "100"] },
+]
 sees = "runs"
 run = ["--signal", "tim4.1=100000:40000", "--expect", "uwFrequency=9990:10010", "--expect", "uwDutyCycle=39:41", "--ms", "100"]
 
 [[suite]]
 example = "STM32F401RE-Nucleo/Examples/UART/UART_Printf"
+also = [
+  { project = "STM32F103RB-Nucleo", run = ["--console", "usart1", "--until", "retarget the C library printf function to the UART"] },
+]
 sees = "says"
 run = ["--until", "retarget the C library printf function to the UART"]
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/UART/UART_TwoBoards_ComDMA"
+also = [
+  { project = "NUCLEO-L476RG", run = ["--link", "usart1=peer:usart1"] },
+  { project = "NUCLEO-G071RB", run = ["--link", "usart1=peer:usart1"] },
+  { project = "STM32F103RB-Nucleo", run = ["--link", "usart1=peer:usart1"] },
+]
 sees = "led on"
 press = [1000]
 peer_without = "TRANSMITTER_BOARD"
@@ -597,6 +783,11 @@ run = ["--link", "usart2=peer:usart2", "--watch", "peer:gpiod.28", "--watch", "g
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/UART/UART_TwoBoards_ComIT"
+also = [
+  { project = "NUCLEO-L476RG", run = ["--link", "usart1=peer:usart1"] },
+  { project = "NUCLEO-G071RB", run = ["--link", "usart1=peer:usart1"] },
+  { project = "STM32F103RB-Nucleo", run = ["--link", "usart1=peer:usart1"] },
+]
 sees = "led on"
 press = [1000]
 peer_without = "TRANSMITTER_BOARD"
@@ -604,6 +795,11 @@ run = ["--link", "usart2=peer:usart2", "--watch", "peer:gpiod.28", "--watch", "g
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/UART/UART_TwoBoards_ComPolling"
+also = [
+  { project = "NUCLEO-L476RG", run = ["--link", "usart1=peer:usart1"] },
+  { project = "NUCLEO-G071RB", run = ["--link", "usart1=peer:usart1"] },
+  { project = "STM32F103RB-Nucleo", run = ["--link", "usart1=peer:usart1"] },
+]
 sees = "led on"
 press = [1000]
 peer_without = "TRANSMITTER_BOARD"
@@ -611,6 +807,10 @@ run = ["--link", "usart2=peer:usart2", "--watch", "peer:gpiod.28", "--watch", "g
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_AdvComIT"
+also = [
+  "NUCLEO-G071RB", "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--link", "i2c3=peer:i2c3"] },
+]
 sees = "led toggles"
 press = [1000, 2000]
 peer_without = "MASTER_BOARD"
@@ -618,6 +818,11 @@ run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_ComDMA"
+also = [
+  { project = "NUCLEO-L476RG", sees = "led off", run = ["--link", "i2c3=peer:i2c3"] },
+  { project = "NUCLEO-G071RB", sees = "led off", run = ["--link", "i2c1=peer:i2c1"] },
+  { project = "STM32F103RB-Nucleo", sees = "led off", run = ["--link", "i2c1=peer:i2c1"] },
+]
 sees = "led on"
 press = [1000, 2000]
 peer_without = "MASTER_BOARD"
@@ -625,6 +830,11 @@ run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_ComIT"
+also = [
+  { project = "NUCLEO-L476RG", sees = "led off", run = ["--link", "i2c3=peer:i2c3"] },
+  { project = "NUCLEO-G071RB", sees = "led off", run = ["--link", "i2c1=peer:i2c1"] },
+  { project = "STM32F103RB-Nucleo", sees = "led off", run = ["--link", "i2c1=peer:i2c1"] },
+]
 sees = "led on"
 press = [1000, 2000]
 peer_without = "MASTER_BOARD"
@@ -632,6 +842,11 @@ run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_ComPolling"
+also = [  # on these, one LED is on between the two transfers
+  { project = "NUCLEO-G071RB", sees = "led off" },
+  { project = "STM32F103RB-Nucleo", sees = "led off" },
+  { project = "NUCLEO-L476RG", sees = "led off", run = ["--link", "i2c3=peer:i2c3"] },
+]
 sees = "led on"
 press = [1000, 2000]
 peer_without = "MASTER_BOARD"
@@ -639,6 +854,10 @@ run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_RestartAdvComIT"
+also = [
+  "NUCLEO-G071RB", "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--link", "i2c3=peer:i2c3"] },
+]
 sees = "led toggles"  # once for each command
 press = [1000, 3000, 5000, 7000]
 peer_without = "MASTER_BOARD"
@@ -646,6 +865,11 @@ run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/I2C/I2C_TwoBoards_RestartComIT"
+also = [
+  { project = "NUCLEO-L476RG", sees = "led off", run = ["--link", "i2c3=peer:i2c3"] },
+  { project = "NUCLEO-G071RB", sees = "led off", run = ["--link", "i2c1=peer:i2c1"] },
+  { project = "STM32F103RB-Nucleo", sees = "led off", run = ["--link", "i2c1=peer:i2c1"] },
+]
 sees = "led on"
 press = [1000, 2000]
 peer_without = "MASTER_BOARD"
@@ -653,6 +877,10 @@ run = ["--link", "i2c1=peer:i2c1", "--watch", "gpiod.30", "--fail", "gpiod.30 = 
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/SPI/SPI_FullDuplex_ComDMA"
+also = [
+  { project = "NUCLEO-L476RG", run = ["--set", "spi1.cs=low", "--set", "spi1.slave_hz=8000000", "--link", "spi1=peer:spi1"] },
+  { project = "STM32F103RB-Nucleo", run = ["--set", "spi2.cs=low", "--set", "spi2.slave_hz=8000000", "--link", "spi2=peer:spi2"] },
+]
 sees = "led on"
 press = [1000]
 peer_without = "MASTER_BOARD"
@@ -660,6 +888,10 @@ run = ["--set", "spi2.cs=low", "--link", "spi2=peer:spi2", "--watch", "gpiod.30"
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/SPI/SPI_FullDuplex_ComIT"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--set", "spi1.cs=low", "--set", "spi1.slave_hz=8000000", "--link", "spi1=peer:spi1"] },
+]
 sees = "led on"
 press = [1000]
 peer_without = "MASTER_BOARD"
@@ -667,6 +899,10 @@ run = ["--set", "spi2.cs=low", "--link", "spi2=peer:spi2", "--watch", "gpiod.30"
 
 [[suite]]
 example = "STM32F4-Discovery/Examples/SPI/SPI_FullDuplex_ComPolling"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--set", "spi1.cs=low", "--set", "spi1.slave_hz=8000000", "--link", "spi1=peer:spi1"] },
+]
 sees = "led on"
 press = [1000]
 peer_without = "MASTER_BOARD"
@@ -674,6 +910,10 @@ run = ["--set", "spi2.cs=low", "--link", "spi2=peer:spi2", "--watch", "gpiod.30"
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_TwoBoards_MasterRx_SlaveTx_IT"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--link", "i2c3=peer:i2c3"] },
+]
 sees = "led on"
 press = [2000]
 peer_with = "SLAVE_BOARD"
@@ -682,6 +922,10 @@ run = ["--link", "i2c1=peer:i2c1"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_TwoBoards_MasterTx_SlaveRx"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--link", "i2c3=peer:i2c3"] },
+]
 sees = "led on"
 press = [2000]
 peer_with = "SLAVE_BOARD"
@@ -690,6 +934,10 @@ run = ["--link", "i2c1=peer:i2c1"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/I2C/I2C_TwoBoards_MasterTx_SlaveRx_DMA"
+also = [
+  "STM32F103RB-Nucleo",
+  { project = "NUCLEO-L476RG", run = ["--link", "i2c3=peer:i2c3"] },
+]
 sees = "led on"
 press = [2000]
 peer_with = "SLAVE_BOARD"
@@ -698,6 +946,10 @@ run = ["--link", "i2c1=peer:i2c1"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/SPI/SPI_TwoBoards_FullDuplex_DMA"
+also = [
+  "NUCLEO-L476RG",
+  { project = "STM32F103RB-Nucleo", run = ["--set", "spi2.cs=low", "--set", "spi2.slave_hz=8000000", "--link", "spi2=peer:spi2"] },
+]
 sees = "led on"
 press = [1000]
 peer_without = "MASTER_BOARD"
@@ -706,6 +958,10 @@ run = ["--set", "spi1.cs=low", "--link", "spi1=peer:spi1"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_LL/SPI/SPI_TwoBoards_FullDuplex_IT"
+also = [
+  "NUCLEO-L476RG",
+  { project = "STM32F103RB-Nucleo", run = ["--set", "spi2.cs=low", "--link", "spi2=peer:spi2"] },
+]
 sees = "led on"
 press = [1000]
 peer_without = "MASTER_BOARD"
@@ -714,6 +970,10 @@ run = ["--set", "spi1.cs=low", "--link", "spi1=peer:spi1"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/SPI/SPI_FullDuplex_ComPolling"
+also = [
+  "NUCLEO-L476RG",
+  { project = "STM32F103RB-Nucleo", run = ["--set", "spi2.cs=low", "--link", "spi2=peer:spi2"] },
+]
 sees = "led on"
 press = [1000]
 peer_without = "MASTER_BOARD"
@@ -721,8 +981,390 @@ run = ["--set", "spi3.cs=low", "--link", "spi3=peer:spi3"]
 
 [[suite]]
 example = "STM32F411RE-Nucleo/Examples_MIX/SPI/SPI_HalfDuplex_ComPollingIT"
+also = [
+  "NUCLEO-L476RG",
+  { project = "STM32F103RB-Nucleo", run = ["--set", "spi2.cs=low", "--link", "spi2=peer:spi2", "--watch", "peer:gpioa.21", "--until", "peer:gpioa.21 = 1 ", "--steady", "2500"] },
+]
 sees = "runs"
 press = [1000]
 peer_without = "MASTER_BOARD"
 run = ["--set", "spi3.cs=low", "--link", "spi3=peer:spi3", "--watch", "peer:gpioa.21", "--until", "peer:gpioa.21 = 1 ", "--steady", "2500"]
 
+# ── The families after the F4, and the F1 ────────────────────────────────────
+
+# Low power.  The LED blinks every 200 ms while the chip is awake, 25 times in the 5 s before
+# it sleeps, and "--no-sooner" says when it can go on: it must have slept until then.
+[[suite]]
+example = "NUCLEO-L476RG/Examples/PWR/PWR_STOP1"
+sees = "runs"
+press = [8000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#30)", "--no-sooner", "8000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/PWR/PWR_STOP2"
+sees = "runs"
+press = [8000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#30)", "--no-sooner", "8000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_MIX/PWR/PWR_STOP1"
+sees = "runs"
+press = [8000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#30)", "--no-sooner", "8000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/PWR/PWR_SLEEP"
+also = ["NUCLEO-G071RB"]
+sees = "runs"
+press = [8000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#30)", "--no-sooner", "8000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/PWR/PWR_LPSLEEP"
+also = ["NUCLEO-G071RB"]
+sees = "runs"
+press = [8000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#30)", "--no-sooner", "8000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/PWR/PWR_LPRUN"
+also = ["NUCLEO-G071RB"]
+sees = "runs"
+press = [8000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#30)", "--no-sooner", "8000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/PWR/PWR_STOP1_RTC"
+sees = "runs"
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#30)", "--no-sooner", "36000", "--ms", "60000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/PWR/PWR_STOP2_RTC"
+sees = "runs"
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#30)", "--no-sooner", "36000", "--ms", "60000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/PWR/PWR_STANDBY_RTC"
+sees = "runs"
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#30)", "--no-sooner", "36000", "--ms", "60000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_MIX/PWR/PWR_STANDBY_RTC"
+sees = "runs"
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#30)", "--no-sooner", "36000", "--ms", "60000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/PWR/PWR_STANDBY"
+sees = "runs"
+press = [1000, 4000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#20)", "--no-sooner", "4000"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples/PWR/PWR_STANDBY"
+sees = "runs"
+press = [8000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#30)", "--no-sooner", "8000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/PWR/PWR_SHUTDOWN"
+sees = "runs"
+press = [1000, 4000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#10)", "--no-sooner", "8000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/PWR/PWR_EnterStandbyMode"
+also = ["NUCLEO-G071RB"]
+sees = "runs"
+press = [1000, 4000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#10)", "--no-sooner", "4000"]
+
+[[suite]]
+example = "STM32F103RB-Nucleo/Examples_LL/PWR/PWR_EnterStandbyMode"
+sees = "runs"
+press = [1000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#10)", "--no-sooner", "4000", "--at", "4000:gpioa.16=1"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/PWR/PWR_OptimizedRunMode"
+sees = "runs"
+press = [1000, 2000]
+run = ["--expect", "uhLedBlinkSpeed=400:400", "--ms", "3000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/RTC/RTC_ExitStandbyWithWakeUpTimer"
+sees = "runs"
+press = [1000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#12)", "--no-sooner", "6000", "--ms", "20000"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/RTC/RTC_ExitStandbyWithWakeUpTimer_Init"
+sees = "runs"
+press = [1000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#12)", "--no-sooner", "6000", "--ms", "20000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/LPUART/LPUART_WakeUpFromStop2"
+sees = "led on"
+run = ["--console", "lpuart1", "--type", "@8000=S"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/LPUART/LPUART_WakeUpFromStop2_Init"
+sees = "led on"
+run = ["--console", "lpuart1", "--type", "@8000=S"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/LPUART/LPUART_WakeUpFromStop"
+sees = "led on"
+run = ["--console", "lpuart1", "--type", "@8000=S"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/USART/USART_WakeUpFromStop1"
+sees = "led on"
+run = ["--console", "usart1", "--type", "@8000=S"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/USART/USART_WakeUpFromStop1_Init"
+sees = "led on"
+run = ["--console", "usart1", "--type", "@8000=S"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/USART/USART_WakeUpFromStop"
+sees = "led on"
+run = ["--console", "usart1", "--type", "@8000=S"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/UART/UART_WakeUpFromStop"
+sees = "led on"
+peer_without = "BOARD_IN_STOP1_MODE"
+peer_press = [2000]
+run = ["--link", "usart1=peer:usart1"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples/UART/LPUART_WakeUpFromStop"
+sees = "led on"
+peer_without = "BOARD_IN_STOP_MODE"
+peer_press = [2000]
+run = ["--link", "lpuart1=peer:lpuart1"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/I2C/I2C_TwoBoards_WakeUpFromStop2_IT"
+sees = "led on"
+press = [2000]
+peer_with = "SLAVE_BOARD"
+run = ["--link", "i2c3=peer:i2c3"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/I2C/I2C_TwoBoards_WakeUpFromStop_IT_Init"
+sees = "led on"
+press = [2000]
+peer_with = "SLAVE_BOARD"
+run = ["--link", "i2c1=peer:i2c1"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/I2C/I2C_WakeUpFromStop"
+also = [{ project = "NUCLEO-G071RB", run = ["--link", "i2c1=peer:i2c1"] }]
+sees = "led off"
+press = [1000, 2000]
+peer_without = "MASTER_BOARD"
+run = ["--link", "i2c3=peer:i2c3"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/I2C/I2C_WakeUpFromStop2"
+sees = "led off"
+press = [1000, 2000]
+peer_without = "MASTER_BOARD"
+run = ["--link", "i2c3=peer:i2c3"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/TIM/TIM_DMABurst"
+also = [{ project = "NUCLEO-G071RB", run = ["--watch", "tim2.1", "--until", "tim2.1 = 170625 "] }]
+sees = "runs"
+run = ["--watch", "tim2.1", "--until", "tim2.1 = 85313 "]  # 0x555 counts at 16 MHz
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/LPTIM/LPTIM_PulseCounter"
+also = ["NUCLEO-G071RB"]
+sees = "runs"
+run = ["--signal", "lptim1.0=1000000:500000", "--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#3)", "--no-sooner", "5000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/LPTIM/LPTIM_PulseCounter"
+also = ["NUCLEO-G071RB"]
+sees = "runs"
+run = ["--signal", "lptim1.0=1000000:500000", "--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#3)", "--no-sooner", "5000"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/LPTIM/LPTIM_PulseCounter_Init"
+also = ["NUCLEO-G071RB"]
+sees = "runs"
+run = ["--signal", "lptim1.0=1000000:500000", "--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#3)", "--no-sooner", "5000"]
+
+# What only they have.
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/RCC/RCC_HWAutoMSICalibration"
+sees = "led on"
+press = [1000]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/IWDG/IWDG_Reset"
+also = ["NUCLEO-G071RB"]
+sees = "led on"
+press = [3000]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/IWDG/IWDG_WindowMode"
+also = ["NUCLEO-G071RB"]
+sees = "led on"
+press = [3000]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/CRC/CRC_UserDefinedPolynomial"
+also = ["NUCLEO-G071RB"]
+sees = "led on"
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/CRC/CRC_Bytes_Stream_7bit_CRC"
+also = ["NUCLEO-G071RB"]
+sees = "led on"
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/CRC/CRC_Data_Reversing_16bit_CRC"
+also = ["NUCLEO-G071RB"]
+sees = "led on"
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/CRC/CRC_UserDefinedPolynomial"
+also = ["NUCLEO-G071RB"]
+sees = "led on"
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_MIX/CRC/CRC_PolynomialUpdate"
+also = ["NUCLEO-G071RB"]
+sees = "led on"
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples/FLASH/FLASH_FastProgram"
+sees = "led on"
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/ADC/ADC_ContinuousConversion_TriggerSW_LowPower"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.5=1650"]
+
+[[suite]]
+example = "NUCLEO-L476RG/Examples_LL/ADC/ADC_Oversampling"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.5=1650"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/ADC/ADC_Oversampling_Init"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/ADC/ADC_AnalogWatchdog_Init"
+sees = "led on"
+run = ["--at", "0:adc1.4=1650", "--at", "1000:adc1.4=3000"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/ADC/ADC_ContinuousConversion_TriggerSW_LowPower_Init"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/ADC/ADC_SingleConversion_TriggerSW_Init"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/ADC/ADC_SingleConversion_TriggerSW_IT_Init"
+sees = "led on"
+press = [1000]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/ADC/ADC_SingleConversion_TriggerSW_DMA_Init"
+sees = "led on"
+presses = 64
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/ADC/ADC_SingleConversion_TriggerTimer_DMA_Init"
+sees = "led toggles"
+press = [100]
+run = ["--at", "0:adc1.4=1650"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/I2C/I2C_OneBoard_Communication_PollingAndIT_Init"
+sees = "led on"
+press = [1000]
+run = ["--link", "i2c1=i2c2"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/IWDG/IWDG_RefreshUntilUserEvent_Init"
+sees = "led on"
+press = [1000]
+run = ["--steady", "400"]  # nothing refreshes it later: it resets the chip every 510 ms
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/WWDG/WWDG_RefreshUntilUserEvent_Init"
+sees = "runs"
+press = [1000]
+run = ["--watch", "gpioa.21", "--until", "gpioa.21 = 1 (#100)"]  # one more for each reset, as nothing refreshes it later
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/RTC/RTC_Tamper_Init"
+sees = "led on"
+press = [1500]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/SPI/SPI_OneBoard_HalfDuplex_IT_Init"
+sees = "led on"
+press = [1000]
+run = ["--set", "spi1.cs=low", "--link", "spi1=spi2"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/TIM/TIM_TimeBase_Init"
+sees = "led toggles"
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/TIM/TIM_InputCapture_Init"
+sees = "runs"
+run = ["--pwm", "tim2.0=tim1.0", "--expect", "uwMeasuredFrequency=1990:2010", "--ms", "500"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/USART/USART_Communication_Rx_IT_VCP_Init"
+sees = "led on"
+run = ["--type", "@1000=S"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/USART/USART_Communication_Tx_Init"
+sees = "led on"
+press = [1000]
+run = ["--console", "usart1"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/USART/USART_Communication_Tx_IT_Init"
+sees = "led on"
+press = [1000]
+run = ["--console", "usart1"]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/USART/USART_Communication_Tx_VCP_Init"
+sees = "led on"
+press = [1000]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples_LL/USART/USART_Communication_Tx_IT_VCP_Init"
+sees = "led on"
+press = [1000]
+
+[[suite]]
+example = "NUCLEO-G071RB/Examples/HAL/HAL_TimeBase"
+sees = "led toggles"

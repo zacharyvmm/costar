@@ -1,6 +1,7 @@
-// Two boards that are joined by SPI, a UART or I2C: each a Raspberry Pi Pico or a
-// NUCLEO-F401RE, with firmware that uses the parts as the Pico SDK does, and polled as
-// ST's HAL does.  arm/programs/links.c says what it does.
+// Two boards that are joined by SPI, a UART or I2C: each a Raspberry Pi Pico, a
+// NUCLEO-F401RE, or for SPI and I2C one with the newer parts, a NUCLEO-G071RB or a
+// NUCLEO-G474RE.  The firmware uses them as the Pico SDK does, and polled as ST's HAL
+// does.  arm/programs/links.c says what it does.
 #include <doctest/doctest.h>
 
 #include <algorithm>
@@ -28,7 +29,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-enum class Chip : uint8_t { Rp2040, Stm32 };
+enum class Chip : uint8_t { Rp2040, Stm32, G071, G474 };
 enum class Link : uint8_t { Spi, Uart, I2c };
 
 struct Setup {
@@ -48,9 +49,29 @@ struct Outcome {
   Time end = 0;
 };
 
+std::string board_file(Chip chip) {
+  switch (chip) {
+    case Chip::Rp2040: return COSTAR_BOARDS_DIR "/rpi_pico.toml";
+    case Chip::Stm32: return COSTAR_BOARDS_DIR "/nucleo_f401re.toml";
+    case Chip::G071: return COSTAR_BOARDS_DIR "/nucleo_g071rb.toml";
+    case Chip::G474: return COSTAR_BOARDS_DIR "/nucleo_g474re.toml";
+  }
+  return "";
+}
+
+const char* image_of(Chip chip) {
+  switch (chip) {
+    case Chip::Rp2040: return "links-rp2040.elf";
+    case Chip::Stm32: return "links-stm32.elf";
+    case Chip::G071:
+    case Chip::G474: return "links-stm32g.elf";
+  }
+  return "";
+}
+
 // The firmware of links.c for that chip, with its Config filled in.
 fs::path write_firmware(const fs::path& file, Chip chip, const std::array<uint32_t, 5>& config) {
-  std::ifstream in(fs::path(ARM_DATA_DIR) / (chip == Chip::Rp2040 ? "links-rp2040.elf" : "links-stm32.elf"), std::ios::binary);
+  std::ifstream in(fs::path(ARM_DATA_DIR) / image_of(chip), std::ios::binary);
   std::string image{std::istreambuf_iterator<char>(in), {}};
   const size_t at = image.find("LINK");
   if (at == std::string::npos) throw std::runtime_error("links.c's image has no Config");
@@ -62,7 +83,9 @@ fs::path write_firmware(const fs::path& file, Chip chip, const std::array<uint32
 Outcome run(const Setup& setup) {
   const fs::path folder = fs::temp_directory_path() / std::format("costar-serial-{}", std::random_device{}());
   fs::create_directories(folder);
-  constexpr uint32_t kFollowerIsReady = 3'000;  // us: a crystal takes one or two to start
+  // In us.  A Pico's crystal takes one or two ms to start; the STM32s are on their own oscillators.
+  const bool has_pico = setup.leads == Chip::Rp2040 || setup.follows == Chip::Rp2040;
+  const uint32_t follower_is_ready = has_pico ? 3'000 : 300;
   const auto device = [&](Chip chip) -> std::string {
     const bool pico = chip == Chip::Rp2040;
     switch (setup.link) {
@@ -75,8 +98,7 @@ Outcome run(const Setup& setup) {
   World world;
   world.set_quantum(setup.quantum);
   const auto add = [&](Chip chip, bool leads) {
-    target::BoardSpec board = target::load_board(chip == Chip::Rp2040 ? COSTAR_BOARDS_DIR "/rpi_pico.toml"
-                                                                     : COSTAR_BOARDS_DIR "/nucleo_f401re.toml");
+    target::BoardSpec board = target::load_board(board_file(chip));
     for (target::PeripheralSpec& part : board.peripherals) {
       if (part.name == device(chip) && setup.slave_hz && !leads) part.params["slave_hz"] = *setup.slave_hz;
     }
@@ -84,7 +106,7 @@ Outcome run(const Setup& setup) {
     const uint32_t count = setup.count + (setup.link == Link::Uart && !leads ? 1 : 0);  // the break
     const bool dma = leads ? setup.leader_dma : setup.follower_dma;
     world.add_machine(write_firmware(folder / (leads ? "leader.elf" : "follower.elf"), chip,
-                                     {what, setup.hz, count, dma ? 1u : 0u, kFollowerIsReady}),
+                                     {what, setup.hz, count, dma ? 1u : 0u, follower_is_ready}),
                       target::TargetSpec{.board = std::move(board)});
   };
   add(setup.leader_first ? setup.leads : setup.follows, setup.leader_first);
@@ -163,6 +185,11 @@ void check(const Setup& setup) {
 constexpr std::array<std::array<Chip, 2>, 4> kPairs = {
     {{Chip::Rp2040, Chip::Rp2040}, {Chip::Rp2040, Chip::Stm32}, {Chip::Stm32, Chip::Rp2040}, {Chip::Stm32, Chip::Stm32}}};
 
+// With the SPI and the I2C of the newer STM32s.
+constexpr std::array<std::array<Chip, 2>, 8> kNewerPairs = {
+    {{Chip::G071, Chip::G474}, {Chip::G474, Chip::G071}, {Chip::G071, Chip::Rp2040}, {Chip::Rp2040, Chip::G071},
+     {Chip::G474, Chip::Rp2040}, {Chip::Rp2040, Chip::G474}, {Chip::G071, Chip::Stm32}, {Chip::Stm32, Chip::G474}}};
+
 }  // namespace
 
 TEST_CASE("two boards: a SPI slave's bytes reach its master, polled and by DMA") {
@@ -224,6 +251,20 @@ TEST_CASE("two boards: an I2C master writes a slave's memory and reads it again"
       for (const bool dma : {false, true}) {
         check({.link = Link::I2c, .leads = leads, .follows = follows, .hz = hz, .leader_dma = dma && leads == Chip::Rp2040,
                .leader_first = !dma});
+      }
+    }
+  }
+}
+
+TEST_CASE("two boards: SPI and I2C reach the newer STM32s' parts and come from them") {
+  for (const auto& [leads, follows] : kNewerPairs) {
+    for (const bool first : {true, false}) {
+      for (const bool dma : {false, true}) {
+        check({.link = Link::Spi, .leads = leads, .follows = follows, .hz = dma ? 8'000'000u : 500'000u, .leader_dma = dma,
+               .follower_dma = dma, .leader_first = first});
+      }
+      for (const uint32_t hz : {100'000, 400'000}) {
+        check({.link = Link::I2c, .leads = leads, .follows = follows, .hz = hz, .leader_first = first});
       }
     }
   }

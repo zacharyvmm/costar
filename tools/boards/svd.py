@@ -8,7 +8,7 @@
 DUMP is the output of costar's costar_dump_registers for a board: one line
 "<part> <base> <offset> <name> <reset value>" per register.  Registers that only
 one side has, other names and other reset values are printed, and the exit
-status is 1, except for those listed in KNOWN with the reason.
+status is 1, except for those listed in KNOWN and KNOWN_IN with the reason.
 
 SVD files come from the chip's vendor and are not part of costar.
 """
@@ -68,12 +68,103 @@ KNOWN = [
     (r"usbd", r"0x80[04]", "without a name: drivers write them for an erratum"),
     (r"uart1", r"RXD|TXD|TASKS_SUSPEND", "UARTE1 shares the model of UARTE0, which is a UART too"),
 ]
+# The same for the STM32 families beyond the F4: (chips, part, register) -> why
+KNOWN_IN = [
+    (r"G0", r".*", r"(\w+_)?(IP_)?(HWCFGR\d*|VERR|IPIDR|SIDR)",
+     "ST's design identification, which no manual mentions"),
+    (r"(F0|F3|L4)", r"adc\d", r"CR|CFGR2?|TR\d?",
+     "the manuals: DEEPPWD and JQDIS are set, and the watchdogs' thresholds let all through"),
+    (r"G4", r"adc[35]", r"CR",
+     "the manual: 0x20000000"),
+    (r"F1", r"bkp", r"DR(1[1-9]|[2-4]\d)",
+     "of the high-density chips (RM0008: the others have 10)"),
+    (r"F[01]", r"can1", r"MCR|MSR|TSR|FMR",
+     "zero in the SVDs; the manuals' values are bxCAN's in all families"),
+    (r".*", r"can1", r"F(1[4-9]|2\d)R\d",
+     "of the chips with CAN2: the others have 14 filter banks"),
+    (r"F0", r"crc", r"INIT|POL",
+     "at another offset in the SVDs; POL is missing"),
+    (r"L4", r"dac1", r"SHRR",
+     "RM0351: 0x00010001"),
+    (r"F0", r"dac1", r"DHR12[LR][D2]|DHR8R[D2]|DOR2",
+     "missing in the SVDs: these have both channels"),
+    (r"G4", r"dac\d", r"(DAC_)?(STR\d|STMODR)",
+     "the sawtooth generator, which costar doesn't model"),
+    (r"(F0|F3|G|L4)", r"dbgmcu", r"AP?B.*FZ.*",
+     "which clocks stop with the core: each SVD has other names for them"),
+    (r"F091", r"dma2|usart5", r"",
+     "missing in the SVD"),
+    (r"F091", r"dma1", r"CSELR",
+     "missing in the SVD"),
+    (r"F091", r"syscfg", r"CSR",
+     "of other chips"),
+    (r"(F3|G0)", r"dma2", r"(DMA_)?C(CR|NDTR|PAR|MAR)[67]",
+     "DMA2 has five channels"),
+    (r"G0B1", r"dmamux1", r"C\d+CR",
+     "the SVD has the channels of the G071"),
+    (r"F3", r"exti", r"(IMR|EMR|RTSR|FTSR|SWIER|PR)2",
+     "at another offset in the SVD: ST's headers and RM0316 agree"),
+    (r"G071", r"exti", r"[IE]MR[12]",
+     "missing in the SVD"),
+    (r"G", r"fdcan[23]", r"(FDCAN_)?CKDIV",
+     "one register for all, in FDCAN1"),
+    (r".*", r"flash", r"OBR|OPTR|WRP.*|PCROP.*|SEC[12]?R|ECC2R",
+     "option bytes as shipped; the SVDs give other bits or names"),
+    (r"L0", r"flash", r"SR",
+     "RM0367: ENDHV and READY are set"),
+    (r"(F3|L4)", r"gpio[a-h]", r"MODER|PUPDR",
+     "the manuals: the L4's pins start analog, and PA15, PB3 and PB4 as the debugger's"),
+    (r"L4x2", r"gpio[a-h]", r"BRR",
+     "missing in the SVD"),
+    (r"(G4|L4)", r"lptim\d", r"OR|CFGR2",
+     "missing, or CFGR2 in its place"),
+    (r"G071", r"adc1", r"CHSELR",
+     "called CHSELRMOD0, after one of its two modes"),
+    (r"L4x2", r"adc_common", r"",
+     "missing in the SVD"),
+    (r"L4", r"sdmmc1", r"FIFO",
+     "one register in the SVD, 32 addresses in the manual"),
+    (r"G", r"(lpu|u)s?art\d", r"ISR",
+     "TXFE is set only with the FIFOs on; zero in the G4's"),
+    (r"(G|L4)", r"pwr", r"CR1|SR2",
+     "RM0444: 0x208 in all G0; the flash and the low-power regulator are ready (SR2)"),
+    (r"G071", r"pwr", r"P[UD]CRE",
+     "port E, which this chip doesn't have: they stay zero"),
+    (r"(G|L4)", r"rcc", r"ICSCR|CSR|CRRCR|PLLCFGR|AHBENR|APB1ENR1",
+     "calibration, the power-on reset's flags, and the clocks of the flash and the RTC's registers"),
+    (r"(G|L)", r"rcc", r"\w*SMENR\d?",
+     "every clock that ST's headers name goes on in sleep; the SVDs have some too many or too few"),
+    (r"F0", r"rtc", r"WUTR|ALRMBR|ALRMBSSR|OR",
+     "missing in the SVDs"),
+    (r"F3", r"rtc", r"OR|BKP(1[6-9]|[23]\d)R",
+     "of the F303xC; the xE has 16 backup registers"),
+    (r"L0", r"rtc", r"DR|ISR|PRER|WUTR",
+     "zero in the SVD"),
+    (r"G0B1", r"crs", r"",
+     "RM0444 and ST's header have it"),
+    (r"G0B1", r"rtc", r"TR",
+     "RM0444: 0"),
+    (r".*", r"spi\d", r"CR[12]",
+     "CR2 starts with 8 bits a frame (0x700), which the SVDs leave out or have in CR1"),
+    (r"L4", r"spi\d", r"I2SCFGR",
+     "these have no I2S; it stays zero"),
+    (r".*", r"syscfg", r"CFGR\d|(COMP|OPAMP)\d_CSR|VREFBUF_.*|ITLINE\d+",
+     "the comparators, amplifiers and VREFBUF are parts of their own; some registers are missing"),
+    (r"(F3|G|L4)", r"tim\d+", r"(TIM\d+_)?(AF[12]|OR[123]?|TISEL|DTR2|CCR[2-6]|CCMR3.*|SMCR|RCR|BDTR)",
+     "copied from timers of another kind; the break input is on after reset (BKINE)"),
+]
 # The same register under another name.
 SAME_NAME = [
     (r"^(MEMRM)$", "MEMRMP"),
     (r"^BKP(\d+)R$", r"BKP\1R"),
     (r"_Output|_Input", ""),
-    (r"^DBGMCU_", ""),
+    (r"^(ADC|CAN|CRC|DAC|DBG|DBGMCU|DMA|DMAMUX|FDCAN|FLASH|I2C|IWDG|LPTIM|LPUART|PWR|RCC|RTC|SPI|SYSCFG|TAMP"
+     r"|TIM\d+|USART|WWDG)_", ""),
+    (r"(_FIFO)?_(EN|DIS)ABLED$|_(ALTERNATE\d*|INPUT|OUTPUT)$", ""),
+    (r"^(IMR|EMR|RTSR|FTSR|SWIER|PR)$", r"\g<1>1"),  # of an EXTI with one bank
+    (r"^TAFCR$", "TAMPCR"),
+    (r"^OR1$", "OR"),
+    (r"^SWTRGR$", "SWTRIGR"),
     (r"^([A-Z_]+)(\[\d+\])(\.\w+)$", r"\1\3\2"),  # an array of clusters: CH[3].PSELP is CH.PSELP[3]
     (r"^(OTG_)?[FH]S_", ""),
     (r"^(GRXSTS[RP])_(Device|Host)$", r"\1"),
@@ -114,6 +205,7 @@ class Svd:
     def __init__(self, path):
         self.parts = {}  # name -> (base, {offset: (name, reset)})
         root = ElementTree.parse(path).getroot()
+        self.name = root.findtext("name") or ""
         elements = {p.findtext("name"): p for p in root.iter("peripheral")}
         for name, element in elements.items():
             source = elements.get(element.get("derivedFrom"), element)
@@ -156,12 +248,16 @@ def name_addresses(svd, path):
 
 def plain(name):
     for pattern, replacement in SAME_NAME:
-        name = re.sub(pattern, replacement, name)
-    return name
+        name = re.sub(pattern, replacement, name, flags=re.IGNORECASE)
+    return name.upper()
 
 
-def known(part, register):
-    return any(re.fullmatch(p, part) and re.fullmatch(r, register) for p, r, _ in KNOWN)
+def known(chip, part, register):
+    """Whether KNOWN or KNOWN_IN tells of the difference; `chip` is the SVD's name."""
+    rules = [(p, r) for p, r, _ in KNOWN]
+    if not re.match(r"STM32F[247]", chip):
+        rules += [(p, r) for chips, p, r, _ in KNOWN_IN if re.match(f"STM32{chips}", chip)]
+    return any(re.fullmatch(p, part) and re.fullmatch(r, register) for p, r in rules)
 
 
 def check(svd, path):
@@ -170,18 +266,23 @@ def check(svd, path):
         for line in file:
             part, base, offset, name, reset = line.split()
             models.setdefault(int(base, 0), (part, {}))[1][int(offset, 0)] = (name, int(reset, 0))
+    modelled = {base + offset for base, (_, registers) in models.items() for offset in registers}
     problems = 0
     for base, (part, registers) in models.items():
-        # The SVD may split what costar has as one part (the Ethernet MAC), but not
-        # all that follows is of this part (the nRF52840's P0 and P1).
+        # The SVD may split what costar has as one part (the Ethernet MAC) or have as one
+        # what costar splits (the ADCs' common registers), but not all that follows is of
+        # this part (the nRF52840's P0 and P1).
         end = min([base + max(registers) + 4, *(other for other in models if other > base)])
         theirs = {}  # offset -> [(name, reset)], more than one if parts share the address, as Nordic's do
         for b, regs in svd.parts.values():
-            if base <= b < end:
-                for offset, register in regs.items():
-                    theirs.setdefault(b - base + offset, []).append(register)
+            for offset, register in regs.items():
+                in_model = b + offset - base in registers
+                if in_model or (base <= b < end and b + offset not in modelled):
+                    theirs.setdefault(b + offset - base, []).append(register)
         if not theirs:
-            print(f"{part}: the SVD has no such part")
+            if not known(svd.name, part, ""):
+                print(f"{part}: the SVD has no such part")
+                problems += 1
             continue
         for offset in sorted(registers.keys() | theirs.keys()):
             ours, all_svds = registers.get(offset), theirs.get(offset, [])
@@ -197,7 +298,8 @@ def check(svd, path):
                 message = f"{part}.{ours[0]} at 0x{offset:03x} is called {svds[0]} in the SVD"
             else:
                 continue
-            if not known(part, plain((ours or svds)[0])):
+            name = (ours or svds)[0]
+            if not known(svd.name, part, name) and not known(svd.name, part, plain(name)):
                 print(message)
                 problems += 1
     return 1 if problems else 0

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "costar/lin.hpp"
@@ -447,6 +448,143 @@ TEST_CASE("links: boards on a LIN bus command and answer, whether they are slowe
         for (Time at = 0; at < milliseconds(20); at += 333'333) sliced.run_until(at);
         sliced.run_until(milliseconds(20));
         CHECK(sliced.trace().records() == world.trace().records());
+      }
+    }
+  }
+}
+
+namespace {
+
+// SPI1 of a chip, with DMA and a chip select on port B, as the HAL's HAL_SPI_TransmitReceive()
+// and HAL_SPI_TransmitReceive_DMA() use them.  A turn is what one access of the data register holds.
+class SpiFirmware {
+ public:
+  SpiFirmware(const std::string& board, bool wide, bool master) : first_(board == "nucleo_f411re"), master_(master) {
+    const bool g0 = board == "nucleo_g071rb", l4 = board == "nucleo_l476rg";
+    gpio_ = first_ ? 0x4002'0400 : g0 ? 0x5000'0400 : 0x4800'0400;
+    dma_ = first_ ? 0x4002'6400 : 0x4002'0000;
+    pin_ = g0 ? 0 : 6;
+    mask_ = first_ && !wide ? 0xFF : 0xFFFF;
+    if (first_) {
+      script_.write(0x4002'3830, 1u << 22 | 1u << 1).write(0x4002'3844, 1u << 12);
+    } else if (g0) {
+      script_.write(0x4002'1038, 0x101).write(0x4002'1034, 2).write(0x4002'1040, 1u << 12);
+    } else {
+      script_.write(0x4002'1048, l4 ? 0x101 : 0x105).write(0x4002'104C, 2).write(0x4002'1060, 1u << 12);
+    }
+    if (l4) script_.write(dma_ + 0xA8, 0x110);
+    else if (!first_) script_.write(0x4002'0804, g0 ? 16 : 10).write(0x4002'0808, g0 ? 17 : 11);
+    // On the newer SPI two frames of 8 bits go in one access.
+    control2_ = first_ ? 0 : wide ? 0xF00 : 0x700;
+    script_.write(kSpi + 4, control2_);
+    const uint32_t control = (first_ && wide ? 1u << 11 : 0) | 1u << 9 | (master ? 1u << 8 | 6u << 3 | 1u << 2 : 0);
+    if (master) {
+      script_.write(gpio_ + 0x18, 1u << pin_).write(gpio_, ~(2u << 2 * pin_));
+      script_.write(kSpi, control);
+      for (int i = 0; i < 150; ++i) script_.read(gpio_ + 0x10, 100);  // the slave gets ready
+    }
+    script_.write(kSpi, control | 1u << 6);
+  }
+
+  void select(bool on) { script_.write(gpio_ + 0x18, on ? 1u << (pin_ + 16) : 1u << pin_); }
+  void put(uint32_t data) { script_.write(kSpi + 0x0C, data & mask_); }
+  void take(uint32_t word) { script_.wait(kSpi + 8, 1, 1).read(kSpi + 0x0C, word); }
+  void finish() { script_.wait(kSpi + 8, 1u << 7, 0); }  // BSY
+
+  // Turns from kOut and to kIn, in the background; a slave's go on for good.
+  void start_dma(const std::vector<uint32_t>& data) {
+    const unsigned bytes = mask_ == 0xFF ? 1 : 2, count = static_cast<unsigned>(data.size());
+    std::vector<uint32_t> words((bytes * count + 3) / 4, 0);
+    for (unsigned i = 0; i < count; ++i) words[i * bytes / 4] |= (data[i] & mask_) << 8 * (i * bytes % 4);
+    for (uint32_t i = 0; i < words.size(); ++i) script_.write(kOut + 4 * i, words[i]);
+    for (const bool out : {false, true}) {
+      const uint32_t channel = dma_ + (first_ ? out ? 0x58 : 0x10 : out ? 0x30 : 0x1C);
+      const uint32_t sizes = bytes - 1;
+      const uint32_t setting = first_ ? 3u << 25 | sizes << 13 | sizes << 11 | 1u << 10 | (out ? 1u << 6 : 0) | (master_ ? 0 : 1u << 8)
+                                      : sizes << 10 | sizes << 8 | 1u << 7 | (out ? 1u << 4 : 0) | (master_ ? 0 : 1u << 5);
+      script_.write(channel + 4, count).write(channel + 8, kSpi + 0x0C).write(channel + 12, out ? kOut : kIn);
+      script_.write(channel, setting | 1);
+    }
+    script_.write(kSpi + 4, control2_ | 3);
+  }
+  void finish_dma() {
+    const uint32_t complete = 1u << 5 | (first_ ? 1u << 27 : 1u << 9);
+    script_.wait(dma_, complete, complete);
+    finish();
+    script_.write(kSpi + 4, control2_);
+    script_.write(dma_ + (first_ ? 0x10 : 0x1C), 0).write(dma_ + (first_ ? 0x58 : 0x30), 0);
+    script_.write(dma_ + (first_ ? 8 : 4), first_ ? 0x0F40'003D : 0xFF0);
+  }
+  void copy_received(uint32_t word) { script_.read(kIn, word); }
+
+  uint32_t mask() const { return mask_; }
+  std::filesystem::path file() { return script_.file(); }
+
+  static constexpr uint32_t kSpi = 0x4001'3000, kOut = kRam + 0x200, kIn = kRam + 0x300;
+
+ private:
+  RegisterScript script_;
+  bool first_, master_;
+  uint32_t gpio_ = 0, dma_ = 0, pin_ = 0, mask_ = 0, control2_ = 0;
+};
+
+}  // namespace
+
+// The master raises its chip select after a transaction and starts the next one at once.
+TEST_CASE("links: transactions on SPI between two boards follow each other at once, each with its chip select") {
+  const std::pair<std::string, std::string> pairs[] = {{"nucleo_g071rb", "nucleo_g474re"}, {"nucleo_l476rg", "nucleo_l476rg"},
+                                                       {"nucleo_g474re", "nucleo_g071rb"}, {"nucleo_f411re", "nucleo_f411re"}};
+  constexpr uint32_t kTransactions = 3, kTurns = 2, kAll = kTransactions * kTurns;
+  std::vector<uint32_t> asked, answered;
+  for (uint32_t i = 0; i < kAll; ++i) asked.push_back(0xA1B2 + 0x0305 * i), answered.push_back(0x5C4D + 0x0207 * i);
+  for (const auto& [first, second] : pairs) {
+    for (const bool wide : {false, true}) {
+      for (const bool dma : {false, true}) {
+        INFO(first, " to ", second, wide ? ", 16 bits" : ", 8 bits", dma ? ", DMA" : "");
+        SpiFirmware master(first, wide, true), slave(second, wide, false);
+        for (uint32_t t = 0; t < kTransactions; ++t) {
+          master.select(true);
+          if (dma) {
+            master.start_dma({asked.begin() + t * kTurns, asked.begin() + (t + 1) * kTurns});
+            master.finish_dma();
+          } else {
+            for (uint32_t i = t * kTurns; i < (t + 1) * kTurns; ++i) master.put(asked[i]), master.take(i);
+            master.finish();
+          }
+          master.select(false);
+          if (dma) master.copy_received(t);
+        }
+        if (dma) {
+          slave.start_dma(answered);
+        } else {
+          slave.put(answered[0]);
+          for (uint32_t i = 0; i < kAll; ++i) {
+            slave.take(i);
+            if (i + 1 < kAll) slave.put(answered[i + 1]);
+          }
+        }
+        const Scenario scenario = parse_scenario(machine("master", master.file(), first) + machine("slave", slave.file(), second) +
+                                                     "[[wire]]\nendpoints = [\"master.spi1\", \"slave.spi1\"]\nlatency_ns = 1000\n",
+                                                 "test.toml");
+        World world;
+        build_world(scenario, world);
+        world.run_until(milliseconds(20));
+        CHECK(warnings(world) == "");
+        // By polling each turn is in a word of its own; DMA packs them, the master's by transaction.
+        const uint32_t size = !dma ? 4 : master.mask() == 0xFF ? 1 : 2;
+        const auto turns = [&](uint32_t of, const std::string& at, uint32_t gap) {
+          std::vector<uint32_t> found;
+          for (uint32_t i = 0; i < kAll; ++i) {
+            const Frame data = world.machine(of).read_variable(at, i * size + i / kTurns * gap, size);
+            found.push_back(data[0] | (size > 1 ? data[1] << 8 : 0));
+          }
+          return found;
+        };
+        std::vector<uint32_t> to_slave = asked, to_master = answered;
+        for (uint32_t& data : to_slave) data &= master.mask();
+        for (uint32_t& data : to_master) data &= master.mask();
+        CHECK(turns(0, "0x20000000", dma ? 4 - kTurns * size : 0) == to_master);
+        CHECK(turns(1, dma ? "0x20000300" : "0x20000000", 0) == to_slave);
       }
     }
   }

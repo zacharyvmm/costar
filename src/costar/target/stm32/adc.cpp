@@ -1,4 +1,5 @@
-// The F4's analog-to-digital converters (RM0090 ch. 13): regular and injected
+// The F4's analog-to-digital converters (RM0090 ch. 13), and those of the F1 that they
+// descend from (RM0008 ch. 11): regular and injected
 // sequences, continuous and discontinuous modes, triggers, DMA, the analog
 // watchdog, with real conversion times.
 //
@@ -9,12 +10,17 @@
 // divider.  Where the temperature sensor shares channel 18 with VBAT, its
 // voltage is register 19.
 //
-// Unsupported: dual and triple modes (ADC_CCR.MULTI).
+// The F1's converters have no common part, a clock from RCC, other triggers and a
+// calibration, which finds nothing to correct; they end a sequence with EOC, know no
+// overrun, and read 1200 mV (VREFINT) and 1430 mV (the temperature sensor).
+//
+// Unsupported: dual and triple modes (ADC_CCR.MULTI; the F1's ADC_CR1.DUALMOD).
 //
 // Board: `irqs` = the interrupt (all converters share it).  Parameters:
 //   vref_mv                 3300
 //   temperature_channel     16 or 18
 //   vbat_divider            2 or 4
+//   f1                      it is the F1's
 // and of the common part:
 //   single                  the chip has one converter, so no CDR
 #include <algorithm>
@@ -24,6 +30,7 @@
 
 #include "costar/target/stm32/dma.hpp"
 #include "costar/target/stm32/exti.hpp"
+#include "costar/target/stm32/rcc.hpp"
 #include "costar/target/stm32/tim.hpp"
 #include "costar/target/stm32/types.hpp"
 
@@ -47,6 +54,9 @@ constexpr uint32_t kDoneIe = bit(5), kWatchdogIe = bit(6), kInjectedDoneIe = bit
 // CR2
 constexpr uint32_t kOn = bit(0), kContinuous = bit(1), kDmaOn = bit(8), kDmaGoesOn = bit(9), kEachDone = bit(10),
                    kLeftAligned = bit(11), kInjectedSoftwareStart = bit(22), kSoftwareStart = bit(30);
+// CR2 of the F1
+constexpr uint32_t kCalibrate = bit(2), kResetCalibration = bit(3), kInjectedTriggerOn = bit(15), kTriggerOn = bit(20),
+                   kF1InjectedSoftwareStart = bit(21), kF1SoftwareStart = bit(22), kF1InternalOn = bit(23);
 // CCR
 constexpr uint32_t kVbatOn = bit(22), kInternalOn = bit(23);
 
@@ -93,10 +103,11 @@ class Adc final : public Model, public TriggerListener {
   Adc(Chip& chip, const PeripheralSpec& spec)
       : Model(chip, spec, table()),
         vref_(static_cast<uint32_t>(std::max<int64_t>(int_param(spec, "vref_mv", 3300), 1))),
-        temperature_channel_(static_cast<unsigned>(int_param(spec, "temperature_channel", 16))) {
-    inputs_[17] = 1210;
+        temperature_channel_(static_cast<unsigned>(int_param(spec, "temperature_channel", 16))),
+        is_f1_(flag_param(spec, "f1", false)) {
+    inputs_[17] = is_f1_ ? 1200 : 1210;
     inputs_[18] = static_cast<uint32_t>(3300 / std::max<int64_t>(int_param(spec, "vbat_divider", 2), 1));
-    inputs_[temperature_channel_ == 18 ? kSharedTemperature : 16] = 760;
+    inputs_[temperature_channel_ == 18 ? kSharedTemperature : 16] = is_f1_ ? 1430 : 760;
   }
 
   std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Registers}}; }
@@ -146,6 +157,7 @@ class Adc final : public Model, public TriggerListener {
     if (Exti* exti = part<Exti>("exti")) exti->add_listener(*this);
   }
 
+  bool has_own_clock() const override { return true; }
   void on_reset() override {
     regular_ = injected_ = {};
     converting_ = false;
@@ -153,11 +165,12 @@ class Adc final : public Model, public TriggerListener {
     sample_ = 0;
     unread_ = false;
     dma_over_ = false;
+    done_at_ = calibrated_at_ = kNever;
     dma_.reset();
   }
 
   void on_state(StateIo& io) override {
-    io(inputs_, regular_.active, regular_.position, injected_.active, injected_.position, converting_, converting_injected_, sample_, unread_, dma_over_, done_at_);
+    io(inputs_, regular_.active, regular_.position, injected_.active, injected_.position, converting_, converting_injected_, sample_, unread_, dma_over_, done_at_, calibrated_at_);
     dma_.state(io);
   }
 
@@ -169,7 +182,7 @@ class Adc final : public Model, public TriggerListener {
       reg_(SR) &= ~kDone;
       unread_ = false;
       // The DMA's last item: no more requests, unless DDS says otherwise.
-      const bool by_last_dma = (reg_(CR2) & (kDmaOn | kDmaGoesOn)) == kDmaOn && dma_.remaining() == 1;
+      const bool by_last_dma = (reg_(CR2) & (kDmaOn | kDmaGoesOn)) == kDmaOn && !is_f1_ && dma_.remaining() == 1;
       if (by_last_dma) dma_over_ = true;
       update();
     }
@@ -180,7 +193,13 @@ class Adc final : public Model, public TriggerListener {
     if (reg == CR2) tell_timers(&Timer::listeners_change);
     switch (reg) {
       case SR: reg_(SR) &= value; break;
-      case CR2: write_control(value); break;
+      case CR1:
+        if (is_f1_ && bits(value, 16, 4) != 0) return unsupported("dual modes (CR1.DUALMOD)");
+        reg_(CR1) = is_f1_ ? value & 0x00CF'FFFF : value;
+        break;
+      case CR2:
+        if (is_f1_) write_f1_control(value); else write_control(value);
+        break;
       case DR: break;
       default:
         if (reg < JDR1) reg_(reg) = value;
@@ -203,12 +222,50 @@ class Adc final : public Model, public TriggerListener {
     if ((value & kSoftwareStart) != 0) start_regular();
   }
 
+  // The F1 also starts by a second 1 written to ADON.
+  void write_f1_control(uint32_t value) {
+    const uint32_t before = reg_(CR2);
+    const bool was_on = (before & kOn) != 0;
+    reg_(CR2) = (value & 0x009E'F903) | (before & kCalibrate);
+    if ((value & kOn) == 0) return stop();
+    if (!was_on) {
+      const uint64_t hz = adc_hz();
+      if (hz > 14'000'000) warn_once(CR2 | 2, std::format("the ADC clock is {} Hz: at most 14 MHz is allowed (RCC_CFGR.ADCPRE)", hz));
+    }
+    if ((value & kCalibrate) != 0 && (before & kCalibrate) == 0) {
+      constexpr uint64_t kCycles = 83;
+      reg_(CR2) |= kCalibrate;
+      calibrated_at_ = time_add(chip_.now(), adc_time(2 * kCycles));
+      schedule_next();
+    }
+    constexpr uint32_t kStarts = kF1SoftwareStart | kF1InjectedSoftwareStart | kCalibrate | kResetCalibration;
+    const bool only_on = was_on && (value & kStarts) == 0 && value == before;
+    const bool chosen = (value & kTriggerOn) != 0 && bits(value, 17, 3) == 7;
+    const bool injected_chosen = (value & kInjectedTriggerOn) != 0 && bits(value, 12, 3) == 7;
+    if ((value & kF1InjectedSoftwareStart) != 0) {
+      if (injected_chosen) start_injected(); else warn_once(CR2 | 3, "JSWSTART is set, but JEXTSEL and JEXTTRIG do not choose it: ignored");
+    }
+    if ((value & kF1SoftwareStart) != 0 && !chosen) {
+      warn_once(CR2 | 1 << 8, "SWSTART is set, but EXTSEL and EXTTRIG do not choose it: ignored");
+    } else if ((value & kF1SoftwareStart) != 0 || only_on) {
+      start_regular();
+    }
+  }
+
   void stop() {
     regular_ = injected_ = {};
     converting_ = false;
     done_at_ = kNever;
-    chip_.schedule(*this, kNever);
+    schedule_next();
   }
+
+  void schedule_next() { chip_.schedule(*this, std::min(done_at_, calibrated_at_)); }
+
+  uint64_t adc_hz() const {
+    if (!is_f1_) return clock_hz() / prescaler();
+    return clock_hz() == 0 || rcc() == nullptr ? clock_hz() : rcc()->kernel_rate(*this);
+  }
+  Time adc_time(uint64_t half_cycles) const { return ticks_to_ns(half_cycles, 2 * std::max<uint64_t>(adc_hz(), 1)); }
 
   unsigned prescaler() const { return common_ == nullptr ? 2 : common_->prescaler(); }
 
@@ -225,6 +282,13 @@ class Adc final : public Model, public TriggerListener {
         {"tim2", Trigger::Capture3}, {"tim2", Trigger::Capture4}, {"tim2", Trigger::Output},   {"tim3", Trigger::Capture1},
         {"tim3", Trigger::Output},   {"tim4", Trigger::Capture4}, {"tim5", Trigger::Capture1}, {"tim5", Trigger::Capture2},
         {"tim5", Trigger::Capture3}, {"tim8", Trigger::Capture1}, {"tim8", Trigger::Output},   {"exti", Trigger::ExtiLine, 11}};
+    static constexpr Selection kF1Sources[7] = {
+        {"tim1", Trigger::Capture1}, {"tim1", Trigger::Capture2}, {"tim1", Trigger::Capture3}, {"tim2", Trigger::Capture2},
+        {"tim3", Trigger::Output},   {"tim4", Trigger::Capture4}, {"exti", Trigger::ExtiLine, 11}};
+    if (is_f1_) {
+      const uint32_t selected = bits(reg_(CR2), 17, 3);
+      return (reg_(CR2) & kTriggerOn) != 0 && selected < 7 && is(source, what, line, kF1Sources[selected]);
+    }
     return bits(reg_(CR2), 28, 2) != 0 && is(source, what, line, kSources[bits(reg_(CR2), 24, 4)]);
   }
 
@@ -234,6 +298,13 @@ class Adc final : public Model, public TriggerListener {
         {"tim3", Trigger::Capture2}, {"tim3", Trigger::Capture4}, {"tim4", Trigger::Capture1}, {"tim4", Trigger::Capture2},
         {"tim4", Trigger::Capture3}, {"tim4", Trigger::Output},   {"tim5", Trigger::Capture4}, {"tim5", Trigger::Output},
         {"tim8", Trigger::Capture2}, {"tim8", Trigger::Capture3}, {"tim8", Trigger::Capture4}, {"exti", Trigger::ExtiLine, 15}};
+    static constexpr Selection kF1Sources[7] = {
+        {"tim1", Trigger::Output},   {"tim1", Trigger::Capture4}, {"tim2", Trigger::Output},   {"tim2", Trigger::Capture1},
+        {"tim3", Trigger::Capture4}, {"tim4", Trigger::Output},   {"exti", Trigger::ExtiLine, 15}};
+    if (is_f1_) {
+      const uint32_t selected = bits(reg_(CR2), 12, 3);
+      return (reg_(CR2) & kInjectedTriggerOn) != 0 && selected < 7 && is(source, what, line, kF1Sources[selected]);
+    }
     return bits(reg_(CR2), 20, 2) != 0 && is(source, what, line, kSources[bits(reg_(CR2), 16, 4)]);
   }
 
@@ -264,7 +335,7 @@ class Adc final : public Model, public TriggerListener {
 
   void start_regular() {
     if (regular_.active) return;
-    if ((reg_(SR) & kOverrun) != 0) return;
+    if (!is_f1_ && (reg_(SR) & kOverrun) != 0) return;
     reg_(SR) |= kStarted;
     regular_.active = true;
     if ((reg_(CR1) & kDiscontinuous) == 0) regular_.position = 0;
@@ -285,16 +356,17 @@ class Adc final : public Model, public TriggerListener {
     converting_injected_ = injected_.active;
     if (!converting_) {
       done_at_ = kNever;
-      return chip_.schedule(*this, kNever);
+      return schedule_next();
     }
     const unsigned channel = converting_injected_ ? injected_channel(injected_.position) : regular_channel(regular_.position);
     static constexpr unsigned kSampling[] = {3, 15, 28, 56, 84, 112, 144, 480};
     const uint32_t time = channel >= kChannels ? 0  // convert() warns
                           : channel >= 10 ? bits(reg_(SMPR1), 3 * (channel - 10), 3) : bits(reg_(SMPR2), 3 * channel, 3);
+    static constexpr unsigned kF1HalfCycles[] = {3, 15, 27, 57, 83, 111, 143, 479};
     const uint64_t cycles = kSampling[time] + resolution();
     sample_ = convert(channel);
-    done_at_ = at + ticks_to_ns(cycles * prescaler(), std::max<uint64_t>(clock_hz(), 1));
-    chip_.schedule(*this, done_at_);
+    done_at_ = time_add(at, is_f1_ ? adc_time(kF1HalfCycles[time] + 25) : ticks_to_ns(cycles * prescaler(), std::max<uint64_t>(clock_hz(), 1)));
+    schedule_next();
   }
 
   unsigned resolution() const { return 12 - 2 * bits(reg_(CR1), 24, 2); }
@@ -313,12 +385,20 @@ class Adc final : public Model, public TriggerListener {
         warn_once(SQR3 | 2, std::format("converts internal channel {} without TSVREFE or VBATE (ADC_CCR)", channel));
         millivolts = 0;
       }
+    } else if (is_f1_ && channel >= 16 && (channel == 18 || (reg_(CR2) & kF1InternalOn) == 0 || name() != "adc1")) {
+      warn_once(SQR3 | 2, std::format("converts internal channel {}, which {} connects to nothing", channel, name()));
+      millivolts = 0;
     }
     const uint64_t steps = uint64_t{1} << resolution();
     return static_cast<uint32_t>(std::min(millivolts * steps / vref_, steps - 1));
   }
 
   void on_time() override {
+    if (calibrated_at_ <= chip_.now()) {
+      calibrated_at_ = kNever;
+      reg_(CR2) &= ~kCalibrate;
+    }
+    if (done_at_ > chip_.now()) return schedule_next();
     const Time end = done_at_;
     if (converting_injected_) injected_done(); else regular_done();
     convert_next(end);
@@ -327,7 +407,7 @@ class Adc final : public Model, public TriggerListener {
 
   void regular_done() {
     const uint32_t control = reg_(CR2);
-    const bool watched_for_overrun = (control & (kDmaOn | kEachDone)) != 0;
+    const bool watched_for_overrun = !is_f1_ && (control & (kDmaOn | kEachDone)) != 0;
     if (watched_for_overrun && unread_) {
       reg_(SR) |= kOverrun;  // and no more conversions until it is cleared
       regular_ = {};
@@ -337,7 +417,7 @@ class Adc final : public Model, public TriggerListener {
     reg_(DR) = aligned(sample_);
     unread_ = true;
     const bool last = ++regular_.position >= regular_length();
-    if (last || (control & kEachDone) != 0) reg_(SR) |= kDone;
+    if (last || (!is_f1_ && (control & kEachDone) != 0)) reg_(SR) |= kDone;
     if (last) {
       regular_.position = 0;
       if ((reg_(CR1) & kInjectedAutomatic) != 0) start_after_regular();
@@ -361,7 +441,7 @@ class Adc final : public Model, public TriggerListener {
     reg_(JDR1 + 4 * injected_.position) = static_cast<uint32_t>(left ? result * 8 : result) & 0xFFFF;
     const bool last = ++injected_.position >= ((reg_(CR1) & kScan) != 0 ? injected_length() : 1);
     if (last) {
-      reg_(SR) |= kInjectedDone;
+      reg_(SR) |= is_f1_ ? kInjectedDone | kDone : kInjectedDone;
       injected_ = {};
     } else if ((reg_(CR1) & kInjectedDiscontinuous) != 0) {
       injected_.active = false;
@@ -381,9 +461,8 @@ class Adc final : public Model, public TriggerListener {
     if (level > bits(reg_(HTR), 0, 12) || level < bits(reg_(LTR), 0, 12)) reg_(SR) |= kWatchdog;
   }
 
-  void on_clock() override {
-    if (clock_hz() == 0) stop();
-  }
+  std::vector<Time*> deadlines() override { return {&done_at_, &calibrated_at_}; }
+  void deadlines_moved() override { schedule_next(); }
 
   void update() {
     const uint32_t status = reg_(SR);
@@ -396,6 +475,7 @@ class Adc final : public Model, public TriggerListener {
 
   const uint32_t vref_;
   const unsigned temperature_channel_;
+  const bool is_f1_;
   AdcCommon* common_ = nullptr;
   DmaRequest dma_;
 
@@ -406,7 +486,7 @@ class Adc final : public Model, public TriggerListener {
   uint32_t sample_ = 0;
   bool unread_ = false;    // DR holds a result nobody has read
   bool dma_over_ = false;
-  Time done_at_ = kNever;
+  Time done_at_ = kNever, calibrated_at_ = kNever;
 };
 
 }  // namespace

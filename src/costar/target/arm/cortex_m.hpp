@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "costar/target/arm/cache_check.hpp"
 #include "costar/target/arm/decode.hpp"
 #include "costar/target/arm/ops.hpp"
 #include "costar/target/arm/state.hpp"
@@ -70,6 +71,10 @@ inline constexpr uint32_t kInvalidEntry = 1 << 0, kInvalidSignature = 1 << 1, kI
 //   vtor, vtor_ns  the vector table's address at reset
 //   bitband        bool (Cortex-M3 and M4)
 //   systick_ref_divider  SysTick's reference clock is the core's / this; 0: there is none
+//   cpuid          CPUID, for another revision of the same core
+//   icache_kb, dcache_kb  0, or 4 to 64 (Cortex-M7; 16)
+//   itcm_kb, dtcm_kb      tightly coupled memory at 0 and at 0x20000000, enabled at reset (Cortex-M7; 0)
+//   cache_check    bool: warn when DMA uses memory that the data cache may differ from (see cache_check.hpp)
 //   idau           "first-last:ns|nsc|s, ..." what the chip says about addresses (else Non-secure)
 struct Config {
   std::string name = {};
@@ -78,6 +83,9 @@ struct Config {
   bool has_vtor = true;
   bool has_bitband = false;
   bool has_caches = false;  // cache registers, as firmware sets them up; the caches themselves have no effect
+  uint32_t icache_kb = 16, dcache_kb = 16;
+  uint32_t itcm_kb = 0, dtcm_kb = 0;
+  bool cache_check = false;
   unsigned irq_lines = 240;
   unsigned priority_bits = 4;
   unsigned mpu_regions = 8;
@@ -131,8 +139,11 @@ class CortexM final : public Core {
   uint64_t cycles() const override { return slice_end_ - left_; }
   uint64_t idle_cycles() const override;
   void skip(uint64_t count) override;
-  void set_irq(unsigned line, bool level) override;
+  bool sleeps_deeply() const override { return sleeping_ && (bank_[secure_].scr & 4) != 0; }
+  void stop_timers(bool stopped) override;
   void receive_event() override;
+  void set_irq(unsigned line, bool level) override;
+  void dma_accessed(uint32_t address, uint32_t size, bool write) override;
 
   const std::vector<Register>& registers() const override { return registers_; }
   uint64_t read_register(size_t index) const override;
@@ -320,6 +331,8 @@ class CortexM final : public Core {
   bool data_access(bool write, uint32_t address, unsigned size, unsigned flags, uint32_t& value);
   bool bus_access(bool write, uint32_t address, unsigned size, uint32_t& value);
   void remember(bool write, uint32_t address, bool is_privileged);
+  CacheCheck::Policy cache_policy(uint32_t address) const;  // of a data access
+  void check_cached(bool write, uint32_t address, unsigned size);
 
   // ── Exceptions (exceptions.cpp) ─────────────────────────────────────
   bool is_banked(unsigned number) const;
@@ -402,6 +415,10 @@ class CortexM final : public Core {
   void write_mpu(uint32_t offset, bool secure, uint32_t value);
   uint32_t read_sau(uint32_t offset) const;
   void write_sau(uint32_t offset, uint32_t value);
+  uint32_t read_m7_control(uint32_t offset) const;
+  void write_m7_control(uint32_t offset, uint32_t value);
+  void maintain_caches(uint32_t offset, uint32_t value);
+  void report(uint32_t address, std::string text);  // a warning
   uint32_t read_trace_unit(uint32_t address);
   void write_trace_unit(uint32_t address, unsigned size, uint32_t value);
   bool cycle_counter_running() const { return cycle_counter_enabled_ != 0 && (demcr_ >> 24 & 1) != 0; }
@@ -424,6 +441,7 @@ class CortexM final : public Core {
   uint64_t slice_end_ = 0;
   uint64_t left_ = 0;
   uint64_t tick_due_ = UINT64_MAX;  // the cycle at which SysTick has something to do
+  bool ticks_stopped_ = false;      // the chip switched the core's clock off
   bool stopping_ = false;
   bool can_take_ = false;  // an exception is pending that may be taken now
   bool views_stale_ = false;
@@ -448,6 +466,7 @@ class CortexM final : public Core {
   uint32_t secure_fault_status_ = 0, secure_fault_address_ = 0;
   uint32_t aircr_ = 0;  // PRIS, BFHFNMINS, SYSRESETREQS
   uint32_t nsacr_ = 0, actlr_ = 0, demcr_ = 0, cache_select_ = 0;
+  uint32_t peripheral_port_control_ = 0, cache_control_ = 0, bus_slave_control_ = 0;  // Cortex-M7
   uint32_t sau_control_ = 0, sau_region_ = 0;
   std::array<uint32_t, 8> sau_base_{}, sau_limit_{};
 
@@ -465,8 +484,11 @@ class CortexM final : public Core {
   // Debug and trace units.
   uint32_t cycle_counter_enabled_ = 0;
   uint32_t cycle_counter_ = 0;  // DWT_CYCCNT less the cycles since reset, or its value when stopped
+  bool trace_unlocked_ = false, said_trace_locked_ = false;  // Cortex-M7: DWT_LAR
   uint32_t itm_control_ = 0, itm_enabled_ = 0, itm_privileged_ = 0;
   std::string console_;
+
+  std::optional<CacheCheck> cache_check_;
 
   // Debugging, none of it state.  Watchpoints cost nothing elsewhere: memory
   // with one is never accessed directly, and access() looks for them.

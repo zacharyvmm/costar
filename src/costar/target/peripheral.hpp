@@ -68,10 +68,13 @@ class Chip {
   // Which of the world's boards this is, for parts that are given an identity in
   // the factory (BoardSpec::serial).
   virtual uint64_t serial() const { return 0; }
-  // The core runs at `hz` from now on (one instruction per cycle).
+  // The core runs at `hz` from now on (one instruction per cycle).  0, only while it
+  // sleeps: its clock is off, and its timers stand still until there is a rate again.
   virtual void set_core_clock(uint64_t hz) = 0;
   // Reset the whole chip once the current instruction is done.
   virtual void request_reset() = 0;
+  // Send the core an event, which ends its wait for one (WFE).  All of them, if there are several.
+  virtual void send_event() {}
 
   // ── Several cores ───────────────────────────────────────────────────
   virtual unsigned core_count() const { return 1; }
@@ -155,6 +158,11 @@ class Peripheral {
   virtual void on_time() {}
   // The peripheral's input clock is now `hz` (0: gated off).
   virtual void set_clock(uint64_t hz) { (void)hz; }
+  // The core went to sleep as deep as the chip allows, or woke from that: for the
+  // chip's power control.  It comes before the core's next instruction, whatever woke it.
+  // Not called on a chip with several cores: which of their sleeps make the chip's is
+  // for its power control to say, and no such chip here has a model of one.
+  virtual void core_sleeps(bool deeply) { (void)deeply; }
 
   // ── The outside ─────────────────────────────────────────────────────
   // The costar devices this peripheral shows to scenarios and wires.

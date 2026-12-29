@@ -30,6 +30,7 @@ namespace costar::target {
 //   size = 0x20000
 //   writable = true                     # the default; false for flash
 //   persistent = false                  # the default
+//   erased = 0                          # what read-only memory holds at first (0xFF)
 //
 //   [alias.boot]                        # shows `size` bytes of `target` at `base`
 //   base = 0x0

@@ -80,7 +80,7 @@ class Usart final : public Model {
   void on_reset() override {
     status_read_ = 0;
     shifting_ = sending_break_ = false;
-    sent_at_ = left_ = kNever;
+    sent_at_ = kNever;
     holding_ = 0;
     received_ = 0;
     next_receive_ = 0;
@@ -91,8 +91,8 @@ class Usart final : public Model {
   }
 
   void on_state(StateIo& io) override {
-    io(line_, next_errors_, status_read_, holding_, shift_, received_, shifting_, sending_break_, break_, sent_at_, left_, next_receive_, idle_at_,
-       held_back_);
+    io(line_, next_errors_, status_read_, holding_, shift_, received_, shifting_, sending_break_, break_, sent_at_, next_receive_, idle_at_,
+       held_back_, rate_);
     transmit_dma_.state(io);
     receive_dma_.state(io);
   }
@@ -167,16 +167,16 @@ class Usart final : public Model {
   }
 
   Time frame_time() const {
-    if (clock_hz() == 0 || divisor() == 0) return 0;
-    return ticks_to_ns(uint64_t{half_bits()} * divisor(), 2 * clock_hz());
+    if (rate_ == 0 || divisor() == 0) return 0;
+    return ticks_to_ns(uint64_t{half_bits()} * divisor(), 2 * rate_);
   }
 
-  Time bits_time(unsigned count) const { return ticks_to_ns(uint64_t{count} * divisor(), clock_hz()); }
+  Time bits_time(unsigned count) const { return ticks_to_ns(uint64_t{count} * divisor(), rate_); }
 
   // ── Transmitting ────────────────────────────────────────────────────
 
   bool transmitting() const { return (~reg_(CR1) & (kOn | kTransmitterOn)) == 0; }
-  bool receiving() const { return (~reg_(CR1) & (kOn | kReceiverOn)) == 0 && clock_hz() != 0; }
+  bool receiving() const { return (~reg_(CR1) & (kOn | kReceiverOn)) == 0 && works(); }
 
   // With 7 data bits, the 8th is the parity.
   uint8_t data_mask() const { return (reg_(CR1) & (k9Bits | kParity)) == kParity ? 0x7F : 0xFF; }
@@ -196,7 +196,7 @@ class Usart final : public Model {
     shift_ = holding_ & data_mask();
     shifting_ = true;
     reg_(SR) = (reg_(SR) | kEmpty) & ~kComplete;
-    sent_at_ = at + frame_time();
+    sent_at_ = time_add(at, frame_time());
     chip_.send(name(), {shift_});
     schedule_next();
   }
@@ -208,7 +208,7 @@ class Usart final : public Model {
     shifting_ = sending_break_ = true;
     shift_ = 0;
     reg_(SR) &= ~kComplete;
-    sent_at_ = at + bits_time(low + 1);
+    sent_at_ = time_add(at, bits_time(low + 1));
     break_ = COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(low);
     chip_.send_flagged(name(), {0}, break_);
     schedule_next();
@@ -241,7 +241,7 @@ class Usart final : public Model {
       }
       const uint32_t arrived = line_.front();
       line_.pop_front();
-      next_receive_ += frame_time();
+      next_receive_ = time_add(next_receive_, frame_time());
       receive_byte(static_cast<uint8_t>(arrived), arrived >> 8 | next_errors_);
       next_errors_ = 0;
     }
@@ -252,7 +252,7 @@ class Usart final : public Model {
   // `line`: what is wrong with it (COSTAR_UART_*).
   void receive_byte(uint8_t data, uint32_t line) {
     if (!receiving()) return warn_once(CR1 | 1, "a byte arrives while the receiver is off: it is lost");
-    idle_at_ = chip_.now() + frame_time();
+    idle_at_ = time_add(chip_.now(), frame_time());
     if ((reg_(CR1) & kMute) != 0 && !wakes(data)) return;
     const uint32_t low = COSTAR_UART_BREAK_LENGTH(line);
     const bool is_break = (line & COSTAR_UART_BREAK) != 0;
@@ -310,17 +310,12 @@ class Usart final : public Model {
     update();
   }
 
-  // A byte that is being sent stands still while the clock is off.
+  // The bytes on the line come also while the clock is off, and are lost (take_from_line).
+  std::vector<Time*> deadlines() override { return {&sent_at_, &idle_at_}; }
+  void deadlines_moved() override { schedule_next(); }
+
   void on_clock() override {
-    if (clock_hz() == 0 && sent_at_ != kNever) {
-      left_ = std::max(sent_at_, chip_.now()) - chip_.now();
-      sent_at_ = kNever;
-      schedule_next();
-    } else if (clock_hz() != 0 && left_ != kNever) {
-      sent_at_ = chip_.now() + left_;
-      left_ = kNever;
-      schedule_next();
-    }
+    if (works()) rate_ = clock_hz();
     update();
   }
 
@@ -352,10 +347,10 @@ class Usart final : public Model {
   bool sending_break_ = false;
   uint32_t break_ = 0;        // the flags of the last one sent
   Time sent_at_ = kNever;
-  Time left_ = kNever;        // of the byte being sent, when the clock went off
   Time next_receive_ = 0;     // the next byte's end, at the earliest
   Time idle_at_ = kNever;
   bool held_back_ = false;    // by RTS
+  uint64_t rate_ = 0;         // of its clock, when that last ran
 };
 
 }  // namespace

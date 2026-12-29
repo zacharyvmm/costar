@@ -198,8 +198,8 @@ class Print {
     all(type, hz, irq_lines, params, name, held_in_reset);  // hooks say the name
   }
   void put(const target::MemorySpec& memory) {
-    const auto& [name, base, size, writable, persistent, cores] = memory;
-    all(name, base, size, writable, persistent, cores);
+    const auto& [name, base, size, writable, persistent, cores, erased] = memory;
+    all(name, base, size, writable, persistent, cores, erased);
   }
   void put(const target::AliasSpec& alias) {
     const auto& [base, target, size, cores] = alias;

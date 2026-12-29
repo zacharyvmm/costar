@@ -134,7 +134,7 @@ std::optional<Transmission> Transmission::decode(const Frame& frame) {
   t.crc_bits = frame[25];
   const size_t bits = big_endian(bytes.subspan(26, 2));
   const std::vector<uint8_t> body(frame.begin() + COSTAR_RADIO_HEADER, frame.end());
-  if (body.size() != (bits + 7) / 8 || t.crc_bits > bits) return std::nullopt;
+  if (body.size() != (bits + 7) / 8 || t.crc_bits > bits || t.address_bits > 8 * t.address.size()) return std::nullopt;
   t.body = AirBits(body, bits);
   return t;
 }

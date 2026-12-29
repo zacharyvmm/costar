@@ -1,8 +1,12 @@
 // The two watchdogs (RM0090 ch. 21 and 22).  Both reset the chip through RCC,
 // so that RCC_CSR tells firmware why, and trace `watchdog` with their name.
 //
-// IWDG runs on the LSI, by itself once started.
+// IWDG runs on the LSI, by itself once started, but for the modes in which RCC says that it
+// stands still.  Board parameter `window`: it has WINR, before which feeding it is as bad as
+// after its time.
 // WWDG runs on APB1; board: `irqs` = the early wake-up interrupt.
+#include <algorithm>
+
 #include "costar/target/stm32/rcc.hpp"
 #include "costar/target/stm32/types.hpp"
 
@@ -15,17 +19,31 @@ namespace {
 class Iwdg final : public Model {
  public:
   Iwdg(Chip& chip, const PeripheralSpec& spec)
-      : Model(chip, spec, {{KR, "KR"}, {PR, "PR"}, {RLR, "RLR", 0xFFF}, {SR, "SR"}}) {}
+      : Model(chip, spec, table(spec)) {}
 
  private:
-  enum : uint32_t { KR = 0x00, PR = 0x04, RLR = 0x08, SR = 0x0C };
+  enum : uint32_t { KR = 0x00, PR = 0x04, RLR = 0x08, SR = 0x0C, WINR = 0x10 };
   static constexpr uint32_t kFeed = 0xAAAA, kUnlock = 0x5555, kStart = 0xCCCC;
+
+  static Registers table(const PeripheralSpec& spec) {
+    Registers all = {{KR, "KR"}, {PR, "PR"}, {RLR, "RLR", 0xFFF}, {SR, "SR"}};
+    if (flag_param(spec, "window", false)) all.push_back({WINR, "WINR", 0xFFF});
+    return all;
+  }
 
   void on_reset() override {
     unlocked_ = started_ = false;
     updating_until_ = 0;
+    counted_ = 0;
+    clock_ = {};
   }
-  void on_state(StateIo& io) override { io(unlocked_, started_, updating_until_); }
+  void on_state(StateIo& io) override { io(unlocked_, started_, updating_until_, counted_, clock_); }
+
+  void clocks_changed() override {
+    if (!started_ || clock_hz_now() == clock_.hz) return;
+    counted_ = ticks();
+    run();
+  }
 
   uint32_t value(uint32_t reg) const override {
     if (reg == KR) return 0;
@@ -41,6 +59,7 @@ class Iwdg final : public Model {
         started_ = true;
         if (rcc() != nullptr) rcc()->force_lsi();
       }
+      if (value == kFeed && too_early()) return on_time();
       if (value == kStart || value == kFeed) feed();
       return;
     }
@@ -48,16 +67,34 @@ class Iwdg final : public Model {
     reg_(reg) = value & (reg == PR ? 7 : 0xFFF);
     // The new value takes up to 5 LSI cycles to reach the counter.
     if (chip_.now() >= updating_until_) reg_(SR) = 0;
-    reg_(SR) |= reg == PR ? 1 : 2;
-    updating_until_ = chip_.now() + ticks_to_ns(5, lsi_hz());
+    reg_(SR) |= reg == PR ? 1 : reg == RLR ? 2 : 4;
+    updating_until_ = time_add(chip_.now(), ticks_to_ns(5, std::max<uint64_t>(clock_hz_now(), 1)));
+    if (reg == WINR) feed();  // which reloads the counter
   }
 
-  uint64_t lsi_hz() const { return rcc() != nullptr ? rcc()->lsi_hz() : 32'000; }
+  uint64_t clock_hz_now() const { return rcc() != nullptr ? rcc()->watchdog_clock() : 32'000; }
+  // Of its clock, since it was fed.
+  uint64_t ticks() const { return counted_ + clock_.ticks(chip_.now()); }
+
+  uint64_t divisor() const { return uint64_t{4} << std::min(reg_(PR), 6u); }
+
+  // The counter is still above the window.
+  bool too_early() const {
+    if (!started_ || !has(WINR) || reg_(WINR) >= reg_(RLR)) return false;
+    return ticks() / divisor() < reg_(RLR) - reg_(WINR);
+  }
 
   void feed() {
     if (!started_) return;
-    const uint64_t divisor = uint64_t{4} << std::min(reg_(PR), 6u);
-    chip_.schedule(*this, chip_.now() + ticks_to_ns(divisor * (reg_(RLR) + 1), lsi_hz()));
+    counted_ = 0;
+    run();
+  }
+
+  // Goes on from `counted_`, at the clock there is now.
+  void run() {
+    clock_ = {chip_.now(), clock_hz_now()};
+    const uint64_t all = divisor() * (reg_(RLR) + 1);
+    chip_.schedule(*this, clock_.at(all - std::min(counted_, all)));
   }
 
   void on_time() override {
@@ -69,6 +106,8 @@ class Iwdg final : public Model {
   bool unlocked_ = false;
   bool started_ = false;
   Time updating_until_ = 0;
+  uint64_t counted_ = 0;  // cycles of its clock since it was fed, until clock_ started
+  TickClock clock_;
 };
 
 // ── Window watchdog ───────────────────────────────────────────────────

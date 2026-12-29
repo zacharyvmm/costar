@@ -200,6 +200,7 @@ CortexM::Raised CortexM::access(Access kind, bool write, uint32_t address, unsig
   }
   if (done) {
     if (!watchpoints_.empty() && kind != Access::Vector) check_watchpoints(address, size, write);
+    if (cache_check_ && kind != Access::Vector) check_cached(write, address, size);
     return {};
   }
 
@@ -296,6 +297,7 @@ void CortexM::remember(bool write, uint32_t address, bool is_privileged) {
   if (find_watchpoint(address & ~(Bus::kPageSize - 1), Bus::kPageSize, write) != nullptr) return;
   if (write && pages_by_host_.contains(host)) return;  // stores there may change decoded instructions
   if (config_.has_bitband && (address >> 25 == 0x11 || address >> 25 == 0x21)) return;
+  if (cache_check_ && cache_policy(address) != CacheCheck::Policy::Uncached) return;
 
   const Permission permission = protect(address, write, false, is_privileged, secure_, mpu_bypassed(secure_));
   if (isa_.v8 && permission.device) return;  // unaligned accesses fault
@@ -309,6 +311,56 @@ void CortexM::remember(bool write, uint32_t address, bool is_privileged) {
   auto& entries = write ? view_->write : view_->read;
   entries[(address >> Bus::kPageBits) % kDirectEntries] = {
       first, last - first - 3, reinterpret_cast<uintptr_t>(host) - (address & ~(Bus::kPageSize - 1))};
+}
+
+// ── What the data cache may hold ──────────────────────────────────────
+
+// By the MPU's region or the default memory map (Armv7-M ARM, B3.1 and B3.5.9).
+CacheCheck::Policy CortexM::cache_policy(uint32_t address) const {
+  using enum CacheCheck::Policy;
+  const bool on = (bank_[0].ccr >> 16 & 1) != 0;
+  const bool in_tcm = address < config_.itcm_kb << 10 || address - 0x2000'0000 < config_.dtcm_kb << 10;
+  if (!on || in_tcm) return Uncached;
+  const bool shared_is_through = (cache_control_ & 1) != 0, always_through = (cache_control_ & 4) != 0;  // SIWT, FORCEWT
+  const auto written_back = [&](CacheCheck::Policy policy) { return always_through ? WriteThrough : policy; };
+
+  const Permission permission = protect(address, false, false, true, false, mpu_bypassed(false));
+  if (!permission.region) {
+    switch (address >> 29) {
+      case 0:
+      case 4: return WriteThrough;
+      case 1:
+      case 3: return written_back(WriteBackAllocate);
+      default: return Uncached;
+    }
+  }
+  const uint32_t attributes = bank_[0].mpu_attributes[*permission.region];
+  const uint32_t type = attributes >> 19 & 7;
+  const bool shared = (attributes >> 18 & 1) != 0;
+  const uint32_t cached = attributes >> 16 & 3;  // C, B
+  CacheCheck::Policy policy = Uncached;
+  if (type >= 4) {  // TEX[1:0] is for outer caches
+    policy = cached == 0 ? Uncached : cached == 1 ? written_back(WriteBackAllocate) : cached == 2 ? WriteThrough
+                                                                                                  : written_back(WriteBack);
+  } else if (type == 0 && cached >= 2) {
+    policy = cached == 2 ? WriteThrough : written_back(WriteBack);
+  } else if (type == 1 && cached == 3) {
+    policy = written_back(WriteBackAllocate);
+  }
+  if (shared && policy != Uncached) return shared_is_through ? WriteThrough : Uncached;
+  return policy;
+}
+
+void CortexM::check_cached(bool write, uint32_t address, unsigned size) {
+  const CacheCheck::Policy policy = cache_policy(address);
+  if (write) return cache_check_->core_write(address, size, policy, s.r[15]);
+  if (const auto problem = cache_check_->core_read(address, size, policy)) report(address, *problem);
+}
+
+void CortexM::dma_accessed(uint32_t address, uint32_t size, bool write) {
+  if (!cache_check_) return;
+  const auto problem = write ? cache_check_->dma_write(address, size) : cache_check_->dma_read(address, size);
+  if (problem) report(address, *problem);
 }
 
 // ── Exclusive accesses ────────────────────────────────────────────────

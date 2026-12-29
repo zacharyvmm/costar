@@ -18,6 +18,7 @@ add_executable(costar_target_tests ../main.cpp
   links_test.cpp
   usb_test.cpp
   lookahead_test.cpp
+  i2c_let_go_test.cpp
   nrf_core_test.cpp
   nrf_serial_test.cpp
   nrf_analog_test.cpp
@@ -33,11 +34,19 @@ add_executable(costar_target_tests ../main.cpp
   serial_world_test.cpp
   session_stops_test.cpp
   session_test.cpp
+  spoilt_messages_test.cpp
   stm32_bus_test.cpp
   stm32_core_test.cpp
+  stm32_f1_test.cpp
+  stm32_families_test.cpp
   stm32_models_test.cpp
+  stm32_clocks_test.cpp
+  stm32_flash_test.cpp
+  stm32_modes_test.cpp
+  stm32_newer_parts_test.cpp
   stm32_storage_net_test.cpp
   stm32_timer_test.cpp
+  stm32_v2_test.cpp
   stm32_world_test.cpp
   system_test.cpp
   translate_test.cpp
@@ -61,7 +70,8 @@ foreach(case IN ITEMS "freertos=arm: FreeRTOS keeps*" "instructions=arm: random 
                       "snapshots=arm: a snapshot at any time*" "worlds=random worlds run*" "cores=cores:*"
                       "rp2040_snapshots=rp2040: a snapshot at any time*" "rp2040=rp2040:*"
                       "translate_freertos=translate: FreeRTOS*" "translate_arm_random=translate: random Arm*"
-                      "translate_arm=translate: *Arm*" "translate=translate:*")
+                      "translate_arm=translate: *Arm*" "translate=translate:*"
+                      "two_boards=two boards:*" "stm32_clocks=stm32* clocks:*" "stm32_flash=stm32* flash:*" "stm32=stm32*")
   string(REGEX MATCH "^([a-z0-9_]+)=(.*)$" matched "${case}")
   add_test(NAME costar_target_tests_${CMAKE_MATCH_1} COMMAND costar_target_tests "-tc=${CMAKE_MATCH_2}" "-tce=${taken}")
   set_tests_properties(costar_target_tests_${CMAKE_MATCH_1} PROPERTIES TIMEOUT 1800)
@@ -249,13 +259,20 @@ if(COSTAR_ARM_ZEPHYR_TESTS)
   endforeach()
 endif()
 
+# The tool that compares boards with devicetrees, on some of the test's own.
+if(Python3_FOUND AND Python3_VERSION VERSION_GREATER_EQUAL 3.11)  # for tomllib
+  add_test(NAME from_devicetree COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/from_devicetree_test.py)
+endif()
+
 # The boards against their sources, where those are installed: Zephyr's
 # devicetrees, and the vendors' SVD files (-DCOSTAR_SVD_DIR=<directory with
-# STM32F407.svd, nrf52840.svd ...>).
+# STM32F407.svd, nrf52840.svd ...>).  Without the STM32 HAL module the first can compare
+# only Nordic's, and counts as skipped.
 if(COSTAR_ZEPHYR_BASE AND COSTAR_ZEPHYR_PYTHON)
   add_test(NAME boards_agree_with_devicetree COMMAND ${COSTAR_ZEPHYR_PYTHON}
-    ${CMAKE_CURRENT_SOURCE_DIR}/boards_devicetree_test.py ${COSTAR_ZEPHYR_BASE} ${COSTAR_HAL_STM32})
-  set_tests_properties(boards_agree_with_devicetree PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    ${CMAKE_CURRENT_SOURCE_DIR}/boards_devicetree_test.py ${COSTAR_ZEPHYR_BASE} ${COSTAR_HAL_STM32}
+    --load $<TARGET_FILE:costar_dump_registers>)
+  set_tests_properties(boards_agree_with_devicetree PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 add_executable(costar_dump_registers dump_registers.cpp)
 target_link_libraries(costar_dump_registers PRIVATE costar)
@@ -267,7 +284,10 @@ costar_instrument(costar_run_board)
 set(COSTAR_SVD_DIR "" CACHE PATH "Directory of the chips' SVD files, to check the models against")
 if(COSTAR_SVD_DIR AND Python3_FOUND)
   foreach(board IN ITEMS stm32f4_disco:STM32F407 nucleo_f401re:STM32F401 nucleo_f411re:STM32F411
-                         nucleo_f429zi:STM32F429 nucleo_f446re:STM32F446 nrf52840dk:nrf52840 rpi_pico:RP2040)
+                         nucleo_f429zi:STM32F429 nucleo_f446re:STM32F446 nucleo_f072rb:STM32F072x
+                         nucleo_f091rc:STM32F091x nucleo_f103rb:STM32F103xx nucleo_f303re:STM32F303 nucleo_g071rb:STM32G071
+                         nucleo_g0b1re:STM32G0B1 nucleo_g474re:STM32G474xx nucleo_l073rz:STM32L0x3 nucleo_l432kc:STM32L4x2
+                         nucleo_l476rg:STM32L4x6 nrf52840dk:nrf52840 rpi_pico:RP2040)
     string(REPLACE ":" ";" board ${board})
     list(GET board 0 name)
     list(GET board 1 chip)
@@ -277,9 +297,11 @@ if(COSTAR_SVD_DIR AND Python3_FOUND)
 endif()
 
 # Other people's firmware on the boards (drivers/run_suites.py).  Off by default:
-# they are 38 Zephyr builds and over a hundred of ST's examples.
+# they are some 200 Zephyr builds and hundreds of ST's examples.
 option(COSTAR_STM32_DRIVER_TESTS "Test the STM32 boards with Zephyr's driver tests and ST's examples" OFF)
-set(COSTAR_CUBE_F4 "" CACHE PATH "A clone of STM32CubeF4 with its submodules, for its examples")
+foreach(family IN ITEMS F4 L4 G0 F1)
+  set(COSTAR_CUBE_${family} "" CACHE PATH "A clone of STM32Cube${family} with its submodules, for its examples")
+endforeach()
 set(COSTAR_PICO_EXAMPLES "" CACHE PATH "A clone of Raspberry Pi's pico-examples, to run them")
 set(COSTAR_PICO_SDK "" CACHE PATH "A clone of pico-sdk, for COSTAR_PICO_EXAMPLES")
 if(COSTAR_STM32_DRIVER_TESTS)
@@ -289,16 +311,19 @@ if(COSTAR_STM32_DRIVER_TESTS)
     add_test(NAME stm32_zephyr_drivers COMMAND ${COSTAR_ZEPHYR_PYTHON} ${run_suites} zephyr
       ${COSTAR_ZEPHYR_BASE} $<TARGET_FILE:costar_run_board> ${suites_dir}/zephyr)
   endif()
-  if(COSTAR_CUBE_F4 AND Python3_FOUND)
-    add_test(NAME stm32_cube_examples COMMAND ${Python3_EXECUTABLE} ${run_suites} cube
-      ${COSTAR_CUBE_F4} $<TARGET_FILE:costar_run_board> ${suites_dir}/cube)
-  endif()
+  foreach(family IN ITEMS F4 L4 G0 F1)
+    if(COSTAR_CUBE_${family} AND Python3_FOUND)
+      add_test(NAME stm32_cube_examples_${family} COMMAND ${Python3_EXECUTABLE} ${run_suites} cube
+        ${COSTAR_CUBE_${family}} $<TARGET_FILE:costar_run_board> ${suites_dir}/cube)
+    endif()
+  endforeach()
   if(COSTAR_PICO_EXAMPLES AND COSTAR_PICO_SDK AND Python3_FOUND)
     add_test(NAME pico_examples COMMAND ${CMAKE_COMMAND} -E env PICO_SDK_PATH=${COSTAR_PICO_SDK}
       ${Python3_EXECUTABLE} ${run_suites} pico ${COSTAR_PICO_EXAMPLES} $<TARGET_FILE:costar_run_board>
       ${suites_dir}/pico)
   endif()
-  foreach(test IN ITEMS stm32_zephyr_drivers stm32_cube_examples pico_examples)
+  foreach(test IN ITEMS stm32_zephyr_drivers stm32_cube_examples_F4 stm32_cube_examples_L4 stm32_cube_examples_G0
+                        stm32_cube_examples_F1 pico_examples)
     if(TEST ${test})
       set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77 LABELS stm32-drivers TIMEOUT 7200)
     endif()

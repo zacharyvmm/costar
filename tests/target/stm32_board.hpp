@@ -4,6 +4,7 @@
 // the bus accesses, by register names, and says how much time passes.
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <format>
 #include <functional>
 #include <map>
@@ -27,13 +28,20 @@ struct SleepingCore : Core {
   uint64_t count = 0;
   std::set<unsigned> lines;
   std::map<unsigned, unsigned> edges;  // times each line went high
+  bool deep = false;                   // asleep with SLEEPDEEP
+  bool clock_stopped = false;
+  unsigned events = 0;  // that the chip sent
+  unsigned resets = 0;
 
-  void reset(uint32_t) override {}
+  void reset(uint32_t) override { deep = false, ++resets; }
   void run(uint64_t budget) override { count += budget; }
   void request_stop() override {}
   uint64_t cycles() const override { return count; }
   uint64_t idle_cycles() const override { return UINT64_MAX; }
   void skip(uint64_t n) override { count += n; }
+  bool sleeps_deeply() const override { return deep; }
+  void stop_timers(bool stopped) override { clock_stopped = stopped; }
+  void receive_event() override { ++events; }
   void set_irq(unsigned line, bool level) override {
     if (level) edges[line] += lines.insert(line).second; else lines.erase(line);
   }
@@ -49,7 +57,12 @@ struct SleepingCore : Core {
   void state(StateIo& io) override { io(count); }
 };
 
-inline BoardSpec shipped_board(const std::string& name) { return load_board(COSTAR_BOARDS_DIR "/" + name + ".toml"); }
+// The file is read once: some tests make thousands of boards.
+inline const BoardSpec& shipped_board(const std::string& name) {
+  static std::map<std::string, BoardSpec> boards;
+  const auto known = boards.find(name);
+  return known != boards.end() ? known->second : boards.emplace(name, load_board(COSTAR_BOARDS_DIR "/" + name + ".toml")).first->second;
+}
 
 class TestBoard : private Outside {
  public:
@@ -68,6 +81,10 @@ class TestBoard : private Outside {
   // ── Firmware's side ─────────────────────────────────────────────────
   // "usart2.CR1"
   uint32_t address(const std::string& reg) {
+    const auto known = addresses_.find(reg);
+    return known != addresses_.end() ? known->second : addresses_.emplace(reg, find_address(reg)).first->second;
+  }
+  uint32_t find_address(const std::string& reg) {
     const size_t dot = reg.find('.');
     const std::string name = reg.substr(0, dot);
     for (const PeripheralSpec& part : spec_.peripherals) {
@@ -90,6 +107,10 @@ class TestBoard : private Outside {
       }
     }
     throw std::invalid_argument("no register " + reg);
+  }
+  bool has(const std::string& reg) {
+    const auto* model = dynamic_cast<const stm32::Model*>(system_.find(reg.substr(0, reg.find('.'))));
+    return model != nullptr && std::ranges::any_of(model->registers(), [&](const stm32::Register& r) { return r.name == reg.substr(reg.find('.') + 1); });
   }
   uint32_t read(uint32_t address, unsigned width = 4) {
     uint32_t value = 0;
@@ -117,14 +138,34 @@ class TestBoard : private Outside {
   // Switch on the bus clocks of these parts.
   void clock(std::initializer_list<std::string> parts) {
     for (const std::string& name : parts) {
-      const stm32::Gate& gate = dynamic_cast<stm32::Model&>(*system_.find(name)).clock_gate();
-      static const std::map<stm32::Gate::Bus, std::string> kRegisters{{stm32::Gate::Bus::Ahb1, "rcc.AHB1ENR"},
-                                                                      {stm32::Gate::Bus::Ahb2, "rcc.AHB2ENR"},
-                                                                      {stm32::Gate::Bus::Ahb3, "rcc.AHB3ENR"},
-                                                                      {stm32::Gate::Bus::Apb1, "rcc.APB1ENR"},
-                                                                      {stm32::Gate::Bus::Apb2, "rcc.APB2ENR"}};
-      set(kRegisters.at(gate.bus), 1u << gate.bit);
+      if (const auto [reg, bit] = enable_bit(name); bit != 0) set(reg, bit);
     }
+  }
+  void stop_clock(const std::string& part) {
+    const auto [reg, bit] = enable_bit(part);
+    REQUIRE(bit != 0);
+    clear(reg, bit);
+  }
+  // Of RCC's registers; or 0 for a part that always has its clock.
+  std::pair<std::string, uint32_t> enable_bit(const std::string& part) {
+    const stm32::Gate& gate = dynamic_cast<stm32::Model&>(*system_.find(part)).clock_gate();
+    using Bus = stm32::Gate::Bus;
+    if (gate.bus == Bus::None) return {};
+    static const std::map<Bus, std::vector<std::string>> kNames{
+        {Bus::Ahb1, {"AHB1ENR", "AHBENR"}}, {Bus::Ahb2, {"AHB2ENR"}}, {Bus::Ahb3, {"AHB3ENR"}}, {Bus::Ahb4, {"AHB4ENR"}},
+        {Bus::Apb1, {"APB1ENR", "APB1ENR1", "APBENR1", "APB1LENR"}}, {Bus::Apb1High, {"APB1ENR2", "APB1HENR"}},
+        {Bus::Apb2, {"APB2ENR", "APBENR2"}}, {Bus::Apb3, {"APB3ENR"}}, {Bus::Apb4, {"APB4ENR"}}, {Bus::Iop, {"IOPENR"}}};
+    const std::vector<std::string>& names = kNames.at(gate.bus);
+    const stm32::Registers& known = dynamic_cast<stm32::Model&>(*system_.find("rcc")).registers();
+    const auto fits = [&](const stm32::Register& r) { return std::ranges::find(names, r.name) != names.end(); };
+    return {"rcc." + std::ranges::find_if(known, fits)->name, 1u << gate.bit};
+  }
+
+  // The core sleeps with SLEEPDEEP, or wakes.
+  void sleep_deeply(bool deep = true) {
+    core().deep = deep;
+    system_.run(now());
+    run_ns(1);
   }
 
   // ── Time ────────────────────────────────────────────────────────────
@@ -136,11 +177,17 @@ class TestBoard : private Outside {
   void run_ns(Time time) { run_until(system_.now() + time); }
   void run_us(Time time) { run_ns(time * 1'000); }
   void run_ms(Time time) { run_ns(time * 1'000'000); }
+  // The core's clock now, as the cycles of a millisecond tell it.
+  uint64_t core_hz() {
+    const uint64_t before = core().count;
+    run_ms(1);
+    return (core().count - before) * 1000;
+  }
   // Until the masked register has this value; how long it took.
   Time wait(const std::string& reg, uint32_t mask, uint32_t value, Time timeout_us = 1'000'000, Time step_ns = 100) {
     const Time start = now();
     while ((read(reg) & mask) != value) {
-      REQUIRE_MESSAGE(now() - start < timeout_us * 1'000, reg << " never became as expected: it is " << read(reg));
+      if (now() - start >= timeout_us * 1'000) FAIL(reg << " never became as expected: it is " << read(reg));
       run_ns(step_ns);
     }
     return now() - start;
@@ -160,6 +207,8 @@ class TestBoard : private Outside {
   }
   uint32_t medium = 0;  // what its channels are on
   uint32_t output(const std::string& device, uint32_t reg) { return outputs_[{device, reg}]; }
+  // What a GPIO port does to its pins, as machines wired to it are told.
+  PinDrive drive(const std::string& port) { return drives_[port]; }
   // Called with each frame as it is sent; what it returns is received after
   // `latency` ns.
   void answer(const std::string& device, std::function<std::vector<Frame>(const Frame&)> with) { answers_[device] = std::move(with); }
@@ -189,7 +238,7 @@ class TestBoard : private Outside {
   static const Catalog& types() {
     static const Catalog all = [] {
       Catalog types = catalog();
-      for (const char* core : {"cortex-m0plus", "cortex-m4", "rv32", "rv32imac"}) {
+      for (const char* core : {"cortex-m0", "cortex-m0plus", "cortex-m3", "cortex-m4", "rv32", "rv32imac"}) {
         types.cores[core] = [](Chip&, Bus&, const CoreSpec&) { return std::make_unique<SleepingCore>(); };
       }
       return types;
@@ -211,6 +260,7 @@ class TestBoard : private Outside {
     events_.push_back(std::format("{} {}.{}={}", at, device, reg, value));
     outputs_[{std::string(device), reg}] = value;
   }
+  void drive_pins(Time, std::string_view device, const PinDrive& drive) override { drives_[std::string(device)] = drive; }
   void trace(Time at, std::string_view label, uint32_t, std::string text) override {
     events_.push_back(std::format("{} {}: {}", at, label, text));
     traces_.push_back(std::format("{}: {}", label, text));
@@ -218,9 +268,11 @@ class TestBoard : private Outside {
   void log(Time, std::string_view) override {}
 
   BoardSpec spec_;
+  std::map<std::string, uint32_t> addresses_;  // of registers that the test has used
   std::map<std::string, std::vector<Sent>> sent_;
   std::map<std::string, std::vector<uint32_t>> sent_flags_;
   std::map<std::pair<std::string, uint32_t>, uint32_t> outputs_;
+  std::map<std::string, PinDrive> drives_;
   std::map<std::string, std::function<std::vector<Frame>(const Frame&)>> answers_;
   std::vector<std::string> traces_, events_;
   System system_;

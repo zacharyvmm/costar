@@ -282,6 +282,7 @@ class System final : private Chip {
   uint64_t serial() const override { return serial_; }
   void set_core_clock(uint64_t hz) override;
   void request_reset() override;
+  void send_event() override;
   void send(std::string_view device, Frame frame) override { send_flagged(device, std::move(frame), 0); }
   void send_flagged(std::string_view device, Frame frame, uint32_t flags) override;
   void set_output(std::string_view device, uint32_t reg, uint32_t value) override;
@@ -294,6 +295,7 @@ class System final : private Chip {
 
   Lane& add_core(const CoreSpec& spec, Bus& bus);
   std::vector<unsigned> all_or(const CoreList& cores) const;
+  void tell_caches(const Bus& bus, uint32_t address, uint32_t size, bool write);
   // For a peripheral that sees the chip as core `lane` does.
   bool read_for_dma(size_t lane, uint32_t address, std::span<uint8_t> to);
   bool write_for_dma(size_t lane, uint32_t address, std::span<const uint8_t> from);
@@ -311,6 +313,7 @@ class System final : private Chip {
   void stands() { if (stop_handler_ != nullptr) stop_handler_->stands(); }
   void run_core(uint64_t budget);
   void run_deadlines();
+  void follow_sleep();
   void find_next_deadline();
   Time time_at(uint64_t cycles) const { return time_at(Clock{hz_, base_cycles_, base_time_}, cycles); }
   static Time time_at(const Clock& clock, uint64_t cycles);
@@ -391,6 +394,8 @@ class System final : private Chip {
   Time sent_at_ = 0;   // the first time in a run
   bool reset_requested_ = false;
   bool held_ = false;  // in reset
+  bool deeply_asleep_ = false;  // as the peripherals know it
+  bool clock_stopped_ = false;
   std::optional<int> status_;
   Time stopped_at_ = 0;
   std::string failure_;

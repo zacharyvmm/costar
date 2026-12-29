@@ -33,6 +33,16 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install -r "$RUNNER_TEMP/zephyr/scripts/requirements-base.txt"
 
+      # Zephyr's STM32 devicetrees include its pin files.
+      - name: Fetch the devicetree files of Zephyr's STM32 HAL
+        run: |
+          revision=$("$RUNNER_TEMP/venv/bin/python" -c 'import sys, yaml; print(next(p["revision"] for p in yaml.safe_load(open(sys.argv[1]))["manifest"]["projects"] if p["name"] == "hal_stm32"))' "$RUNNER_TEMP/zephyr/west.yml")
+          git init -q "$RUNNER_TEMP/hal_stm32"
+          cd "$RUNNER_TEMP/hal_stm32"
+          git sparse-checkout set dts
+          git fetch --depth 1 --filter=blob:none https://github.com/zephyrproject-rtos/hal_stm32.git "$revision"
+          git -c advice.detachedHead=false checkout FETCH_HEAD
+
       - name: Install the Python client's and twister's requirements
         run: '"$RUNNER_TEMP/venv/bin/pip" install "setuptools>=77" grpcio grpcio-tools pytest natsort ply junitparser'
 
@@ -41,6 +51,7 @@ jobs:
           cmake -S . -B build -G Ninja
           -DCOSTAR_ZEPHYR_BASE="$RUNNER_TEMP/zephyr"
           -DCOSTAR_ZEPHYR_PYTHON="$RUNNER_TEMP/venv/bin/python"
+          -DCOSTAR_HAL_STM32="$RUNNER_TEMP/hal_stm32"
           -DCOSTAR_BUILD_GRPC=ON
           -DCOSTAR_PYTHON="$RUNNER_TEMP/venv/bin/python"
 

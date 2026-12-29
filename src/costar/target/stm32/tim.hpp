@@ -11,7 +11,7 @@
 
 namespace costar::target::stm32 {
 
-// The timers TIM1 to TIM14 (RM0090 ch. 17-20): counting up, down and
+// The timers TIM1 to TIM22 (RM0090 ch. 17-20, RM0440 ch. 28-31): counting up, down and
 // centre-aligned, one-pulse, compare and PWM, input capture, encoder and other
 // slave modes, triggers between timers, repetition counter and break.
 //
@@ -30,15 +30,20 @@ namespace costar::target::stm32 {
 //             encoder there in one step, without edges on TI1 and TI2
 //
 // Input filters and prescalers other than the capture prescaler have no effect,
-// as edges are clean.  Unsupported: the hall sensor interface, OCREF clear and
-// preloaded commutation.
+// as edges are clean.  Unsupported: OCREF clear, and of the later timers channels
+// 5 and 6, the output modes above PWM 2 and the slave modes above reset + trigger.
 //
-// Board: `irqs` = the interrupt, or break, update, trigger and commutation,
-// capture/compare of an advanced timer.  Parameters:
+// Board: `irqs` = the interrupt; of an advanced timer also: capture/compare apart from the
+// rest (two), or break, update, trigger and commutation, capture/compare (four).
+// Parameters:
 //   channels   0, 1, 2 or 4
 //   bits       16 or 32
 //   advanced   dead time, break, repetition and complementary outputs
-//   triggers   the timers behind ITR0 to ITR3: "tim1 tim8 tim3 tim4"
+//   triggers   the timers behind ITR0 on: "tim1 tim8 tim3 tim4"; "-" for something else
+//   layout     f4 (also the F0's and F1's), l0, f3, l4, wb, g0, g4 or h7 (also the F7's)
+//   clock_inputs      the oscillators that TISEL or OR connects to TI1: "1:lsi 2:lse 4:msi 5:hse"
+//                     (hse: divided as for the RTC)
+//   clock_input_bit   where OR has that field (0)
 class Timer final : public Model, public TriggerSource, public TriggerListener {
  public:
   Timer(Chip& chip, const PeripheralSpec& spec);
@@ -68,6 +73,7 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   void on_reset() override;
   void on_clock() override;
   void clocks_changed() override;
+  void clocks_settled() override;
   void on_time() override;
   void connect() override;
   void on_state(StateIo& io) override;
@@ -75,6 +81,7 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   void write_control(uint32_t value);
   void write_events(uint32_t value);
   void write_slave_mode(uint32_t value);
+  void select_inputs(uint32_t value);
   void continue_burst();
 
   // ── Counting ────────────────────────────────────────────────────────
@@ -82,6 +89,8 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   bool down() const;
   bool centre_aligned() const;
   uint32_t slave_mode() const;
+  uint32_t selected_trigger() const;
+  Timer* master(uint32_t selected) const;
   bool counts_clock() const;
   void sync();
   void restart_clock();
@@ -104,12 +113,16 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   void trigger_input();
   void set_gate(bool open);
   void follow_references();
+  uint32_t master_mode(unsigned trigger_output) const;
+  void fire_outputs(uint32_t mode);
   void break_outputs();
   void commutate();
   void load_commutation();
 
   // ── Inputs ──────────────────────────────────────────────────────────
   void edge(unsigned input, bool level);
+  void external_edge(bool level);
+  void see_inputs();
   void capture(unsigned channel);
   bool wants_edge(unsigned channel, bool level) const;
   void encoder_edge(unsigned input, bool level);
@@ -137,8 +150,13 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   const uint32_t max_;
   const bool advanced_;
   const std::string remap_;
+  // What the families after the F4 add, and where they have it.
+  const bool selects_inputs_, extended_, long_triggers_;
+  const uint32_t dcr_, dmar_, selection_;  // selection_: the register that chooses inputs
+  const unsigned selection_bit_;
+  std::array<std::string, 8> clock_inputs_;
   std::vector<std::string> trigger_names_;
-  std::array<Timer*, 4> triggers_{};
+  std::array<Timer*, 14> triggers_{};
   std::array<DmaRequest, 7> dma_;  // update, channels 1 to 4, commutation, trigger
 
   // The counter was count_ when clock_ had made ticks_ ticks.  A count takes
@@ -157,11 +175,12 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   // CCER and OCxM as of the last commutation event, if they wait for one.
   uint32_t commutated_enables_ = 0;
   std::array<uint32_t, 4> commutated_modes_{};
-  bool trigger_level_ = false;  // of TRGO
+  std::array<bool, 2> trigger_levels_{};  // of TRGO and TRGO2
   bool gate_ = false;         // gated mode: the trigger input's level
   uint32_t pins_ = 0;         // levels of the channels' pins
   uint32_t inputs_ = 0;       // levels of TI1 to TI4
-  bool etr_ = false, break_ = false;
+  bool etr_pin_ = false, etr_ = false;  // the pin's level, and the one that it knows of
+  bool break_ = false;
   std::array<uint32_t, 4> captures_{};  // edges since the last capture
   TickClock input_clock_;               // the oscillator that OR connects
   Time input_due_ = kNever;             // its next edge
@@ -169,6 +188,7 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   std::array<Output, 4> shown_{};
   uint32_t burst_line_ = 0, burst_left_ = 0, burst_index_ = 0;
   bool syncing_ = false;
+  bool starts_ = false;  // its clock does, and it is to look at its inputs then
 };
 
 }  // namespace costar::target::stm32

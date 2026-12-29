@@ -11,17 +11,20 @@ namespace {
 
 enum : uint32_t {
   MODER = 0x00, OTYPER = 0x04, OSPEEDR = 0x08, PUPDR = 0x0C, IDR = 0x10, ODR = 0x14, BSRR = 0x18, LCKR = 0x1C,
-  AFRL = 0x20, AFRH = 0x24,
+  AFRL = 0x20, AFRH = 0x24, BRR = 0x28, ASCR = 0x2C,
 };
-constexpr uint32_t kInput = 0, kOutput = 1, kAnalog = 3;
+constexpr uint32_t kOutput = 1, kAnalog = 3;
 constexpr uint32_t kLockKey = bit(16);
 
 Registers table(const PeripheralSpec& spec) {
   // Port A and B come up with the debugger's pins configured.
   const auto reset = [&](std::string_view key) { return static_cast<uint32_t>(int_param(spec, key, 0)); };
-  return {{MODER, "MODER", reset("reset_MODER")}, {OTYPER, "OTYPER"},
-          {OSPEEDR, "OSPEEDR", reset("reset_OSPEEDR")}, {PUPDR, "PUPDR", reset("reset_PUPDR")},
-          {IDR, "IDR"}, {ODR, "ODR"}, {BSRR, "BSRR"}, {LCKR, "LCKR"}, {AFRL, "AFRL"}, {AFRH, "AFRH"}};
+  Registers all = {{MODER, "MODER", reset("reset_MODER")}, {OTYPER, "OTYPER"},
+                   {OSPEEDR, "OSPEEDR", reset("reset_OSPEEDR")}, {PUPDR, "PUPDR", reset("reset_PUPDR")},
+                   {IDR, "IDR"}, {ODR, "ODR"}, {BSRR, "BSRR"}, {LCKR, "LCKR"}, {AFRL, "AFRL"}, {AFRH, "AFRH"}};
+  if (flag_param(spec, "brr", false)) all.push_back({BRR, "BRR"});
+  if (flag_param(spec, "ascr", false)) all.push_back({ASCR, "ASCR"});
+  return all;
 }
 
 // The pins whose 2-bit field in a register has this value.
@@ -35,8 +38,10 @@ uint32_t pins_with(uint32_t fields, uint32_t wanted) {
 
 }  // namespace
 
-Gpio::Gpio(Chip& chip, const PeripheralSpec& spec)
-    : Model(chip, spec, table(spec)), pulled_up_(static_cast<uint32_t>(int_param(spec, "pulled_up", 0)) & kPins) {
+Gpio::Gpio(Chip& chip, const PeripheralSpec& spec) : Gpio(chip, spec, table(spec)) {}
+
+Gpio::Gpio(Chip& chip, const PeripheralSpec& spec, Registers registers)
+    : Model(chip, spec, std::move(registers)), pulled_up_(static_cast<uint32_t>(int_param(spec, "pulled_up", 0)) & kPins) {
   if (name().size() != 5 || !name().starts_with("gpio")) throw std::invalid_argument(name() + ": a port is named gpioa, gpiob, ...");
   for (const std::string& text : words(text_param(spec, "jumpers", ""))) {
     const size_t colon = text.find(':');
@@ -71,8 +76,8 @@ void Gpio::on_reset() {
 
 uint32_t Gpio::value(uint32_t reg) const {
   switch (reg) {
-    case IDR: return levels_ & ~pins_in_mode(kAnalog);  // an analog pin's input buffer is off
-    case BSRR: return 0;
+    case IDR: return levels();
+    case BSRR: case BRR: return 0;
     default: return reg_(reg);
   }
 }
@@ -81,50 +86,52 @@ void Gpio::on_write(uint32_t reg, uint32_t value) {
   switch (reg) {
     case IDR: return;
     case BSRR: reg_(ODR) = ((reg_(ODR) & ~(value >> 16)) | value) & kPins; break;
+    case BRR: reg_(ODR) &= ~value; break;
     case ODR: reg_(ODR) = value & kPins; break;
-    case OTYPER: reg_(OTYPER) = keep_locked(OTYPER, value & kPins); break;
-    case LCKR: return write_lock(value);
-    default: reg_(reg) = keep_locked(reg, value);
+    case OTYPER: reg_(OTYPER) = keep_locked(LCKR, OTYPER, value & kPins, 1, 0); break;
+    case LCKR: return write_lock(LCKR, value);
+    case AFRL: reg_(AFRL) = keep_locked(LCKR, AFRL, value, 4, 0); break;
+    case AFRH: reg_(AFRH) = keep_locked(LCKR, AFRH, value, 4, 8); break;
+    case ASCR: reg_(ASCR) = value & kPins; break;
+    default: reg_(reg) = keep_locked(LCKR, reg, value, 2, 0);
   }
   refresh();
 }
 
-// `value` for a configuration register, with the fields of locked pins as
-// they are.
-uint32_t Gpio::keep_locked(uint32_t reg, uint32_t value) const {
-  if ((reg_(LCKR) & kLockKey) == 0) return value;
-  const unsigned width = reg == OTYPER ? 1 : reg == AFRL || reg == AFRH ? 4 : 2;
-  const unsigned first_pin = reg == AFRH ? 8 : 0;
+uint32_t Gpio::keep_locked(uint32_t lock_reg, uint32_t reg, uint32_t value, unsigned width, unsigned first_pin) const {
+  const uint32_t lock = reg_(lock_reg);
+  if ((lock & kLockKey) == 0) return value;
   uint32_t locked = 0;
-  for (unsigned pin = first_pin; pin < first_pin + std::min(16u, 32 / width); ++pin) {
-    if (pin < 16 && (reg_(LCKR) & bit(pin)) != 0) locked |= ((1u << width) - 1) << (pin - first_pin) * width;
+  for (unsigned pin = first_pin; pin < std::min(first_pin + 32 / width, 16u); ++pin) {
+    if ((lock & bit(pin)) != 0) locked |= ((1u << width) - 1) << (pin - first_pin) * width;
   }
   return (value & ~locked) | (reg_(reg) & locked);
 }
 
-// The lock takes the key bit 1, 0, 1 with the same pins.
-void Gpio::write_lock(uint32_t value) {
-  if ((reg_(LCKR) & kLockKey) != 0) return;
+void Gpio::write_lock(uint32_t reg, uint32_t value) {
+  if ((reg_(reg) & kLockKey) != 0) return;
   const bool key = (value & kLockKey) != 0;
-  const bool same_pins = lock_step_ == 0 || (value & kPins) == (reg_(LCKR) & kPins);
+  const bool same_pins = lock_step_ == 0 || (value & kPins) == (reg_(reg) & kPins);
   const bool expected = key == (lock_step_ != 1);
   lock_step_ = expected && same_pins ? lock_step_ + 1 : 0;
-  reg_(LCKR) = value & kPins;
-  if (lock_step_ == 3) reg_(LCKR) |= kLockKey;
+  reg_(reg) = value & kPins;
+  if (lock_step_ == 3) reg_(reg) |= kLockKey;
 }
 
-uint32_t Gpio::pins_in_mode(uint32_t mode) const { return pins_with(reg_(MODER), mode); }
-
-// Output pins, except open-drain ones that are released.
-uint32_t Gpio::strongly_driven() const { return pins_in_mode(kOutput) & ~(reg_(OTYPER) & reg_(ODR)); }
+Gpio::Pins Gpio::pins() const {
+  return {.outputs = pins_with(reg_(MODER), kOutput), .open_drain = reg_(OTYPER), .analog = pins_with(reg_(MODER), kAnalog),
+          .pulled_up = pins_with(reg_(PUPDR), 1), .pulled_down = pins_with(reg_(PUPDR), 2), .data = reg_(ODR)};
+}
 
 void Gpio::refresh() {
-  const uint32_t own = strongly_driven();
-  const uint32_t down = pins_with(reg_(PUPDR), 2);
-  const uint32_t up = pins_with(reg_(PUPDR), 1) | (pulled_up_ & ~down);
+  const Pins pins = this->pins();
+  // Output pins, except open-drain ones that are released.
+  const uint32_t own = pins.outputs & ~(pins.open_drain & pins.data);
+  const uint32_t down = pins.pulled_down;
+  const uint32_t up = pins.pulled_up | (pulled_up_ & ~down);
   // A jumper is as good as a driver of its own.
   const uint32_t levels = outside_.levels({.driven = own | jumper_driven_,
-                                           .high = (reg_(ODR) & own) | (jumper_ & ~own),
+                                           .high = (pins.data & own) | (jumper_ & ~own),
                                            .pull_up = up,
                                            .pull_down = down});
 
@@ -133,12 +140,12 @@ void Gpio::refresh() {
   levels_ = levels;
   own_driven_ = own;
 
-  const uint32_t outputs = pins_in_mode(kOutput) & levels;
+  const uint32_t outputs = pins.outputs & levels;
   if (outputs != outputs_) {
     outputs_ = outputs;
     chip_.set_output(name(), 1, outputs);
   }
-  const PinDrive drive{.driven = own, .high = reg_(ODR) & own, .pull_up = up & ~own, .pull_down = down & ~own};
+  const PinDrive drive{.driven = own, .high = pins.data & own, .pull_up = up & ~own, .pull_down = down & ~own};
   if (drive != shown_) {
     shown_ = drive;
     chip_.drive_pins(name(), drive);
@@ -147,7 +154,7 @@ void Gpio::refresh() {
     const uint32_t mask = bit(jumper.pin);
     if (((changed | drive_changed) & mask) == 0) continue;
     if (Gpio* other = part<Gpio>(jumper.other.port)) {
-      other->drive_from_jumper(jumper.other.pin, (own & mask) != 0, (reg_(ODR) & mask) != 0);
+      other->drive_from_jumper(jumper.other.pin, (own & mask) != 0, (pins.data & mask) != 0);
     }
   }
   if (changed == 0) return;

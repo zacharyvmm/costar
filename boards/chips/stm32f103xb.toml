@@ -1,0 +1,276 @@
+# STM32F103x8 and xB, the medium-density F1 (RM0008).
+#
+# Interrupts, RCC bits and DMA requests are the reference manual's.  Parts that costar
+# doesn't model stop the machine when firmware touches them.
+name = "stm32f103xb"
+
+[core]
+type = "cortex-m3"
+hz = 8_000_000
+irq_lines = 43
+mpu_regions = 0
+priority_bits = 4
+
+[memory.flash]
+base = 0x08000000
+size = 0x00020000
+writable = false
+persistent = true
+
+[memory.sram]
+base = 0x20000000
+size = 0x00005000
+
+[alias.boot]  # what the core finds at address 0 in reset
+base = 0x00000000
+target = 0x08000000
+size = 0x00020000
+
+[peripheral.rcc]
+type = "stm32-rcc-f1"
+base = 0x40021000
+size = 0x400
+irqs = [5]
+family = "f1"
+
+[peripheral.pwr]
+type = "stm32-pwr-v1"
+base = 0x40007000
+size = 0x400
+clock = "apb1:28"
+wakeup = "gpioa.0"
+sram = "0x20000000:0x5000"
+
+[peripheral.flash]
+type = "stm32-flash-f1"
+base = 0x40022000
+size = 0x400
+irqs = [4]
+size_kb = 128
+page_kb = 1
+
+[peripheral.flash_array]
+type = "stm32-flash-array"
+base = 0x08000000
+size = 0x00020000
+
+[peripheral.afio]
+type = "stm32-afio"
+base = 0x40010000
+size = 0x400
+clock = "apb2:0"
+
+[peripheral.exti]
+type = "stm32-exti-v2"
+base = 0x40010400
+size = 0x400
+irqs = [6, 7, 8, 9, 10, 23, 40, 1, 41, 42]
+layout = "f1"
+lines = "0 1 2 3 4 5-9 10-15 16 17 18"
+edges1 = "0-18"
+
+[peripheral.gpioa]
+type = "stm32-gpio-f1"
+base = 0x40010800
+size = 0x400
+clock = "apb2:2"
+
+[peripheral.gpiob]
+type = "stm32-gpio-f1"
+base = 0x40010C00
+size = 0x400
+clock = "apb2:3"
+
+[peripheral.gpioc]
+type = "stm32-gpio-f1"
+base = 0x40011000
+size = 0x400
+clock = "apb2:4"
+
+[peripheral.gpiod]
+type = "stm32-gpio-f1"
+base = 0x40011400
+size = 0x400
+clock = "apb2:5"
+
+[peripheral.gpioe]
+type = "stm32-gpio-f1"
+base = 0x40011800
+size = 0x400
+clock = "apb2:6"
+
+[peripheral.dma1]
+type = "stm32-dma-v1"
+base = 0x40020000
+size = 0x400
+irqs = [11, 12, 13, 14, 15, 16, 17]
+clock = "ahb1:0"
+channel1 = "adc1+tim2_ch3+tim4_ch1"
+channel2 = "spi1_rx+tim1_ch1+tim2_up+tim3_ch3+usart3_tx"
+channel3 = "spi1_tx+tim1_ch2+tim3_ch4+tim3_up+usart3_rx"
+channel4 = "i2c2_tx+spi2_rx+tim1_ch4+tim1_trig+tim1_com+tim4_ch2+usart1_tx"
+channel5 = "i2c2_rx+spi2_tx+tim1_up+tim2_ch1+tim4_ch3+usart1_rx"
+channel6 = "i2c1_tx+tim1_ch3+tim3_ch1+tim3_trig+usart2_rx"
+channel7 = "i2c1_rx+tim2_ch2+tim2_ch4+tim4_up+usart2_tx"
+
+[peripheral.tim1]
+type = "stm32-timer"
+base = 0x40012C00
+size = 0x400
+irqs = [24, 25, 26, 27]
+clock = "apb2:11"
+advanced = true
+triggers = "- tim2 tim3 tim4"
+
+[peripheral.tim2]
+type = "stm32-timer"
+base = 0x40000000
+size = 0x400
+irqs = [28]
+clock = "apb1:0"
+triggers = "tim1 - tim3 tim4"
+
+[peripheral.tim3]
+type = "stm32-timer"
+base = 0x40000400
+size = 0x400
+irqs = [29]
+clock = "apb1:1"
+triggers = "tim1 tim2 - tim4"
+
+[peripheral.tim4]
+type = "stm32-timer"
+base = 0x40000800
+size = 0x400
+irqs = [30]
+clock = "apb1:2"
+triggers = "tim1 tim2 tim3 -"
+
+[peripheral.usart1]
+type = "stm32-usart"
+base = 0x40013800
+size = 0x400
+irqs = [37]
+clock = "apb2:14"
+
+[peripheral.usart2]
+type = "stm32-usart"
+base = 0x40004400
+size = 0x400
+irqs = [38]
+clock = "apb1:17"
+
+[peripheral.usart3]
+type = "stm32-usart"
+base = 0x40004800
+size = 0x400
+irqs = [39]
+clock = "apb1:18"
+
+[peripheral.spi1]
+type = "stm32-spi"
+base = 0x40013000
+size = 0x400
+irqs = [35]
+clock = "apb2:12"
+
+[peripheral.spi2]
+type = "stm32-spi"
+base = 0x40003800
+size = 0x400
+irqs = [36]
+clock = "apb1:14"
+
+[peripheral.i2c1]
+type = "stm32-i2c"
+base = 0x40005400
+size = 0x400
+irqs = [31, 32]
+clock = "apb1:21"
+
+[peripheral.i2c2]
+type = "stm32-i2c"
+base = 0x40005800
+size = 0x400
+irqs = [33, 34]
+clock = "apb1:22"
+
+[peripheral.adc1]
+type = "stm32-adc"
+base = 0x40012400
+size = 0x400
+irqs = [18]
+clock = "apb2:9"
+f1 = true
+
+[peripheral.adc2]
+type = "stm32-adc"
+base = 0x40012800
+size = 0x400
+irqs = [18]
+clock = "apb2:10"
+f1 = true
+
+[peripheral.can1]
+type = "stm32-can"
+base = 0x40006400
+size = 0x400
+irqs = [19, 20, 21, 22]
+clock = "apb1:25"
+filter_banks = 14
+
+[peripheral.rtc]
+type = "stm32-rtc-f1"
+base = 0x40002800
+size = 0x400
+irqs = [3]
+
+[peripheral.bkp]
+type = "stm32-bkp"
+base = 0x40006C00
+size = 0x400
+irqs = [2]
+clock = "apb1:27"
+
+[peripheral.wwdg]
+type = "stm32-wwdg"
+base = 0x40002C00
+size = 0x400
+irqs = [0]
+clock = "apb1:11"
+
+[peripheral.iwdg]
+type = "stm32-iwdg"
+base = 0x40003000
+size = 0x400
+
+[peripheral.crc]
+type = "stm32-crc"
+base = 0x40023000
+size = 0x400
+clock = "ahb1:6"
+
+[peripheral.dbgmcu]
+type = "stm32-dbgmcu"
+base = 0xE0042000
+size = 0x400
+idcode = 0x20036410
+freeze = ""
+
+[peripheral.device_info]
+type = "stm32-device-info"
+base = 0x1FFFF7E0
+size = 0x20
+flash_kb = 128
+uid_at = 0x8
+flash_size_at = 0x0
+
+[peripheral.usb]
+type = "stm32-not-modelled"
+base = 0x40005C00
+size = 0x400
+
+[peripheral.usbram]
+type = "stm32-not-modelled"
+base = 0x40006000
+size = 0x400

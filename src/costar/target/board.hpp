@@ -40,6 +40,7 @@ struct MemorySpec {
   bool writable = true;     // false: flash or ROM
   bool persistent = false;  // keeps its contents when the machine loses power
   CoreList cores = {};      // that see it
+  uint8_t erased = 0xFF;    // what read-only memory holds where the firmware put nothing
 };
 
 // `size` bytes from `target` are also seen at `base`.

@@ -86,12 +86,21 @@ class Core {
   // Let `count` <= idle_cycles() cycles pass asleep, its timers running.
   // On a chip with several cores also awake, when it has to wait for another.
   virtual void skip(uint64_t count) = 0;
+  // Asleep, and the chip may switch off as much as its power control says (SLEEPDEEP).
+  virtual bool sleeps_deeply() const { return false; }
+  // The chip stopped the core's clock, or started it again: the core's own timers
+  // stand still, while cycles go on being the measure of time.
+  virtual void stop_timers(bool stopped) { (void)stopped; }
 
   // An external interrupt line changed; also callable from inside a bus
   // access, where it takes effect before the next instruction.
   virtual void set_irq(unsigned line, bool level) = 0;
-  // Another core of the chip signalled an event (Arm's SEV).
+  // An event from the chip (Arm's RXEV) or another of its cores (SEV): it ends a wait for one.
   virtual void receive_event() {}
+
+  // Another bus master read or wrote memory: a core with a data cache may
+  // check that firmware kept the two consistent.
+  virtual void dma_accessed(uint32_t address, uint32_t size, bool write) { (void)address, (void)size, (void)write; }
 
   // ── Debugging ───────────────────────────────────────────────────────
   struct Register {

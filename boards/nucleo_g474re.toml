@@ -1,0 +1,13 @@
+# ST's NUCLEO-G474RE.
+#
+# LED: PA5, green.  Button: PC13.  Console: lpuart1 (PA2, PA3).
+# The Arduino header's SPI is spi1 with its chip select on PB6 (D10), its I2C is
+# i2c1 (PB8, PB9).
+include = "chips/stm32g474xe.toml"
+
+[peripheral.rcc]
+hse_hz = 24_000_000
+lse_hz = 32_768
+
+[peripheral.spi1]
+cs = "gpiob.6"

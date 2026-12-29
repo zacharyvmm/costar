@@ -13,10 +13,8 @@
 // half duplex (no collisions happen), pause frames, wake-up frame filters,
 // VLAN filtering, jabber.
 //
-// Board: `irqs` = the interrupt (the wake-up goes to EXTI line 19).  Parameters:
-//   phy          "lan8742" (default), "lan8720" or "dp83848"
-//   phy_address  0
-//   link_up_ms   1000: how long auto-negotiation takes
+// Board: `irqs` = the interrupt (the wake-up goes to EXTI line 19).  Parameters: those
+// of the PHY (eth_phy.hpp).
 // Device `<name>-phy`, register 0: 1 pulls the cable out.
 #include <algorithm>
 #include <array>
@@ -26,6 +24,7 @@
 #include <vector>
 
 #include "costar/target/stm32/eth_frame.hpp"
+#include "costar/target/stm32/eth_phy.hpp"
 #include "costar/target/stm32/exti.hpp"
 #include "costar/target/stm32/rcc.hpp"
 #include "costar/target/stm32/types.hpp"
@@ -97,81 +96,6 @@ Registers table() {
   }
   return all;
 }
-
-// The transceiver, as software sees it over MDIO (IEEE 802.3 clause 22).
-class Phy {
- public:
-  Phy(const PeripheralSpec& spec)
-      : model_(text_param(spec, "phy", "lan8742")),
-        address_(static_cast<unsigned>(int_param(spec, "phy_address", 0))),
-        negotiation_(static_cast<Time>(int_param(spec, "link_up_ms", 1000)) * 1'000'000) {
-    if (model_ != "lan8742" && model_ != "lan8720" && model_ != "dp83848") {
-      throw std::invalid_argument(spec.name + ": phy must be \"lan8742\", \"lan8720\" or \"dp83848\"");
-    }
-    write(kControl, 0x3100, 0);
-  }
-
-  unsigned address() const { return address_; }
-  void plug(bool in, Time now) {
-    if (plugged_ == in) return;
-    plugged_ = in;
-    up_at_ = now + negotiation_;
-  }
-  bool link(Time now) const { return plugged_ && (control_ & (kPowerDownPhy | kIsolate)) == 0 && now >= up_at_; }
-
-  uint16_t read(unsigned reg, Time now) const {
-    const bool up = link(now);
-    const bool lan = model_ != "dp83848";
-    switch (reg) {
-      case kControl: return control_;
-      case 1: return static_cast<uint16_t>(0x7809 | (up ? 0x24 : 0));
-      case 2: return lan ? 0x0007 : 0x2000;
-      case 3: return model_ == "lan8742" ? 0xC131 : lan ? 0xC0F1 : 0x5C90;
-      case 4: return advertised_;
-      case 5: return up ? 0x45E1 : 0;  // the partner: everything, and pause
-      case 6: return up ? 1 : 0;
-      case 16: return lan ? 0 : static_cast<uint16_t>((up ? 1 : 0) | (fast() ? 0 : 2) | (full_duplex() ? 4 : 0) | (up ? 0x10 : 0));
-      case 31: {
-        if (!lan) return 0;
-        const unsigned speed = (fast() ? 2 : 1) | (full_duplex() ? 4 : 0);
-        return static_cast<uint16_t>((up ? bit(12) : 0) | speed << 2);
-      }
-      default: return 0;
-    }
-  }
-
-  void write(unsigned reg, uint16_t value, Time now) {
-    if (reg == 4) advertised_ = value;
-    if (reg != kControl) return;
-    if ((value & kResetPhy) != 0) {
-      value = 0x3100;
-      advertised_ = 0x01E1;
-    }
-    const uint16_t restarts = kRestart | kPowerDownPhy | kNegotiate;
-    if (((control_ ^ value) & restarts) != 0 || (value & kRestart) != 0) up_at_ = now + ((value & kNegotiate) != 0 ? negotiation_ : 0);
-    control_ = value & ~kRestart;
-  }
-
-  void state(StateIo& io) { io(control_, advertised_, up_at_, plugged_); }
-
- private:
-  static constexpr unsigned kControl = 0;
-  static constexpr uint16_t kResetPhy = 0x8000, kFastPhy = 0x2000, kNegotiate = 0x1000, kPowerDownPhy = 0x0800, kIsolate = 0x0400,
-                            kRestart = 0x0200, kFullDuplex = 0x0100;
-
-  bool negotiated() const { return (control_ & kNegotiate) != 0; }
-  bool fast() const { return negotiated() ? (advertised_ & 0x180) != 0 : (control_ & kFastPhy) != 0; }
-  bool full_duplex() const { return negotiated() ? (advertised_ & (fast() ? 0x100 : 0x40)) != 0 : (control_ & kFullDuplex) != 0; }
-
-  const std::string model_;
-  const unsigned address_;
-  const Time negotiation_;
-
-  uint16_t control_ = 0;
-  uint16_t advertised_ = 0x01E1;
-  Time up_at_ = 0;
-  bool plugged_ = true;
-};
 
 // What one half of the DMA is doing.
 enum class Engine : uint32_t { Stopped, Fetching, Working, Suspended };
@@ -344,7 +268,7 @@ class Eth final : public Model {
     static constexpr std::array<unsigned, 8> kDividers{42, 62, 16, 26, 102, 42, 42, 42};
     const uint64_t rate = std::max<uint64_t>(clock_hz() / kDividers[bits(value, 2, 3)], 1);
     if (rate > 2'500'000) warn_once(MACMIIAR | 2, std::format("MDC runs at {} Hz: at most 2.5 MHz is allowed", rate));
-    mdio_done_at_ = chip_.now() + ticks_to_ns(64, rate);
+    mdio_done_at_ = time_add(chip_.now(), ticks_to_ns(64, rate));
   }
 
   void finish_mdio() {
@@ -366,13 +290,13 @@ class Eth final : public Model {
 
   std::optional<uint32_t> load(uint32_t address) {
     std::array<uint8_t, 4> bytes{};
-    if (!chip_.dma_read(address, bytes)) return bus_error(address), std::nullopt;
+    if (!bus_read(address, bytes)) return bus_error(address), std::nullopt;
     return uint32_t{bytes[0]} | uint32_t{bytes[1]} << 8 | uint32_t{bytes[2]} << 16 | uint32_t{bytes[3]} << 24;
   }
   bool store(uint32_t address, uint32_t value) {
     const std::array<uint8_t, 4> bytes{static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8),
                                        static_cast<uint8_t>(value >> 16), static_cast<uint8_t>(value >> 24)};
-    return chip_.dma_write(address, bytes) || (bus_error(address), false);
+    return bus_write(address, bytes) || (bus_error(address), false);
   }
   void bus_error(uint32_t address) {
     warn_once(DMASR | 1, std::format("the DMA met an address where nothing answers (0x{:08x})", address));
@@ -439,14 +363,14 @@ class Eth final : public Model {
     const size_t at = frame_.size();
     reg_(DMACHTBAR) = address;
     frame_.resize(at + size);
-    return chip_.dma_read(address, std::span(frame_).subspan(at)) || (bus_error(address), false);
+    return bus_read(address, std::span(frame_).subspan(at)) || (bus_error(address), false);
   }
 
   void send_frame(const Descriptor& last) {
     sending_ = last;
     const uint64_t on_wire = 8 + std::max<uint64_t>(frame_.size() + 4, 64) + 12;
     const uint64_t rate = (reg_(MACCR) & kFast) != 0 ? 100'000'000 : 10'000'000;
-    sent_at_ = chip_.now() + ticks_to_ns(8 * on_wire, rate);
+    sent_at_ = time_add(chip_.now(), ticks_to_ns(8 * on_wire, rate));
     transmit_ = Engine::Working;
     reschedule();
     offload_checksums();
@@ -610,7 +534,7 @@ class Eth final : public Model {
     const size_t part = std::min<size_t>(size, bytes.size() - at);
     if (part == 0) return 0;
     reg_(DMACHRBAR) = address;
-    if (!chip_.dma_write(address, std::span(bytes).subspan(at, part))) bus_error(address);
+    if (!bus_write(address, std::span(bytes).subspan(at, part))) bus_error(address);
     return part;
   }
 
@@ -635,7 +559,7 @@ class Eth final : public Model {
     if ((last.words[1] & kRxNoInterrupt) == 0) {
       raise(kReceived);
     } else if (reg_(DMARSWTR) != 0 && clock_hz() != 0) {
-      delayed_interrupt_at_ = chip_.now() + ticks_to_ns(256 * uint64_t{reg_(DMARSWTR) & 0xFF}, clock_hz());
+      delayed_interrupt_at_ = time_add(chip_.now(), ticks_to_ns(256 * uint64_t{reg_(DMARSWTR) & 0xFF}, clock_hz()));
       reschedule();
     }
   }
@@ -730,7 +654,7 @@ class Eth final : public Model {
     const uint64_t left = std::min<uint64_t>(wanted - seconds, 2) * rollover() + wanted_part - subseconds;
     const uint64_t needed = std::min<uint64_t>((left + step - 1) / step, 0xFFFF'FFFF);
     const uint64_t ticks = fine ? std::max<uint64_t>((needed << 32) / addend_, 1) : needed;
-    alarm_at_ = chip_.now() + ticks_to_ns(ticks, clock_hz());
+    alarm_at_ = time_add(chip_.now(), ticks_to_ns(ticks, clock_hz()));
   }
 
   void check_alarm() {
@@ -743,6 +667,9 @@ class Eth final : public Model {
   }
 
   // ── Time and interrupts ─────────────────────────────────────────────
+
+  std::vector<Time*> deadlines() override { return {&sent_at_, &delayed_interrupt_at_, &mdio_done_at_}; }
+  void deadlines_moved() override { reschedule(); }
 
   void reschedule() { chip_.schedule(*this, std::min({sent_at_, delayed_interrupt_at_, mdio_done_at_, alarm_at_})); }
 

@@ -1,6 +1,8 @@
 // Firmware for two boards that are joined by SPI, a UART or I2C, without a
 // library: for a Raspberry Pi Pico (RP2040 datasheet), with the register accesses
-// of the Pico SDK's calls, and with -DSTM32 for a NUCLEO-F401RE (RM0368).
+// of the Pico SDK's calls, with -DSTM32 for a NUCLEO-F401RE (RM0368), and with
+// -DSTM32 -DSTM32G for a NUCLEO-G071RB and a NUCLEO-G474RE (RM0444, RM0440), of which
+// the same image finds out which one it is on.
 //
 // `config` says which end of which link it is; the test puts that into the image.
 // What has come over the link goes to the console, in hex (UART1, or USART2).
@@ -382,16 +384,8 @@ __attribute__((section(".vectors"), used)) static void (*const vectors[16 + 32])
 
 #else
 
-// ── The STM32F401, on its 16 MHz oscillator ───────────────────────────
+// ── The STM32s, on their 16 MHz oscillator ────────────────────────────
 
-#define RCC 0x40023800u
-#define GPIOA 0x40020000u
-#define GPIOB 0x40020400u
-#define SPI1 0x40013000u
-#define USART1 0x40011000u
-#define USART2 0x40004400u
-#define I2C1 0x40005400u
-#define DMA2 0x40026400u
 #define SYSTICK 0xE000E010u
 #define CLK 16000000u
 
@@ -403,6 +397,19 @@ static void wait_us(uint32_t us) {
     if ((REG(SYSTICK) & 1 << 16) != 0) --us;
   }
 }
+
+#ifndef STM32G
+
+// ── The STM32F401 ──
+
+#define RCC 0x40023800u
+#define GPIOA 0x40020000u
+#define GPIOB 0x40020400u
+#define SPI1 0x40013000u
+#define USART1 0x40011000u
+#define USART2 0x40004400u
+#define I2C1 0x40005400u
+#define DMA2 0x40026400u
 
 static void start(void) {
   REG(RCC + 0x30) |= 1 << 0 | 1 << 1 | 1 << 22;   // GPIOA, GPIOB, DMA2
@@ -583,6 +590,186 @@ static void i2c_serve(void) {
   number(received);
   number(given);
 }
+
+#else
+
+// ── The STM32G071 and the STM32G474 ──
+
+#define RCC 0x40021000u
+#define GPIOA (is_g4() ? 0x48000000u : 0x50000000u)
+#define GPIOB (GPIOA + 0x400)
+#define SPI1 0x40013000u
+#define USART2 0x40004400u
+#define I2C1 0x40005400u
+#define DMA1 0x40020000u
+#define DMAMUX 0x40020800u
+#define DATA8 (*(volatile uint8_t*)(SPI1 + 12))
+
+static int is_g4(void) { return (REG(0xE000ED00) >> 4 & 0xFFF) == 0xC24; }  // a Cortex-M4
+
+// MODER and AFR of a pin.
+static void alternate(uint32_t port, unsigned pin, uint32_t function) {
+  const uint32_t afr = port + 0x20 + pin / 8 * 4, shift = pin % 8 * 4;
+  REG(afr) = (REG(afr) & ~(15u << shift)) | function << shift;
+  REG(port) = (REG(port) & ~(3u << 2 * pin)) | 2u << 2 * pin;
+}
+
+static void start(void) {
+  const int g4 = is_g4();
+  if (g4) {
+    REG(RCC + 0x48) |= 1 << 0 | 1 << 2;    // DMA1, DMAMUX
+    REG(RCC + 0x4C) |= 1 << 0 | 1 << 1;    // GPIOA, GPIOB
+    REG(RCC + 0x58) |= 1 << 17 | 1 << 21;  // USART2, I2C1
+    REG(RCC + 0x60) |= 1 << 12;            // SPI1
+  } else {
+    REG(RCC + 0x34) |= 1 << 0 | 1 << 1;
+    REG(RCC + 0x38) |= 1 << 0;
+    REG(RCC + 0x3C) |= 1 << 17 | 1 << 21;
+    REG(RCC + 0x40) |= 1 << 12;
+  }
+  for (unsigned pin = 2; pin <= 3; ++pin) alternate(GPIOA, pin, g4 ? 7 : 1);
+  for (unsigned pin = 5; pin <= 7; ++pin) alternate(GPIOA, pin, g4 ? 5 : 0);
+  REG(GPIOB + 4) |= 3 << 8;  // open drain
+  for (unsigned pin = 8; pin <= 9; ++pin) alternate(GPIOB, pin, g4 ? 4 : 6);
+  const unsigned select = g4 ? 6 : 0;  // SPI1's chip select
+  REG(GPIOB + 0x14) |= 1u << select;
+  REG(GPIOB) = (REG(GPIOB) & ~(3u << 2 * select)) | 1u << 2 * select;
+  REG(USART2 + 12) = 16;  // 1 Mbaud
+  REG(USART2) = 1 << 3 | 1;
+}
+
+static void console(char c) {
+  while ((REG(USART2 + 0x1C) & 1 << 7) == 0) {}
+  REG(USART2 + 0x28) = (uint8_t)c;
+}
+
+// ── DMA1: channel 1 receives on SPI1 and 2 sends ──
+
+static void dma_start(unsigned channel, uint32_t request, uint32_t memory, uint32_t count, uint32_t control) {
+  const uint32_t base = DMA1 + 8 + 0x14 * (channel - 1);
+  REG(DMAMUX + 4 * (channel - 1)) = request;
+  REG(base + 4) = count;
+  REG(base + 8) = SPI1 + 12;
+  REG(base + 12) = memory;
+  REG(base) = 1 << 7 | control | 1;
+}
+
+// ── SPI ──
+
+static void spi_start(int slave) {
+  uint32_t divider = 0;
+  while (CLK / (2u << divider) > config.hz) ++divider;
+  REG(SPI1) = 1 << 9 | (slave ? 0 : 1 << 8 | 1 << 2) | divider << 3;  // software chip select
+  REG(SPI1 + 4) = 7 << 8 | 1 << 12 | (config.dma ? 3 : 0);            // 8 bits, and RXNE for each
+  if (config.dma) {
+    const uint32_t receives = is_g4() ? 10 : 16;
+    dma_start(1, receives, (uint32_t)in, config.count, 0);
+    dma_start(2, receives + 1, (uint32_t)out, config.count, 1 << 4);
+  }
+  if (slave || !config.dma) REG(SPI1) |= 1 << 6;
+}
+
+static void spi_exchange(void) {
+  const uint32_t count = config.count;
+  REG(GPIOB + 0x14) &= ~(1u << (is_g4() ? 6 : 0));
+  if (config.dma) {
+    REG(SPI1) |= 1 << 6;
+    while ((REG(DMA1) & 1 << 1) == 0) {}
+    const uint8_t* bytes = (const uint8_t*)in;
+    for (uint32_t i = count; i-- > 0;) in[i] = bytes[i];
+    return;
+  }
+  uint32_t sent = 0, received = 0;
+  while (received < count) {
+    if (sent < count && sent <= received + 1 && (REG(SPI1 + 8) & 2) != 0) DATA8 = out[sent++];
+    if ((REG(SPI1 + 8) & 1) != 0) in[received++] = DATA8;
+  }
+}
+
+// ── UART: left to the F401, as the test's break needs LIN mode ──
+
+static void uart_start(void) { unexpected(); }
+static void uart_send(uint32_t count) { (void)count; }
+static void uart_break(void) {}
+static void uart_receive(void) {}
+
+// ── I2C ──
+
+static void i2c_start_master(void) {
+  REG(I2C1 + 0x10) = config.hz > 100000 ? 0x10320309 : 0x30420F13;  // RM0444, table 150
+  REG(I2C1) = 1;
+}
+
+// What ISR has once one of these flags is up, or the slave has refused.
+static uint32_t i2c_wait(uint32_t flags) {
+  uint32_t status;
+  do status = REG(I2C1 + 0x18);
+  while ((status & (flags | 1 << 4)) == 0);
+  return status;
+}
+static int i2c_write(uint32_t address, const uint8_t* data, uint32_t count, int then) {
+  static int goes_on;
+  const uint32_t start = goes_on ? 0 : 1 << 13, end = then == STOPS ? 1 << 25 : then == GOES_ON ? 1 << 24 : 0;
+  REG(I2C1 + 4) = end | count << 16 | start | address << 1;
+  goes_on = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if ((i2c_wait(1 << 1) & 1 << 4) != 0) {
+      while ((REG(I2C1 + 0x18) & 1 << 5) == 0) {}
+      REG(I2C1 + 0x1C) = 1 << 4 | 1 << 5;
+      REG(I2C1 + 0x18) = 1;  // empties TXDR
+      return 0;
+    }
+    REG(I2C1 + 0x28) = data[i];
+  }
+  i2c_wait(then == STOPS ? 1 << 5 : then == GOES_ON ? 1 << 7 : 1 << 6);
+  REG(I2C1 + 0x1C) = 1 << 5;
+  goes_on = then == GOES_ON;
+  return 1;
+}
+static void i2c_read(uint32_t address, uint32_t count) {
+  REG(I2C1 + 4) = 1u << 25 | count << 16 | 1 << 13 | 1 << 10 | address << 1;
+  for (uint32_t i = 0; i < count; ++i) {
+    i2c_wait(1 << 2);
+    in[i] = (uint16_t)REG(I2C1 + 0x24);
+  }
+  i2c_wait(1 << 5);
+  REG(I2C1 + 0x1C) = 1 << 5;
+}
+static void i2c_serve(void) {
+  REG(I2C1 + 8) = 1 << 15 | ADDRESS << 1;
+  i2c_start_master();
+  uint32_t at = 0, given = 0, addressed = 0, received = 0;
+  for (;;) {
+    const uint32_t status = REG(I2C1 + 0x18);
+    if ((status & 1 << 2) != 0) {
+      const uint32_t byte = REG(I2C1 + 0x24);
+      ++received;
+      if (!addressed) {
+        at = byte;
+        addressed = 1;
+      } else {
+        in[at++ % MOST] = (uint16_t)byte;
+      }
+      continue;
+    }
+    if ((status & 1 << 5) != 0) {
+      REG(I2C1 + 0x1C) = 1 << 5;
+      if ((status & 1 << 4) != 0) break;  // the master wants no more
+    }
+    if ((status & 1 << 3) != 0) {
+      addressed = 0;
+      REG(I2C1 + 0x18) = 1;
+      REG(I2C1 + 0x1C) = 1 << 3;
+    } else if ((status & 1 << 1) != 0) {
+      REG(I2C1 + 0x28) = in[at++ % MOST];
+      ++given;
+    }
+  }
+  number(received);
+  number(given);
+}
+
+#endif
 
 extern uint32_t stack_top[];
 __attribute__((section(".vectors"), used)) static void (*const vectors[16 + 85])(void) = {

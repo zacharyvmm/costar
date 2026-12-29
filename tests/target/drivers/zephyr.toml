@@ -1,9 +1,10 @@
-# Zephyr's driver tests for the STM32F4, nRF52 and RP2040 boards, unmodified, and what each needs
+# Zephyr's driver tests for the STM32, nRF52 and RP2040 boards, unmodified, and what each needs
 # around it: a devicetree overlay and options (as the test's README asks of a
 # real board), and the wires between pins (options of costar_run_board).
 # run_suites.py builds and runs them; docs/ARCHITECTURE.md lists the results.
 #
 #   test      a directory under zephyr/, tests/drivers/ if it has no slash first
+#   board     the board, or a list of them
 #   until     what the console says at the end (default: ztest's success line)
 #   overlay       a devicetree overlay besides the test's own for the board
 #   test_overlay  one of the test's overlays, as its tests.yaml gives it
@@ -346,6 +347,268 @@ overlay = """
 """
 run = ["--set", "sdio.card_mb=64", "--ms", "120000"]
 fails = { test_erase = "the driver gives HAL_SD_Erase the block after the last one, which a card refuses at its end" }
+
+# ── The other families ────────────────────────────────────────────────
+#
+# A board has the suites for which it has the parts, the memory and, in Zephyr, the
+# driver.
+
+[[suite]]
+name = "hello"
+board = ["nucleo_f103rb", "stm32_min_dev", "nucleo_g071rb", "nucleo_g0b1re", "nucleo_l476rg", "nucleo_l432kc", "nucleo_f072rb",
+         "nucleo_f091rc", "nucleo_f303re", "nucleo_l073rz", "nucleo_g474re", "nucleo_wb55rg"]
+test = "/samples/hello_world"
+until = "Hello World!"
+
+[[suite]]
+name = "kernel_common"
+board = ["nucleo_f103rb", "nucleo_g071rb", "nucleo_g0b1re", "nucleo_l476rg", "nucleo_l432kc", "nucleo_f072rb",
+         "nucleo_f091rc", "nucleo_f303re", "nucleo_l073rz", "nucleo_g474re", "nucleo_wb55rg"]
+test = "/tests/kernel/common"
+
+[[suite]]
+name = "kernel_sched"
+board = ["nucleo_f103rb", "stm32_min_dev", "nucleo_g071rb", "nucleo_g0b1re", "nucleo_l476rg", "nucleo_l432kc",
+         "nucleo_f091rc", "nucleo_f303re", "nucleo_l073rz", "nucleo_g474re", "nucleo_wb55rg"]
+test = "/tests/kernel/sched/schedule_api"
+
+[[suite]]
+name = "kernel_timer"
+board = ["nucleo_f103rb", "stm32_min_dev", "nucleo_g071rb", "nucleo_g0b1re", "nucleo_l476rg", "nucleo_l432kc", "nucleo_f072rb",
+         "nucleo_f091rc", "nucleo_f303re", "nucleo_l073rz", "nucleo_g474re", "nucleo_wb55rg"]
+test = "/tests/kernel/timer/timer_api"
+
+[[suite]]
+name = "kernel_interrupt"
+board = ["nucleo_f103rb", "stm32_min_dev", "nucleo_g071rb", "nucleo_g0b1re", "nucleo_l476rg", "nucleo_l432kc", "nucleo_f072rb",
+         "nucleo_f091rc", "nucleo_f303re", "nucleo_l073rz", "nucleo_g474re", "nucleo_wb55rg"]
+test = "/tests/arch/common/interrupt"
+
+[[suite]]
+name = "uart_basic"
+board = ["nucleo_f103rb", "stm32_min_dev", "nucleo_g071rb", "nucleo_g0b1re", "nucleo_l476rg", "nucleo_l432kc", "nucleo_f072rb",
+         "nucleo_f091rc", "nucleo_f303re", "nucleo_l073rz", "nucleo_g474re", "nucleo_wb55rg"]
+test = "uart/uart_basic_api"
+run = ["--type", "Please send characters to serial console=hello\r",
+       "--type", "Please send characters to serial console=hello\r",
+       "--type", "Please send characters to serial console=hello\r"]
+
+[[suite]]
+name = "uart_async"
+board = ["nucleo_f103rb", "nucleo_g071rb", "nucleo_f091rc", "nucleo_g474re"]
+test = "uart/uart_async_api"
+run = ["--set", "usart1.loopback=true"]
+
+[[suite]]
+name = "uart_async"
+board = "nucleo_wb55rg"
+test = "uart/uart_async_api"
+run = ["--set", "lpuart1.loopback=true"]
+
+[[suite]]
+name = "uart_elementary"
+board = ["nucleo_g071rb", "nucleo_g474re"]
+test = "uart/uart_elementary"
+run = ["--set", "usart1.loopback=true"]
+
+[[suite]]
+name = "gpio_basic"
+board = ["nucleo_f103rb", "nucleo_g071rb", "nucleo_g0b1re", "nucleo_l476rg", "nucleo_f072rb", "nucleo_f091rc", "nucleo_f303re",
+         "nucleo_l073rz", "nucleo_g474re"]
+test = "gpio/gpio_basic_api"
+overlay = """
+/ {
+  resources {
+    compatible = "test-gpio-basic-api";
+    out-gpios = <&gpioc 8 0>;
+    in-gpios = <&gpioc 6 0>;
+  };
+};
+"""
+run = ["--set", "gpioc.jumpers=8:gpioc.6"]
+
+[[suite]]
+name = "flash"
+board = ["nucleo_f103rb", "nucleo_g071rb", "nucleo_g0b1re", "nucleo_l476rg", "nucleo_l432kc", "nucleo_f091rc", "nucleo_g474re", "nucleo_wb55rg"]
+test = "flash/common"
+
+[[suite]]
+name = "flash"
+board = "nucleo_f072rb"
+test = "flash/common"
+overlay = """
+&flash0 {
+  partitions {
+    compatible = "fixed-partitions";
+    #address-cells = <1>;
+    #size-cells = <1>;
+    ranges;
+    storage_partition: partition@18000 { label = "storage"; reg = <0x18000 0x8000>; };
+  };
+};
+"""
+
+[[suite]]
+name = "flash"
+board = "nucleo_f303re"
+test = "flash/common"
+overlay = """
+&flash0 {
+  partitions {
+    compatible = "fixed-partitions";
+    #address-cells = <1>;
+    #size-cells = <1>;
+    ranges;
+    storage_partition: partition@60000 { label = "storage"; reg = <0x60000 0x8000>; };
+  };
+};
+"""
+
+[[suite]]
+name = "flash"
+board = "nucleo_l073rz"
+test = "flash/common"
+overlay = """
+&flash0 {
+  partitions {
+    compatible = "fixed-partitions";
+    #address-cells = <1>;
+    #size-cells = <1>;
+    ranges;
+    storage_partition: partition@20000 { label = "storage"; reg = <0x20000 0x8000>; };
+  };
+};
+"""
+
+[[suite]]
+name = "dma_loop"
+board = ["nucleo_g0b1re", "nucleo_l476rg", "nucleo_g474re", "nucleo_wb55rg"]
+test = "dma/loop_transfer"
+
+[[suite]]
+name = "dma_blen"
+board = ["nucleo_f103rb", "nucleo_g071rb", "nucleo_g0b1re", "nucleo_l476rg", "nucleo_f091rc", "nucleo_g474re", "nucleo_wb55rg"]
+test = "dma/chan_blen_transfer"
+
+[[suite]]
+name = "spi_loopback"
+board = ["nucleo_g071rb", "nucleo_g0b1re", "nucleo_l476rg", "nucleo_f091rc", "nucleo_g474re", "nucleo_wb55rg"]
+test = "spi/spi_loopback"
+run = ["--set", "spi1.loopback=true"]
+
+[[suite]]
+name = "spi_peripheral"
+board = "nucleo_g474re"
+test = "spi/spi_controller_peripheral"
+config = ["CONFIG_SPI_STM32_INTERRUPT=y"]
+run = ["--set", "spi2.cs=nss", "--link", "spi2=spi3"]
+
+[[suite]]
+name = "i2c_target"
+board = ["nucleo_g071rb", "nucleo_f091rc", "nucleo_l073rz"]
+test = "i2c/i2c_target_api"
+config = ["CONFIG_APP_DUAL_ROLE_I2C=y"]
+run = ["--link", "i2c1=i2c2"]
+
+[[suite]]
+name = "i2c_target"
+board = ["nucleo_l476rg", "nucleo_g474re", "nucleo_wb55rg"]
+test = "i2c/i2c_target_api"
+config = ["CONFIG_APP_DUAL_ROLE_I2C=y"]
+run = ["--link", "i2c1=i2c3"]
+
+[[suite]]
+name = "counter"
+board = ["nucleo_f103rb", "nucleo_g071rb", "nucleo_l476rg", "nucleo_f091rc", "nucleo_l073rz", "nucleo_g474re", "nucleo_wb55rg"]
+test = "counter/counter_basic_api"
+run = ["--ms", "600000"]
+timeout = 900
+
+[[suite]]
+name = "adc"
+board = ["nucleo_f103rb", "stm32_min_dev", "nucleo_g071rb", "nucleo_g0b1re", "nucleo_l476rg", "nucleo_f072rb", "nucleo_f091rc",
+         "nucleo_l073rz", "nucleo_wb55rg"]
+test = "adc/adc_api"
+
+[[suite]]
+name = "adc"
+board = "nucleo_g474re"
+test = "adc/adc_api"
+# As on the Discovery: 60 cycles for a conversion are too few for the interrupt.
+overlay = """
+#include <zephyr/dt-bindings/adc/adc.h>
+&adc1 {
+  channel@1 { zephyr,acquisition-time = <ADC_ACQ_TIME_MAX>; };
+  channel@2 { zephyr,acquisition-time = <ADC_ACQ_TIME_MAX>; };
+};
+"""
+
+[[suite]]
+name = "dac"
+board = ["nucleo_g071rb", "nucleo_f091rc", "nucleo_l073rz", "nucleo_g474re"]
+test = "dac/dac_api"
+test_overlay = "dac1-channel1.overlay"
+
+[[suite]]
+name = "can_api"
+board = ["nucleo_l432kc", "nucleo_f091rc", "nucleo_f303re"]
+test = "can/api"
+
+[[suite]]
+name = "pwm_capture"
+board = "nucleo_f103rb"
+test = "pwm/pwm_loopback"
+# With the board's prescaler a tick is 139 us, too coarse for the test's 1% of 10 ms.
+overlay = "&timers1 { st,prescaler = <999>; };"
+run = ["--pwm", "tim1.0=tim2.1", "--pwm", "tim2.1=tim1.0", "--ms", "60000"]
+
+[[suite]]
+name = "watchdog_independent"
+board = ["nucleo_f103rb", "nucleo_g071rb", "nucleo_l476rg", "nucleo_f091rc", "nucleo_f303re", "nucleo_l073rz", "nucleo_g474re", "nucleo_wb55rg"]
+test = "watchdog/wdt_basic_api"
+overlay_file = "boards/stm32_iwdg.overlay"
+
+[[suite]]
+name = "watchdog_window"
+board = ["nucleo_f103rb", "nucleo_g071rb", "nucleo_l476rg", "nucleo_f091rc", "nucleo_f303re", "nucleo_l073rz", "nucleo_g474re", "nucleo_wb55rg"]
+test = "watchdog/wdt_basic_api"
+overlay_file = "boards/stm32_wwdg.overlay"
+
+[[suite]]
+name = "rtc"
+board = ["nucleo_g071rb", "nucleo_f091rc", "nucleo_l073rz", "nucleo_g474re", "nucleo_wb55rg"]
+test = "rtc/rtc_api"
+run = ["--ms", "120000"]
+
+[[suite]]
+name = "rtc"
+board = ["nucleo_l476rg", "nucleo_f303re"]
+test = "rtc/rtc_api"
+overlay = "/ { aliases { rtc = &rtc; }; };"
+run = ["--ms", "120000"]
+
+[[suite]]
+name = "entropy"
+board = ["nucleo_l476rg", "nucleo_l073rz", "nucleo_g474re", "nucleo_wb55rg"]
+test = "entropy/api"
+
+[[suite]]
+name = "power_states"
+board = "nucleo_l476rg"
+test = "/tests/subsys/pm/power_mgmt_soc"
+
+[[suite]]
+name = "power_timer"
+board = "nucleo_f103rb"
+test = "/tests/subsys/pm/system_timer_lpm"
+
+# In stop mode between two changes of the LED, which is off when its pin is released.
+[[suite]]
+name = "power_blinky"
+board = "nucleo_wb55rg"
+test = "/samples/boards/st/power_mgmt/blinky"
+until = "gpiob.21 = 1 (#4)"
+run = ["--watch", "gpiob.21"]
 
 # ── Nordic's nRF52 ────────────────────────────────────────────────────
 #

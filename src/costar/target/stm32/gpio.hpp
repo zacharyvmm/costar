@@ -33,10 +33,14 @@ class PinListener {
 // board's (`pulled_up`), else 0.  Which alternate function a pin selects isn't
 // checked: a UART is on its device whatever the pins say.
 //
+// The F1's registers are others (gpio_f1.cpp).
+//
 // Board parameters:
 //   pulled_up   pins with a pull-up on the board, as a bit mask
 //   jumpers     "1:gpiob.2 ...": this port's pin 1 is wired to PB2
-class Gpio final : public Model {
+//   brr         the port has BRR (not on the F2, F4, F7 and H7)
+//   ascr        ... and ASCR (L47x)
+class Gpio : public Model {
  public:
   Gpio(Chip& chip, const PeripheralSpec& spec);
 
@@ -48,27 +52,44 @@ class Gpio final : public Model {
   void pull_up(unsigned pin);
   void add_listener(unsigned pin, PinListener& listener) { listeners_[pin].push_back(&listener); }
 
+ protected:
+  static constexpr uint32_t kPins = 0xFFFF;
+  // What the registers make of the pins, one bit each.
+  struct Pins {
+    uint32_t outputs = 0;      // general-purpose outputs
+    uint32_t open_drain = 0;
+    uint32_t analog = 0;       // the input buffer is off
+    uint32_t pulled_up = 0, pulled_down = 0;
+    uint32_t data = 0;         // ODR
+  };
+
+  // For a port with other registers.
+  Gpio(Chip& chip, const PeripheralSpec& spec, Registers registers);
+  virtual Pins pins() const;
+  void on_reset() override;
+
+  uint32_t levels() const { return levels_ & ~pins().analog; }
+  // The pins' levels follow from the registers and what drives them.
+  void refresh();
+  // LCKR: the lock takes the key bit 1, 0, 1 with the same pins.
+  void write_lock(uint32_t reg, uint32_t value);
+  // `value` for a configuration register with `width` bits for each pin from
+  // `first_pin` on, with the fields of locked pins as they are.
+  uint32_t keep_locked(uint32_t lock_reg, uint32_t reg, uint32_t value, unsigned width, unsigned first_pin) const;
+
  private:
   struct Jumper {
     unsigned pin;
     PinName other;
   };
-  static constexpr uint32_t kPins = 0xFFFF;
 
   uint32_t on_read(uint32_t reg) override { return value(reg); }
   uint32_t value(uint32_t reg) const override;
   void on_write(uint32_t reg, uint32_t value) override;
-  void on_reset() override;
   void connect() override;
   void on_state(StateIo& io) override;
 
-  uint32_t pins_in_mode(uint32_t mode) const;
-  uint32_t strongly_driven() const;
-  // The pins' levels follow from the registers and what drives them.
-  void refresh();
   void drive_from_jumper(unsigned pin, bool driven, bool level);
-  void write_lock(uint32_t value);
-  uint32_t keep_locked(uint32_t reg, uint32_t value) const;
 
   uint32_t pulled_up_;
   std::vector<Jumper> jumpers_;

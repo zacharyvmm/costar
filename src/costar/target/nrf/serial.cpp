@@ -234,6 +234,12 @@ class Serial final : public Model, private PinListener {
   void stop_at_once() {
     if (opened_) release(*opened_);
     if (open_) request_twi(COSTAR_I2C_MSG_STOP, std::nullopt, 0);
+    if (slave_ != Slave::Off) {  // the master reads 1s, or finds its byte refused
+      const bool only_reads = (message_flags_ & COSTAR_I2C_MSG_READ) != 0 && slave_position_ == request_.size();
+      reply_.resize(only_reads ? reply_.size() + left_ : COSTAR_I2C_REPLY_HEADER, 0xFF);
+      reply_[3] = only_reads ? COSTAR_I2C_ACK : COSTAR_I2C_NACK_DATA;
+      chip_.send(i2c_, reply_);
+    }
     shifting_ = awaiting_ = loaded_ = in_list_ = false;
     received_.clear();
     miso_.clear();
@@ -243,6 +249,7 @@ class Serial final : public Model, private PinListener {
     ending_ = acquire_asked_ = false;
     request_.clear();
     slave_ = Slave::Off;
+    slave_open_ = false;
     prepared_receive_ = prepared_transmit_ = false;
     run_until(kNever);
   }
@@ -652,6 +659,14 @@ class Serial final : public Model, private PinListener {
 
   void serve_twi_master(Frame request) {
     if (request.size() < COSTAR_I2C_REQUEST_HEADER + COSTAR_I2C_MESSAGE_HEADER) return;
+    const bool only_stop = (request[3] & COSTAR_I2C_MSG_STOP) != 0 && request[4] == 0 && request[5] == 0;
+    if (slave_ != Slave::Off && only_stop && request[0] == request_[0] && request[1] == request_[1]) {
+      // The master has given up waiting for the byte that is on the bus.
+      slave_ = Slave::Off;
+      request_.clear();
+      run_until(kNever);
+      return twis_stopped();
+    }
     if (slave_ != Slave::Off || request[0] != 0 || !answers_to(request[1])) {
       return chip_.send(i2c_, {request[0], request[1], request[2], COSTAR_I2C_NACK_ADDRESS});
     }
@@ -702,7 +717,13 @@ class Serial final : public Model, private PinListener {
     }
     const uint64_t bit_count = 9 * uint64_t{left_};
     for (; left_ != 0; --left_) {
-      if (reads) reply_.push_back(give_byte()); else take_byte(request_[slave_position_++]);
+      if (reads) {
+        reply_.push_back(give_byte());
+        continue;
+      }
+      // A fault on the wire can make a message longer than the request it is in.
+      take_byte(slave_position_ < request_.size() ? request_[slave_position_] : 0);
+      ++slave_position_;
     }
     slave_ = Slave::Moving;
     run_until(chip_.now() + ticks_to_ns(bit_count, i2c_slave_hz_));
