@@ -1,0 +1,304 @@
+# RP2040 (Raspberry Pi's datasheet), revision B2.
+#
+# Two Cortex-M0+.  A core runs up to quantum_ns ahead of the other while neither
+# touches a peripheral or memory that the other uses; 1 keeps every instruction in
+# order (docs/ARCHITECTURE.md).
+#
+# The ROM is costar's own.  It starts what the flash holds: an image linked to run
+# from RAM only can't be started.
+# USB has no model: it stops the machine when firmware turns it on.
+#
+# dreq is the first of a part's DMA requests, reset its bit in RESETS.
+name = "rp2040"
+quantum_ns = 1000
+
+[core.core0]
+type = "cortex-m0plus"
+hz = 6_500_000  # the ring oscillator, until firmware sets the clocks up
+irq_lines = 26
+mpu_regions = 8
+priority_bits = 2
+
+[core.core1]
+type = "cortex-m0plus"
+hz = 6_500_000
+irq_lines = 26
+mpu_regions = 8
+priority_bits = 2
+
+[memory.rom]
+base = 0x00000000
+size = 0x4000
+writable = false
+
+[memory.flash]
+base = 0x10000000
+size = 0x200000
+writable = false
+persistent = true
+
+# The same without the cache, which isn't modelled.
+[alias.xip_noalloc]
+base = 0x11000000
+target = 0x10000000
+size = 0x200000
+
+[alias.xip_nocache]
+base = 0x12000000
+target = 0x10000000
+size = 0x200000
+
+[alias.xip_nocache_noalloc]
+base = 0x13000000
+target = 0x10000000
+size = 0x200000
+
+[memory.xip_sram]  # the cache as memory, when firmware turns the cache off
+base = 0x15000000
+size = 0x4000
+
+[memory.sram]
+base = 0x20000000
+size = 0x42000
+
+[memory.usb_dpram]
+base = 0x50100000
+size = 0x1000
+
+[peripheral.boot]  # what the ROM's functions ask costar to compute
+type = "rp2040-rom"
+base = 0x40ff0000
+size = 0x1000
+
+[peripheral.xip]
+type = "rp2040-xip-ctrl"
+base = 0x14000000
+size = 0x4000
+dreq = 37
+
+[peripheral.xip_aux]
+type = "rp2040-xip-aux"
+base = 0x50400000
+size = 0x4000
+
+[peripheral.ssi]
+type = "rp2040-ssi"
+base = 0x18000000
+size = 0x4000
+dreq = 38
+flash_kb = 2048
+
+[peripheral.sysinfo]
+type = "rp2040-sysinfo"
+base = 0x40000000
+size = 0x4000
+reset = 19
+
+[peripheral.syscfg]
+type = "rp2040-syscfg"
+base = 0x40004000
+size = 0x4000
+reset = 18
+
+[peripheral.clocks]
+type = "rp2040-clocks"
+base = 0x40008000
+size = 0x4000
+irqs = [17]
+
+[peripheral.resets]
+type = "rp2040-resets"
+base = 0x4000c000
+size = 0x4000
+
+[peripheral.psm]
+type = "rp2040-psm"
+base = 0x40010000
+size = 0x4000
+
+[peripheral.gpio]
+type = "rp2040-io-bank"
+base = 0x40014000
+size = 0x4000
+irqs = [13]
+reset = 5
+
+[peripheral.gpio_qspi]
+type = "rp2040-io-bank"
+base = 0x40018000
+size = 0x4000
+irqs = [14]
+reset = 6
+pins = 6
+pads = "pads_qspi"
+
+[peripheral.pads_bank0]
+type = "rp2040-pads"
+base = 0x4001c000
+size = 0x4000
+reset = 8
+
+[peripheral.pads_qspi]
+type = "rp2040-pads"
+base = 0x40020000
+size = 0x4000
+reset = 9
+bank = "gpio_qspi"
+
+[peripheral.xosc]
+type = "rp2040-xosc"
+base = 0x40024000
+size = 0x4000
+
+[peripheral.pll_sys]
+type = "rp2040-pll"
+base = 0x40028000
+size = 0x4000
+reset = 12
+
+[peripheral.pll_usb]
+type = "rp2040-pll"
+base = 0x4002c000
+size = 0x4000
+reset = 13
+
+[peripheral.busctrl]
+type = "rp2040-busctrl"
+base = 0x40030000
+size = 0x4000
+reset = 1
+
+[peripheral.uart0]
+type = "rp2040-uart"
+base = 0x40034000
+size = 0x4000
+irqs = [20]
+dreq = 20
+reset = 22
+
+[peripheral.uart1]
+type = "rp2040-uart"
+base = 0x40038000
+size = 0x4000
+irqs = [21]
+dreq = 22
+reset = 23
+
+[peripheral.spi0]
+type = "rp2040-spi"
+base = 0x4003c000
+size = 0x4000
+irqs = [18]
+dreq = 16
+reset = 16
+
+[peripheral.spi1]
+type = "rp2040-spi"
+base = 0x40040000
+size = 0x4000
+irqs = [19]
+dreq = 18
+reset = 17
+
+[peripheral.i2c0]
+type = "rp2040-i2c"
+base = 0x40044000
+size = 0x4000
+irqs = [23]
+dreq = 32
+reset = 3
+
+[peripheral.i2c1]
+type = "rp2040-i2c"
+base = 0x40048000
+size = 0x4000
+irqs = [24]
+dreq = 34
+reset = 4
+
+[peripheral.adc]
+type = "rp2040-adc"
+base = 0x4004c000
+size = 0x4000
+irqs = [22]
+dreq = 36
+reset = 0
+
+[peripheral.pwm]
+type = "rp2040-pwm"
+base = 0x40050000
+size = 0x4000
+irqs = [4]
+dreq = 24
+reset = 14
+
+[peripheral.timer]
+type = "rp2040-timer"
+base = 0x40054000
+size = 0x4000
+irqs = [0, 1, 2, 3]
+reset = 21
+
+[peripheral.watchdog]
+type = "rp2040-watchdog"
+base = 0x40058000
+size = 0x4000
+
+[peripheral.rtc]
+type = "rp2040-rtc"
+base = 0x4005c000
+size = 0x4000
+irqs = [25]
+reset = 15
+
+[peripheral.rosc]
+type = "rp2040-rosc"
+base = 0x40060000
+size = 0x4000
+
+[peripheral.vreg]
+type = "rp2040-vreg"
+base = 0x40064000
+size = 0x4000
+
+[peripheral.tbman]
+type = "rp2040-tbman"
+base = 0x4006c000
+size = 0x4000
+reset = 20
+
+[peripheral.dma]
+type = "rp2040-dma"
+base = 0x50000000
+size = 0x4000
+irqs = [11, 12]
+reset = 2
+
+[peripheral.usb]
+type = "rp2040-usb"  # only to be left off
+base = 0x50110000
+size = 0x4000
+irqs = [5]
+
+[peripheral.pio0]
+type = "rp2040-pio"
+base = 0x50200000
+size = 0x4000
+irqs = [7, 8]
+dreq = 0
+reset = 10
+
+[peripheral.pio1]
+type = "rp2040-pio"
+base = 0x50300000
+size = 0x4000
+irqs = [9, 10]
+dreq = 8
+reset = 11
+index = 1
+
+[peripheral.sio]
+type = "rp2040-sio"
+base = 0xd0000000
+size = 0x1000
+irqs = [15, 16]

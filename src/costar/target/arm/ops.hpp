@@ -16,6 +16,11 @@
 //
 // Loads, stores and prepare_fp() return false if they raised an exception.
 //
+// With several cores an access may have to wait for another core, and the whole
+// instruction is executed again then (Bus::held()).  What was done must not be
+// done twice, so one that makes several accesses says at each how many words
+// follow: flags | followed_by(n).  Then none is made before all can be.
+//
 // ── For a translator ────────────────────────────────────────────────────
 // Decode with decode(), and emit for each instruction
 //
@@ -649,11 +654,13 @@ COSTAR_STORE(Strb, 1)
 COSTAR_STORE(Strh, 2)
 #undef COSTAR_STORE
 
+// In the flags of a load or store: the instruction accesses `words` more after it.
+constexpr uint32_t followed_by(uint32_t words) { return words << 8; }
 COSTAR_OP(Ldrd) {
   const Address a = address_of(c.s, i);
   if (i.has(Insn::kWriteback) && !within_limit(c, i.rn, a.updated)) return Flow::Fault;
   uint32_t first, second;
-  if (!c.template load<4>(a.access, first, Insn::kAligned)) return Flow::Fault;
+  if (!c.template load<4>(a.access, first, Insn::kAligned | followed_by(1))) return Flow::Fault;
   if (!c.template load<4>(a.access + 4, second, Insn::kAligned)) return Flow::Fault;
   if (i.has(Insn::kWriteback)) write_base(c.s, i.rn, a.updated);
   c.s.r[i.rd] = first;
@@ -663,7 +670,7 @@ COSTAR_OP(Ldrd) {
 COSTAR_OP(Strd) {
   const Address a = address_of(c.s, i);
   if (i.has(Insn::kWriteback) && !within_limit(c, i.rn, a.updated)) return Flow::Fault;
-  if (!c.template store<4>(a.access, c.s.r[i.rd], Insn::kAligned)) return Flow::Fault;
+  if (!c.template store<4>(a.access, c.s.r[i.rd], Insn::kAligned | followed_by(1))) return Flow::Fault;
   if (!c.template store<4>(a.access + 4, c.s.r[i.ra], Insn::kAligned)) return Flow::Fault;
   if (i.has(Insn::kWriteback)) write_base(c.s, i.rn, a.updated);
   return Flow::Next;
@@ -708,8 +715,9 @@ COSTAR_OP(Ldm) {
     if (!c.template load_block<std::popcount(Cpu::kBlock)>(block.start, values)) return Flow::Fault;
   } else {
     uint32_t address = block.start;
+    auto left = static_cast<uint32_t>(std::popcount(i.imm));
     for (uint32_t list = i.imm; list != 0; list &= list - 1) {
-      if (!c.template load<4>(address, values[count++], Insn::kAligned)) return Flow::Fault;
+      if (!c.template load<4>(address, values[count++], Insn::kAligned | followed_by(--left))) return Flow::Fault;
       address += 4;
     }
   }
@@ -736,8 +744,10 @@ COSTAR_OP(Stm) {
     if (!c.template store_block<std::popcount(Cpu::kBlock)>(block.start, values)) return Flow::Fault;
   } else {
     uint32_t address = block.start;
+    auto left = static_cast<uint32_t>(std::popcount(i.imm));
     for (uint32_t list = i.imm; list != 0; list &= list - 1) {
-      if (!c.template store<4>(address, c.s.r[std::countr_zero(list)], Insn::kAligned)) return Flow::Fault;
+      const uint32_t flags = Insn::kAligned | followed_by(--left);
+      if (!c.template store<4>(address, c.s.r[std::countr_zero(list)], flags)) return Flow::Fault;
       address += 4;
     }
   }
@@ -1010,7 +1020,8 @@ COSTAR_OP(Vldr) {
   if (!fp_ready(c)) return Flow::Fault;
   const uint32_t address = reg(c.s, i.rn) + i.imm;
   uint32_t low, high = 0;
-  if (!c.template load<4>(address, low, Insn::kAligned)) return Flow::Fault;
+  const uint32_t following = i.has(Insn::kDouble) ? 1 : 0;
+  if (!c.template load<4>(address, low, Insn::kAligned | followed_by(following))) return Flow::Fault;
   if (i.has(Insn::kDouble)) {
     if (!c.template load<4>(address + 4, high, Insn::kAligned)) return Flow::Fault;
     c.s.s[i.rd + 1u] = high;
@@ -1021,7 +1032,8 @@ COSTAR_OP(Vldr) {
 COSTAR_OP(Vstr) {
   if (!fp_ready(c)) return Flow::Fault;
   const uint32_t address = reg(c.s, i.rn) + i.imm;
-  if (!c.template store<4>(address, c.s.s[i.rd], Insn::kAligned)) return Flow::Fault;
+  const uint32_t following = i.has(Insn::kDouble) ? 1 : 0;
+  if (!c.template store<4>(address, c.s.s[i.rd], Insn::kAligned | followed_by(following))) return Flow::Fault;
   if (!i.has(Insn::kDouble)) return Flow::Next;
   return c.template store<4>(address + 4, c.s.s[i.rd + 1u], Insn::kAligned) ? Flow::Next : Flow::Fault;
 }
@@ -1031,7 +1043,7 @@ COSTAR_OP(Vldm) {  // `amount` registers from rd; the block is `imm` bytes
   if (i.has(Insn::kWriteback) && !within_limit(c, i.rn, block.updated)) return Flow::Fault;
   const auto load = [&](unsigned n) __attribute__((always_inline)) {
     uint32_t value;
-    if (!c.template load<4>(block.start + 4 * n, value, Insn::kAligned)) return false;
+    if (!c.template load<4>(block.start + 4 * n, value, Insn::kAligned | followed_by(i.amount - 1u - n))) return false;
     c.s.s[i.rd + n] = value;
     return true;
   };
@@ -1050,7 +1062,7 @@ COSTAR_OP(Vstm) {
   const Block block = block_of(c.s, i, i.imm / 4);
   if (i.has(Insn::kWriteback) && !within_limit(c, i.rn, block.updated)) return Flow::Fault;
   const auto store = [&](unsigned n) __attribute__((always_inline)) {
-    return c.template store<4>(block.start + 4 * n, c.s.s[i.rd + n], Insn::kAligned);
+    return c.template store<4>(block.start + 4 * n, c.s.s[i.rd + n], Insn::kAligned | followed_by(i.amount - 1u - n));
   };
   if constexpr (KnowsBlock<Cpu>) {
     if (!each<Cpu::kBlock>(store)) return Flow::Fault;

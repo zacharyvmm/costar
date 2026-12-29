@@ -49,15 +49,17 @@ class Timeline {
 //    old one's place.
 //  - Each interrupt has a stack of its own, and so does each thread of an RTOS
 //    that Threads knows.
+//
+// With several cores there is one for each.
 class Profile final : public InstructionObserver, public ExceptionObserver {
  public:
   struct Settings {
     Time from = 0, until = kNever;  // what counts
     Time shortest = 1000;           // calls shorter than this aren't on the timeline
   };
-  // `timeline` (nullptr: none) and the others outlive this.
+  // `timeline` (nullptr: none) and the others outlive this.  `core`: which of the board's.
   Profile(const Firmware& firmware, const BoardSpec& board, std::string machine, const Settings& settings,
-          Timeline* timeline = nullptr, uint32_t machine_id = 0);
+          Timeline* timeline = nullptr, uint32_t machine_id = 0, size_t core = 0);
   ~Profile() { let_go(); }
   Profile(const Profile&) = delete;
   Profile& operator=(const Profile&) = delete;
@@ -78,9 +80,12 @@ class Profile final : public InstructionObserver, public ExceptionObserver {
   void entered(uint32_t number, uint32_t handler) override;
   void returned() override;
   void slept(uint64_t cycles) override;
+  void held() override { charge(), end_run(); }
+  void released() override;
 
   // "machine;thread;main;work 1234": each call stack, and the nanoseconds in its
-  // last function itself.  Time asleep isn't there.
+  // last function itself.  Time asleep isn't there.  With several cores:
+  // "machine;core1;thread;...".
   void write_folded(std::ostream& out) const;
   // Tables for people.
   void write_report(std::ostream& out) const;
@@ -121,7 +126,8 @@ class Profile final : public InstructionObserver, public ExceptionObserver {
     Time waited = 0, longest_wait = 0, shortest_wait = kNever;
   };
 
-  bool in_window() const { return system_->now() > settings_.from && system_->now() <= settings_.until; }
+  Time now() const { return system_->core_time(core_); }
+  bool in_window() const { return now() > settings_.from && now() <= settings_.until; }
   void transfer(uint32_t pc, uint32_t next);
   bool is_call(uint32_t pc) const;
   void enter(uint32_t function, uint32_t return_to, uint32_t stack);
@@ -129,6 +135,8 @@ class Profile final : public InstructionObserver, public ExceptionObserver {
   // The last function of the current stack becomes the one at `address`.
   void replace(uint32_t address);
   Context begin(uint32_t root, uint32_t track, uint32_t address);
+  void start();  // at the reset vector, or wherever the core is now
+  void stood_still(Time from, std::string_view how);
   bool returns(const Context& context, uint32_t next, uint32_t stack) const;
   // The thread that the firmware says is running; false: still the same.
   bool follow_thread(uint32_t next, bool starts = false);
@@ -146,16 +154,20 @@ class Profile final : public InstructionObserver, public ExceptionObserver {
   uint32_t node_of(uint32_t parent, const Function* function);
   uint32_t root_named(const std::string& name);
   std::string thread_name(uint32_t thread) const;
-  uint32_t reg(size_t index) const { return static_cast<uint32_t>(system_->core().read_register(index)); }
+  uint32_t reg(size_t index) const { return static_cast<uint32_t>(system_->core(core_).read_register(index)); }
+  void name_track(uint32_t track, const std::string& name);
   void slice(uint32_t track, std::string_view name, Time from, Time to, bool always = false);
 
   const Firmware& firmware_;
   const BoardSpec& board_;
+  const size_t core_;
+  const std::string core_name_;  // empty: it is the only one
   const std::string machine_;
   const Settings settings_;
   const bool windowed_;
   Timeline* const timeline_;
   const uint32_t machine_id_;
+  const uint32_t first_track_;  // on the timeline: each core has its own
   const Calls calls_;
   const Threads rtos_;
 

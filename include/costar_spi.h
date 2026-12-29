@@ -26,6 +26,14 @@
  *   byte 2     status: COSTAR_SPI_OK, or COSTAR_SPI_BAD_REQUEST
  *   bytes 3-   the first bytes received, as many as asked for
  *
+ * When: a request is sent as the first of its data frames begins on the bus,
+ * and the controller needs the reply by the time that the last one ends.  So
+ * a chip's SPI slave replies as the last data frame begins, when it has all
+ * that it sends; what comes in is there for its firmware as each data frame
+ * ends.  How long one takes is the slave's own setting; if the next request
+ * comes sooner, the last data frame is over by then.  A slave that is off
+ * drives nothing: 0xFF.
+ *
  * Both start with the chip select, so a wire fault's match_hex can pick one
  * device's traffic.  Nothing on a chip select reads as 0xFF (a pulled-up
  * MISO line).  A frame without SELECT continues the transaction open on its

@@ -83,9 +83,14 @@ class Coverage final : public InstructionObserver {
 // A line starts where the last one didn't lead by itself: a jump's target, or
 // the handler of an exception or interrupt.  A run that is repeated at once, as
 // in a loop, is one line that ends with how often: " x12".
+//
+// With several cores each has a trace, whose lines begin with the core's name.
+// Those of all cores may go to the same `out`: System::keep_together() has them
+// come in the order of virtual time.
 class ExecutionTrace final : public InstructionObserver {
  public:
-  ExecutionTrace(std::ostream& out, System& system, const LineTable& lines) : out_(out), system_(system), lines_(lines) {}
+  ExecutionTrace(std::ostream& out, System& system, const LineTable& lines, size_t core = 0)
+      : out_(out), system_(system), lines_(lines), core_(core) {}
   ~ExecutionTrace() { finish(); }
 
   void executed(uint32_t pc, uint32_t next) override;
@@ -104,6 +109,7 @@ class ExecutionTrace final : public InstructionObserver {
   std::ostream& out_;
   System& system_;
   const LineTable& lines_;
+  const size_t core_;
   std::optional<Run> run_;       // going on
   std::optional<Run> repeated_;  // the one before, which run_ may repeat
   uint32_t behind_ = 0;          // the address after the last instruction

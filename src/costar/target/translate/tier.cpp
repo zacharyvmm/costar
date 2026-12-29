@@ -59,7 +59,7 @@ bool Tier::same_as_memory(uint32_t first, uint32_t end) const {
   if (segment == library_->code.end()) return false;
   while (first < end) {
     const uint32_t part = std::min(end, page_of(first) + Bus::kPageSize) - first;
-    const uint8_t* memory = bus_.direct_read(first, part);
+    const uint8_t* memory = bus_.fetch(first, part);
     if (memory == nullptr || std::memcmp(memory, &segment->bytes[first - segment->address], part) != 0) return false;
     first += part;
   }
@@ -129,7 +129,8 @@ bool Tier::remapped(uint32_t page, const uint8_t* memory) {
     changed = true;
   }
   const auto covers = [&](const auto& one) { return page - one->base < one->size; };
-  if (seen_in(memories_) != memory && std::ranges::any_of(bus_.memories(), covers)) {
+  const uint8_t* const open = memory == nullptr ? nullptr : directly_accessible(page);
+  if (seen_in(memories_) != open && std::ranges::any_of(bus_.memories(), covers)) {
     find_memories();
     changed = true;
   }
@@ -154,7 +155,7 @@ void Tier::find_pages() {
     const uint64_t end = uint64_t{page_of(function.end - 1)} + Bus::kPageSize;
     for (uint64_t at = std::max<uint64_t>(done, page_of(function.first)); at < end; at += Bus::kPageSize) {
       const auto page = static_cast<uint32_t>(at);
-      const uint8_t* memory = bus_.direct_read(page, Bus::kPageSize);
+      const uint8_t* memory = bus_.fetch(page, Bus::kPageSize);
       if (memory == nullptr) continue;
       if (!pages_.empty()) {
         Pages& last = pages_.back();
@@ -169,13 +170,20 @@ void Tier::find_pages() {
   }
 }
 
+// Not where another core has a say: windows are for what needs no asking.
+const uint8_t* Tier::directly_accessible(uint32_t page) const {
+  const uint8_t* const read = bus_.direct_read(page, 1);
+  const bool is_ram = bus_.fetch(page, 1) != nullptr && bus_.stores_reach(page);
+  return is_ram && bus_.direct_write(page, 1) == nullptr ? nullptr : read;
+}
+
 void Tier::find_memories() {
   memories_.clear();
   for (const auto& memory : bus_.memories()) {
     bool goes_on = false;
     for (uint32_t offset = 0; offset < memory->size; offset += Bus::kPageSize) {
       const uint8_t* const own = memory->bytes.data() + offset;
-      if (bus_.direct_read(memory->base + offset, 1) != own) {
+      if (directly_accessible(memory->base + offset) != own) {
         goes_on = false;
         continue;
       }

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "costar/target/target_cpu.hpp"
 #include "costar/world.hpp"
 #include "toy.hpp"
 
@@ -195,6 +196,22 @@ TEST_CASE("power cycles lose RAM and keep persistent memory, and inputs hold the
     if (r.label == "mark") marks.push_back(r.value);
   }
   CHECK(marks == std::vector<uint32_t>{1, 1, 77, 2, 1, 78});
+}
+
+TEST_CASE("a power cycle keeps what each core has at the same address") {
+  target::TargetSpec two = toy::spec();
+  two.board.other_cores = {two.board.core};
+  two.board.memories.back().cores = {0};
+  two.board.memories.push_back({.name = "other backup", .base = toy::kBackup, .size = 0x400, .persistent = true, .cores = {1}});
+  World world;
+  Machine& machine = world.add_machine(toy::program().label("wait").wfi().jump("wait").write("two"), two);
+  const auto bus = [&](size_t core) -> target::Bus& { return dynamic_cast<target::TargetCpu&>(machine.cpu()).system()->bus(core); };
+  world.run_until(1'000);
+  for (const size_t core : {0u, 1u}) REQUIRE(bus(core).load(toy::kBackup + 8, std::vector<uint8_t>(4, static_cast<uint8_t>(core + 1))));
+  machine.power_off();
+  machine.power_on();
+  CHECK(bus(0).peek(toy::kBackup + 8, 4) == 0x0101'0101);
+  CHECK(bus(1).peek(toy::kBackup + 8, 4) == 0x0202'0202);
 }
 
 TEST_CASE("firmware can stop itself, reset the chip, or do what costar can't") {

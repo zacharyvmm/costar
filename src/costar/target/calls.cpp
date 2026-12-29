@@ -186,11 +186,11 @@ std::string quoted_text(std::string_view text) {
 }
 
 // The string at `address`; nullopt: there is none.
-std::optional<std::string> string_at(System& system, uint32_t address, size_t most) {
+std::optional<std::string> string_at(const Bus& bus, uint32_t address, size_t most) {
   std::string text;
   while (text.size() < most) {
     uint8_t c = 0;
-    if (!system.bus().read_block(address++, {&c, 1})) return std::nullopt;
+    if (!bus.read_block(address++, {&c, 1})) return std::nullopt;
     if (c == 0) return text;
     text += static_cast<char>(c);
   }
@@ -302,7 +302,8 @@ uint32_t Calls::abi_of(const ElfImage::Symbol& function) const {
 // Hands out registers and places on the stack, one argument after another.
 class Calls::Placer {
  public:
-  Placer(const Calls& calls, System& system, uint32_t flags, bool variadic) : calls_(calls), core_(system.core()), bus_(system.bus()) {
+  Placer(const Calls& calls, System& system, size_t core, uint32_t flags, bool variadic)
+      : calls_(calls), core_(system.core(core)), bus_(system.bus(core)) {
     if (calls.riscv_) {
       constexpr uint32_t kFloats = 0x2, kDoubles = 0x4, kRv32e = 0x8;
       registers_ = (flags & kRv32e) != 0 ? 6 : 8;
@@ -460,10 +461,10 @@ class Calls::Placer {
   uint32_t stack_ = 0, on_stack_ = 0;
 };
 
-std::vector<Calls::Value> Calls::arguments(System& system, const ElfImage::Symbol& function) const {
+std::vector<Calls::Value> Calls::arguments(System& system, const ElfImage::Symbol& function, size_t core) const {
   std::vector<Value> values;
   const std::optional<DebugTypes::Function> declared = declaration(function);
-  Placer placer(*this, system, abi_of(function), declared && declared->variadic);
+  Placer placer(*this, system, core, abi_of(function), declared && declared->variadic);
   if (!declared) {
     for (unsigned n = 0; n < 4; ++n) values.push_back({.name = "", .words = {placer.general(n)}});
     return values;
@@ -475,9 +476,9 @@ std::vector<Calls::Value> Calls::arguments(System& system, const ElfImage::Symbo
   return values;
 }
 
-std::optional<Calls::Value> Calls::result(System& system, const ElfImage::Symbol& function) const {
+std::optional<Calls::Value> Calls::result(System& system, const ElfImage::Symbol& function, size_t core) const {
   const std::optional<DebugTypes::Function> declared = declaration(function);
-  Placer placer(*this, system, abi_of(function), declared && declared->variadic);
+  Placer placer(*this, system, core, abi_of(function), declared && declared->variadic);
   if (!declared) return Value{.name = "", .words = {placer.general(0)}};
   if (declared->result == nullptr) return std::nullopt;
   return Value{.name = "", .type = declared->result, .words = placer.result(declared->result)};
@@ -487,10 +488,10 @@ std::string Calls::no_caller(const ElfImage::Symbol& function) {
   return function.name + ", which handles an exception: it has no caller to return to";
 }
 
-std::string Calls::why_stay(System& system, const ElfImage::Symbol& function) const {
-  if (!system.core().returns_to()) return no_caller(function);
+std::string Calls::why_stay(System& system, const ElfImage::Symbol& function, size_t core) const {
+  if (!system.core(core).returns_to()) return no_caller(function);
   const std::optional<DebugTypes::Function> declared = as_declared(function);
-  const Placer placer(*this, system, abi_of(function), declared && declared->variadic);
+  const Placer placer(*this, system, core, abi_of(function), declared && declared->variadic);
   if (!declared && placer.has_float_registers()) {
     return function.name + ", which has no debug information: its result may belong into a floating-point register";
   }
@@ -502,17 +503,17 @@ std::string Calls::why_stay(System& system, const ElfImage::Symbol& function) co
   return std::format("{}: its result is a {}, which a number can't stand for", function.name, declared->result->name);
 }
 
-std::string Calls::leave(System& system, const ElfImage::Symbol& function, int64_t value) const {
-  if (std::string why = why_stay(system, function); !why.empty()) return why;
-  const uint32_t back = *system.core().returns_to();
+std::string Calls::leave(System& system, const ElfImage::Symbol& function, int64_t value, size_t core) const {
+  if (std::string why = why_stay(system, function, core); !why.empty()) return why;
+  const uint32_t back = *system.core(core).returns_to();
   const std::optional<DebugTypes::Function> declared = as_declared(function);
-  Placer placer(*this, system, abi_of(function), declared && declared->variadic);
+  Placer placer(*this, system, core, abi_of(function), declared && declared->variadic);
   if (!declared) {
     placer.give(nullptr, value);
   } else if (declared->result != nullptr) {
     placer.give(only_member(declared->result), value);
   }
-  system.core().write_register(program_counter(), back);
+  system.core(core).write_register(program_counter(), back);
   return "";
 }
 
@@ -541,7 +542,7 @@ bool points_to_text(const DataType& real) {
 
 }  // namespace
 
-std::string Calls::text(System& system, const Value& value) const {
+std::string Calls::text(System& system, const Value& value, size_t core) const {
   constexpr size_t kLongest = 80;
   if (value.words.empty()) return "?";
   const uint64_t bits = bits_of(value);
@@ -563,7 +564,7 @@ std::string Calls::text(System& system, const Value& value) const {
     }
     case Kind::Pointer:
       if (points_to_text(real) && bits != 0) {
-        if (const auto text = string_at(system, static_cast<uint32_t>(bits), kLongest)) return quoted_text(*text);
+        if (const auto text = string_at(system.bus(core), static_cast<uint32_t>(bits), kLongest)) return quoted_text(*text);
       }
       return place(static_cast<uint32_t>(bits));
     default: break;
@@ -573,22 +574,23 @@ std::string Calls::text(System& system, const Value& value) const {
   return words + (4 * value.words.size() < real.size ? ", ...}" : "}");
 }
 
-std::string Calls::text(System& system, const ElfImage::Symbol& function, const std::vector<Value>& arguments) const {
+std::string Calls::text(System& system, const ElfImage::Symbol& function, const std::vector<Value>& arguments,
+                        size_t core) const {
   std::string out = function.name + "(";
   for (size_t i = 0; i < arguments.size(); ++i) {
-    out += (i == 0 ? "" : ", ") + (arguments[i].name.empty() ? "" : arguments[i].name + "=") + text(system, arguments[i]);
+    out += (i == 0 ? "" : ", ") + (arguments[i].name.empty() ? "" : arguments[i].name + "=") + text(system, arguments[i], core);
   }
   return out + ")";
 }
 
-bool Calls::is(System& system, const Value& value, std::string_view wanted) const {
+bool Calls::is(System& system, const Value& value, std::string_view wanted, size_t core) const {
   constexpr size_t kLongest = 4096;
   if (value.words.empty()) return false;
   const uint64_t bits = bits_of(value);
   const uint64_t size = std::max<uint64_t>(size_of(value.type), 1);
   const DataType* real = value.type == nullptr ? nullptr : &value.type->real();
   if (real != nullptr && points_to_text(*real) && bits != 0) {
-    if (string_at(system, static_cast<uint32_t>(bits), kLongest) == wanted) return true;
+    if (string_at(system.bus(core), static_cast<uint32_t>(bits), kLongest) == wanted) return true;
   }
   if (is_float(value.type)) {
     double number = 0;

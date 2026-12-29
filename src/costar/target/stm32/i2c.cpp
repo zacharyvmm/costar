@@ -10,7 +10,9 @@
 // bus with a costar I2C model answers for addresses without a part: NACK.)
 //
 // As a slave, it takes requests for its own addresses and answers when firmware
-// has handled them, with the bus running at slave_hz.
+// has handled them, with the bus running at slave_hz.  Turned off or reset in the
+// middle of a request, it lets go of the bus: the master reads 1s, or finds its
+// byte refused.
 //
 // SMBus and PEC are unsupported.  Nobody else's transfers cause BUSY, and
 // arbitration is never lost.
@@ -89,6 +91,11 @@ class I2c final : public Model {
   }
 
   void on_reset() override {
+    if (slave_ != Slave::Off) {
+      const bool only_reads = (message_flags_ & COSTAR_I2C_MSG_READ) != 0 && position_ == request_.size();
+      if (only_reads) reply_.resize(reply_.size() + left_, 0xFF);
+      answer(only_reads ? COSTAR_I2C_ACK : COSTAR_I2C_NACK_DATA);
+    }
     bus_ = Bus::Quiet;
     done_at_ = kNever;
     awaiting_ = open_ = false;
@@ -365,6 +372,15 @@ class I2c final : public Model {
 
   void serve_master(Frame request, uint16_t address) {
     if (request.size() < COSTAR_I2C_REQUEST_HEADER + COSTAR_I2C_MESSAGE_HEADER) return;
+    const bool only_stop = (request[3] & COSTAR_I2C_MSG_STOP) != 0 && request[4] == 0 && request[5] == 0;
+    if (slave_ != Slave::Off && only_stop && address == (request_[0] << 8 | request_[1])) {
+      // The master has given up waiting for the byte that is on the bus.
+      slave_ = Slave::Off;
+      done_at_ = kNever;
+      request_.clear();
+      slave_stopped();
+      return schedule_next();
+    }
     if (slave_ != Slave::Off || !answers(address)) {
       if (nack_others_) chip_.send(name(), {request[0], request[1], request[2], COSTAR_I2C_NACK_ADDRESS});
       return;

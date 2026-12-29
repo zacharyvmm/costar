@@ -42,7 +42,7 @@ std::unique_ptr<Hooks> TargetCpu::make_hooks() const {
 
 void TargetCpu::check_hook(const Hook& hook) const {
   hooks_ ? hooks_->check(hook) : make_hooks()->check(hook);
-  if (system_) Hooks::check_registers(hook, system_->core());
+  if (system_) Hooks::check_registers(hook, *system_);
 }
 
 void TargetCpu::add_hook(const Hook& hook) {
@@ -65,30 +65,33 @@ void TargetCpu::with_hooks(const std::function<void(Hooks&)>& add) {
 void TargetCpu::check_return() const {
   if (!system_) throw std::invalid_argument("the machine is off");
   const Calls calls(firmware_);
-  const uint32_t pc = system_->core().pc();
+  const size_t core = system_->present_core();
+  const uint32_t pc = system_->core(core).pc();
   const ElfImage::Symbol* function = calls.at(pc);
   if (function == nullptr || function->address != pc) {
     throw std::invalid_argument(std::format("no function is about to start at 0x{:x}: run to one first", pc));
   }
-  const std::string problem = calls.why_stay(*system_, *function);
+  const std::string problem = calls.why_stay(*system_, *function, core);
   if (!problem.empty()) throw std::invalid_argument("can't return from " + problem);
 }
 
 void TargetCpu::return_from_call(int64_t value) {
   check_return();
   const Calls calls(firmware_);
-  calls.leave(*system_, *calls.at(system_->core().pc()), value);
+  const size_t core = system_->present_core();
+  calls.leave(*system_, *calls.at(system_->core(core).pc()), value, core);
 }
 
 std::optional<TargetCpu::Call> TargetCpu::call() const {
   if (!system_) return std::nullopt;
   const Calls calls(firmware_);
-  const uint32_t pc = system_->core().pc();
+  const size_t core = system_->present_core();
+  const uint32_t pc = system_->core(core).pc();
   const ElfImage::Symbol* function = calls.at(pc);
   if (function == nullptr || function->address != pc) return std::nullopt;
   Call call{.function = function->name, .arguments = {}};
-  for (const Calls::Value& value : calls.arguments(*system_, *function)) {
-    call.arguments.emplace_back(value.name, calls.text(*system_, value));
+  for (const Calls::Value& value : calls.arguments(*system_, *function, core)) {
+    call.arguments.emplace_back(value.name, calls.text(*system_, value, core));
   }
   return call;
 }
@@ -100,19 +103,8 @@ void TargetCpu::power_on(Time now) {
   executed_to_ = 0;
   stop_reported_ = false;
   at_breakpoint_ = false;
-  if (persistent_.empty()) {
-    system_ = std::make_unique<System>(spec_.board, firmware_.image, static_cast<Outside&>(*this), now, *spec_.types);
-  } else {
-    // What the memories held when the power went comes after the firmware's
-    // own segments, and so replaces them.
-    ElfImage firmware = firmware_.image;
-    for (const MemorySpec& memory : spec_.board.memories) {
-      if (!memory.persistent) continue;
-      firmware.segments.push_back({memory.base, std::move(persistent_[memory.name]), false});
-    }
-    persistent_.clear();
-    system_ = std::make_unique<System>(spec_.board, firmware, static_cast<Outside&>(*this), now, *spec_.types);
-  }
+  system_ = std::make_unique<System>(spec_.board, firmware_.image, static_cast<Outside&>(*this), now, *spec_.types, persistent_);
+  persistent_.clear();
   start_system();
   for (const auto& [target, value] : inputs_) system_->input(target.first, target.second, value);
 }
@@ -127,7 +119,7 @@ void TargetCpu::translate() {
 void TargetCpu::power_off() {
   if (!system_) return;
   for (const MemorySpec& memory : spec_.board.memories) {
-    if (memory.persistent) persistent_[memory.name] = system_->bus().memory(memory.name)->bytes;
+    if (memory.persistent) persistent_[memory.name] = system_->memory(memory.name)->bytes;
   }
   end_system();
 }
@@ -195,7 +187,7 @@ void TargetCpu::report_stop() {
 
 Cpu::State TargetCpu::state() const {
   if (!system_ || system_->stopped()) return State::Exited;
-  return system_->next_event() <= system_->now() ? State::Awake : State::Halted;
+  return system_->awake() || system_->next_event() <= system_->now() ? State::Awake : State::Halted;
 }
 
 std::optional<std::string> TargetCpu::failure() const {
@@ -206,19 +198,28 @@ std::optional<std::string> TargetCpu::failure() const {
 std::vector<CpuRegister> TargetCpu::registers() {
   std::vector<CpuRegister> all;
   if (!system_) return all;
-  const Core& core = system_->core();
-  for (size_t i = 0; i < core.registers().size(); ++i) {
-    const Core::Register& reg = core.registers()[i];
-    all.push_back({reg.name, reg.bits, core.read_register(i)});
+  for (size_t number = 0; number < system_->cores(); ++number) {
+    const Core& core = system_->core(number);
+    const std::string prefix = number == 0 ? "" : system_->core_name(number) + ".";
+    for (size_t i = 0; i < core.registers().size(); ++i) {
+      const Core::Register& reg = core.registers()[i];
+      all.push_back({prefix + reg.name, reg.bits, core.read_register(i)});
+    }
   }
   return all;
 }
 
 void TargetCpu::write_register(std::string_view name, uint64_t value) {
-  const std::vector<Core::Register>& names = system_->core().registers();
-  const auto found = std::ranges::find(names, name, &Core::Register::name);
+  std::string_view own_name = name;
+  size_t number = 0;
+  for (size_t other = 1; other < system_->cores(); ++other) {
+    const std::string prefix = system_->core_name(other) + ".";
+    if (name.starts_with(prefix)) number = other, own_name = name.substr(prefix.size());
+  }
+  const std::vector<Core::Register>& names = system_->core(number).registers();
+  const auto found = std::ranges::find(names, own_name, &Core::Register::name);
   if (found == names.end()) throw std::invalid_argument("this CPU has no register " + std::string(name));
-  system_->core().write_register(static_cast<size_t>(found - names.begin()), value);
+  system_->core(number).write_register(static_cast<size_t>(found - names.begin()), value);
 }
 
 void TargetCpu::set_breakpoint(uint64_t address, bool on) {
@@ -305,18 +306,19 @@ Symbol TargetCpu::symbol(std::string_view name) const {
 // without side effects.
 bool TargetCpu::read(uint64_t address, std::span<uint8_t> to) const {
   if (address + to.size() > uint64_t{1} << 32) return false;
-  Bus& bus = const_cast<System&>(*system_).bus();
   const auto from = static_cast<uint32_t>(address);
-  if (bus.read_block(from, to)) return true;
+  if (system_->read_memory(from, to)) return true;
   if (to.size() != 1 && to.size() != 2 && to.size() != 4) return false;
-  const std::optional<uint32_t> value = bus.peek(from, static_cast<unsigned>(to.size()));
+  System& system = const_cast<System&>(*system_);
+  const System::AsCore as_first(system, 0);
+  const std::optional<uint32_t> value = system.bus().peek(from, static_cast<unsigned>(to.size()));
   if (!value) return false;
   for (size_t i = 0; i < to.size(); ++i) to[i] = static_cast<uint8_t>(*value >> (8 * i));
   return true;
 }
 
 bool TargetCpu::write(uint64_t address, std::span<const uint8_t> from) {
-  return can_write(address, from.size()) && system_->bus().load(static_cast<uint32_t>(address), from);
+  return can_write(address, from.size()) && system_->write_memory(static_cast<uint32_t>(address), from);
 }
 
 // Memory, flash included: not peripherals, whose registers do things.

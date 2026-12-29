@@ -29,10 +29,11 @@ using target::Hook;
 
 namespace {
 
-constexpr uint32_t kWork = kCode + 0x100, kLeaf = kCode + 0x200, kTimer = kCode + 0x300;
+constexpr uint32_t kWork = kCode + 0x100, kLeaf = kCode + 0x200, kTimer = kCode + 0x300, kSecond = kCode + 0x400, kStart = kCode + 0x500;
 
 // main calls work(n) for ever, with n from 1 to 7, and stores what it returns; work
 // calls leaf(n), which returns n + 1, and adds 10.  A timer interrupts every 300 ns.
+// A second hart, if there is one, calls work(n), too, with n from 1 to 5.
 std::filesystem::path calling_firmware() {
   using Kind = target::ElfImage::Symbol::Kind;
   Program program;
@@ -48,24 +49,47 @@ std::filesystem::path calling_firmware() {
   program.at(kTimer)({addi(sp, sp, -16), sw(t0, sp, 0), sw(t1, sp, 4)});
   program.li(t0, kClint + 0x4000)({lw(t1, t0, 0), addi(t1, t1, 3), sw(t1, t0, 0)});
   program({lw(t0, sp, 0), lw(t1, sp, 4), addi(sp, sp, 16), kMret});
+  // As far behind as makes both come to leaf at 35 ns.
+  program.at(kSecond);
+  for (int i = 0; i < 14; ++i) program({kNop});
+  program.li(sp, kData + 0x2000).li(s1, kData).li(s2, kWork).li(s0, 0);
+  program({addi(s0, s0, 1), addi(a0, s0, 0), jalr(ra, s2), sw(a0, s1, 0), addi(t0, zero, 5), bne(s0, t0, -20)});
+  program({addi(s0, zero, 0), beq(zero, zero, -28)});
+  program.at(kStart)({csrr(t0, 0xF14), bne(t0, zero, 16)}).li(t0, kCode)({jalr(zero, t0)}).li(t0, kSecond)({jalr(zero, t0)});
   const std::vector<target::ElfImage::Symbol> symbols = {{"main", kCode, 0x100, Kind::Function},
                                                          {"work", kWork, 0x24, Kind::Function},
                                                          {"leaf", kLeaf, 8, Kind::Function},
                                                          {"handler", kTimer, 0x40, Kind::Function},
+                                                         {"main2", kSecond, 0x80, Kind::Function},
                                                          {"result", kData, 4, Kind::Object}};
   const target::ElfImage image = program.image();
-  return target::write_elf("calling", target::elf_file(target::ElfImage::kRiscv, kCode, image.segments[0].bytes, symbols));
+  return target::write_elf("calling", target::elf_file(target::ElfImage::kRiscv, kStart, image.segments[0].bytes, symbols, kStart - kCode));
+}
+
+// "one", or two harts: "1", "50", ... is their quantum.
+target::BoardSpec load_board(const std::string& name) {
+  target::BoardSpec spec = board();
+  if (name == "one") return spec;
+  spec.core.name = "hart0";
+  spec.other_cores = {spec.core};
+  spec.other_cores[0].name = "hart1";
+  spec.other_cores[0].params["mhartid"] = int64_t{1};
+  spec.quantum = std::stoull(name);
+  for (target::PeripheralSpec& part : spec.peripherals) {
+    if (part.name == "clint") part.irq_cores = {0};
+  }
+  return spec;
 }
 
 const BoardSource& test_boards() {
-  static const BoardSource boards{.load = [](const std::string&, const std::vector<std::filesystem::path>&) { return board(); },
+  static const BoardSource boards{.load = [](const std::string& name, const std::vector<std::filesystem::path>&) { return load_board(name); },
                                   .types = &target::catalog()};
   return boards;
 }
 
-Scenario scenario_with(const std::string& more) {
+Scenario scenario_with(const std::string& more, const std::string& board = "one") {
   static const std::string file = calling_firmware().generic_string();
-  return parse_scenario("[[machine]]\nname = \"mcu\"\nboard = \"test\"\nimage = \"" + file + "\"\n" + more, "test.toml", {}, {},
+  return parse_scenario("[[machine]]\nname = \"mcu\"\nboard = \"" + board + "\"\nimage = \"" + file + "\"\n" + more, "test.toml", {}, {},
                         test_boards());
 }
 
@@ -181,9 +205,12 @@ TEST_CASE("what is done at a symbol stop does the same live, in a clone, from a 
   };
   for (const char* before : {"", "log_calls = \"leaf\"\n", "log_returns = \"leaf\"\n", "[[hook]]\ncall = \"leaf\"\nname = \"there\"\nreturn = 5\n"}) {
     CAPTURE(std::string(before));
-    for (const Change& change : changes) {
+    for (size_t i = 0; i < 2 * changes.size(); ++i) {
+      const Change& change = changes[i / 2];
+      const bool two = i % 2 != 0;
       CAPTURE(std::string(change.what));
-      Session live(scenario_with(before), {});
+      CAPTURE(two);
+      Session live(scenario_with(before, two ? "50" : "one"), {});
       const SessionStatus stopped = run_to(live, "leaf", kNever);
       REQUIRE(stopped.at_symbol);
       std::vector<std::unique_ptr<Session>> early, late;
@@ -196,8 +223,8 @@ TEST_CASE("what is done at a symbol stop does the same live, in a clone, from a 
       const std::string at = "\n" + std::to_string(stopped.now + 1) + " ";
       // Not where a hook that was there answers the call.
       const size_t times = std::string(before).find("return = ") == std::string::npos ? 1 : 0;
-      if (*change.seen != '\0') CHECK(count(reference.trace, at + "hook " + std::to_string(kLeaf) + " " + change.seen) == times);
-      if (std::string(before).starts_with("log_")) CHECK(count(reference.trace, at + "call") == 1);
+      if (*change.seen != '\0' && !two) CHECK(count(reference.trace, at + "hook " + std::to_string(kLeaf) + " " + change.seen) == times);
+      if (std::string(before).starts_with("log_") && !two) CHECK(count(reference.trace, at + "call") == 1);
       for (size_t way = 0; way < std::size(kWays); ++way) {
         CAPTURE(std::string(kWays[way].first));
         {
@@ -228,6 +255,48 @@ TEST_CASE("a run to the symbol where it stands goes past it, also in a copy") {
     CHECK(second.now > first.now);
     run(*copy, second.now + 1);
     CHECK(count(trace_of(*copy), "call") == 2);
+  }
+}
+
+TEST_CASE("two cores that come to a function at the same time stop there one after the other, also in a copy") {
+  for (const char* quantum : {"1", "50", "1000"}) {
+    CAPTURE(std::string(quantum));
+    Session live(scenario_with("log_calls = \"leaf\"\n", quantum), {});
+    for (int stop = 0; stop < 40; ++stop) {
+      CAPTURE(stop);
+      std::vector<std::unique_ptr<Session>> copies;
+      if (stop > 0) {
+        for (const auto& [name, go] : kWays) copies.push_back(go(live));
+      }
+      if (stop % 3 == 2) live.input(return_from_call(stop));
+      REQUIRE(run_to(live, "leaf", kNever).at_symbol);
+      const Seen reference = seen(live);
+      for (size_t way = 0; way < copies.size(); ++way) {
+        CAPTURE(std::string(kWays[way].first));
+        if (stop % 3 == 2) copies[way]->input(return_from_call(stop));
+        run_to(*copies[way], "leaf", kNever);
+        check_same(seen(*copies[way]), reference);
+      }
+    }
+    const std::vector<std::string> trace = trace_of(live);
+    CHECK(count(trace, "\n35 call") == 2);
+  }
+}
+
+TEST_CASE("a return at a stop is that of the core that stopped, also when the run is replayed") {
+  for (const int stops : {1, 2}) {  // both come to leaf at 35 ns: hart0 stops first
+    CAPTURE(stops);
+    Session live(scenario_with("log_returns = \"leaf\"\n", "1"), {});
+    for (int stop = 0; stop < stops; ++stop) REQUIRE(run_to(live, "leaf", kNever).at_symbol);
+    live.input(return_from_call(100));
+    run(live, 45);
+    const Seen reference = seen(live);
+    const std::string stopped = stops == 1 ? "hart0" : "hart1", other = stops == 1 ? "hart1" : "hart0";
+    CHECK(count(reference.trace, "35 return 100 " + stopped + ": leaf = 0x64 after 0 ns") == 1);
+    CHECK(count(reference.trace, "37 return 2 " + other + ": leaf = 0x2 after 2 ns") == 1);
+    live.seek(40);  // which does all of it again, with the input
+    run(live, 45);
+    check_same(seen(live), reference);
   }
 }
 
@@ -307,7 +376,7 @@ TEST_CASE("an expected call and a logged one are seen although a hook answers th
 
 TEST_CASE("a return that can't be is refused, and not in the run's history") {
   const std::string file = COSTAR_TARGET_TEST_DATA "/calls/riscv_ilp32.elf";
-  Session session(parse_scenario("[[machine]]\nname = \"mcu\"\nboard = \"test\"\nimage = \"" + file + "\"\n", "test.toml", {}, {}, test_boards()), {});
+  Session session(parse_scenario("[[machine]]\nname = \"mcu\"\nboard = \"one\"\nimage = \"" + file + "\"\n", "test.toml", {}, {}, test_boards()), {});
   const auto refused = [&](const char* why) {
     CHECK_THROWS_WITH_AS(session.input(return_from_call(1)), doctest::Contains(why), std::invalid_argument);
   };
@@ -396,14 +465,13 @@ class Client {
   std::mt19937 random_;
 };
 
-}  // namespace
-
-TEST_CASE("any session goes on the same from copies of it, wherever they are made") {
+// With one hart, or with two and these quanta.
+void check_sessions(const std::vector<std::string>& boards) {
   size_t stops = 0, changes_at_stops = 0, returns = 0, records = 0;
   for (uint32_t seed = 0; seed < 150; ++seed) {
     CAPTURE(seed);
     Client client(seed);
-    const Scenario scenario = scenario_with(client.scenario());
+    const Scenario scenario = scenario_with(client.scenario(), boards[seed % boards.size()]);
     Session live(scenario, {});
     auto other = std::make_unique<Session>(scenario, PlantFactories{});
     run(live, 1), run(*other, 1);  // a seek to 0 does what happens then
@@ -453,4 +521,12 @@ TEST_CASE("any session goes on the same from copies of it, wherever they are mad
   CHECK(changes_at_stops > 150);
   CHECK(returns > 50);
   CHECK(records > 3'000);
+}
+
+}  // namespace
+
+TEST_CASE("any session goes on the same from copies of it, wherever they are made") { check_sessions({"one"}); }
+
+TEST_CASE("any session of two cores goes on the same from copies of it, wherever they are made") {
+  check_sessions({"1", "50", "1000"});
 }

@@ -80,6 +80,8 @@ struct Wire {
   // how long after its start a receiver learns of a transmission.  A fault's
   // match is compared with the packet, and Corrupt spoils its CRC.
   std::optional<RadioMedium> radio = {};
+  // The least DeviceSpec::quantum of its endpoints, which World::connect() finds.
+  Time quantum = kNever;
 
   // Transmission state: when the medium, or each sender, is next free.
   Time medium_busy_until = 0;

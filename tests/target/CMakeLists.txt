@@ -7,6 +7,7 @@ add_executable(costar_target_tests ../main.cpp
   arm/freertos_test.cpp
   arm/translate_test.cpp
   board_file_test.cpp
+  cores_test.cpp
   bus_test.cpp
   calls_test.cpp
   coverage_test.cpp
@@ -27,6 +28,9 @@ add_executable(costar_target_tests ../main.cpp
   riscv_interrupts_test.cpp
   riscv_peripherals_test.cpp
   riscv_replay_test.cpp
+  rp2040_test.cpp
+  rp2040_world_test.cpp
+  serial_world_test.cpp
   session_stops_test.cpp
   session_test.cpp
   stm32_bus_test.cpp
@@ -54,10 +58,11 @@ costar_optimize_by_default(costar_target_tests)  # its copies of inline function
 # The limit is long, as coverage's atomic counters are several times slower on some of CI's machines.
 set(taken)
 foreach(case IN ITEMS "freertos=arm: FreeRTOS keeps*" "instructions=arm: random instructions*"
-                      "snapshots=arm: a snapshot at any time*" "worlds=random worlds run*"
+                      "snapshots=arm: a snapshot at any time*" "worlds=random worlds run*" "cores=cores:*"
+                      "rp2040_snapshots=rp2040: a snapshot at any time*" "rp2040=rp2040:*"
                       "translate_freertos=translate: FreeRTOS*" "translate_arm_random=translate: random Arm*"
                       "translate_arm=translate: *Arm*" "translate=translate:*")
-  string(REGEX MATCH "^([a-z_]+)=(.*)$" matched "${case}")
+  string(REGEX MATCH "^([a-z0-9_]+)=(.*)$" matched "${case}")
   add_test(NAME costar_target_tests_${CMAKE_MATCH_1} COMMAND costar_target_tests "-tc=${CMAKE_MATCH_2}" "-tce=${taken}")
   set_tests_properties(costar_target_tests_${CMAKE_MATCH_1} PROPERTIES TIMEOUT 1800)
   string(APPEND taken "${CMAKE_MATCH_2},")
@@ -217,6 +222,12 @@ if(Python3_FOUND)
   endif()
 endif()
 
+if(Python3_FOUND)
+  # The RP2040's ROM in the tree is made from the sources beside it.
+  add_test(NAME rp2040_rom_is_current
+    COMMAND Python3::Interpreter ${PROJECT_SOURCE_DIR}/src/costar/target/rp2040/rom/build.py --check)
+endif()
+
 # Zephyr's kernel suites, built for boards that QEMU has too and compared with
 # it (arm/zephyr/suites.py).  Off by default: each is a Zephyr build of a
 # minute or more.  Finds arm-none-eabi-gcc by $CROSS and QEMU by $QEMU, and is
@@ -256,7 +267,7 @@ costar_instrument(costar_run_board)
 set(COSTAR_SVD_DIR "" CACHE PATH "Directory of the chips' SVD files, to check the models against")
 if(COSTAR_SVD_DIR AND Python3_FOUND)
   foreach(board IN ITEMS stm32f4_disco:STM32F407 nucleo_f401re:STM32F401 nucleo_f411re:STM32F411
-                         nucleo_f429zi:STM32F429 nucleo_f446re:STM32F446 nrf52840dk:nrf52840)
+                         nucleo_f429zi:STM32F429 nucleo_f446re:STM32F446 nrf52840dk:nrf52840 rpi_pico:RP2040)
     string(REPLACE ":" ";" board ${board})
     list(GET board 0 name)
     list(GET board 1 chip)
@@ -269,6 +280,8 @@ endif()
 # they are 38 Zephyr builds and over a hundred of ST's examples.
 option(COSTAR_STM32_DRIVER_TESTS "Test the STM32 boards with Zephyr's driver tests and ST's examples" OFF)
 set(COSTAR_CUBE_F4 "" CACHE PATH "A clone of STM32CubeF4 with its submodules, for its examples")
+set(COSTAR_PICO_EXAMPLES "" CACHE PATH "A clone of Raspberry Pi's pico-examples, to run them")
+set(COSTAR_PICO_SDK "" CACHE PATH "A clone of pico-sdk, for COSTAR_PICO_EXAMPLES")
 if(COSTAR_STM32_DRIVER_TESTS)
   set(run_suites ${CMAKE_CURRENT_SOURCE_DIR}/drivers/run_suites.py)
   set(suites_dir ${CMAKE_CURRENT_BINARY_DIR}/driver_suites)
@@ -280,7 +293,12 @@ if(COSTAR_STM32_DRIVER_TESTS)
     add_test(NAME stm32_cube_examples COMMAND ${Python3_EXECUTABLE} ${run_suites} cube
       ${COSTAR_CUBE_F4} $<TARGET_FILE:costar_run_board> ${suites_dir}/cube)
   endif()
-  foreach(test IN ITEMS stm32_zephyr_drivers stm32_cube_examples)
+  if(COSTAR_PICO_EXAMPLES AND COSTAR_PICO_SDK AND Python3_FOUND)
+    add_test(NAME pico_examples COMMAND ${CMAKE_COMMAND} -E env PICO_SDK_PATH=${COSTAR_PICO_SDK}
+      ${Python3_EXECUTABLE} ${run_suites} pico ${COSTAR_PICO_EXAMPLES} $<TARGET_FILE:costar_run_board>
+      ${suites_dir}/pico)
+  endif()
+  foreach(test IN ITEMS stm32_zephyr_drivers stm32_cube_examples pico_examples)
     if(TEST ${test})
       set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77 LABELS stm32-drivers TIMEOUT 7200)
     endif()

@@ -25,7 +25,13 @@ struct CoreSpec {
   uint64_t hz = 16'000'000;     // at reset
   unsigned irq_lines = 240;     // external interrupt lines
   Params params = {};           // what else the core type takes (fpu, mpu_regions, priority_bits, ...)
+  std::string name = {};        // on a board with several
+  bool held_in_reset = false;   // until a peripheral lets it start
 };
+
+// Which of a board's cores something concerns: their numbers, in board order.
+// Empty: all of them.
+using CoreList = std::vector<unsigned>;
 
 struct MemorySpec {
   std::string name;
@@ -33,6 +39,7 @@ struct MemorySpec {
   uint32_t size;
   bool writable = true;     // false: flash or ROM
   bool persistent = false;  // keeps its contents when the machine loses power
+  CoreList cores = {};      // that see it
 };
 
 // `size` bytes from `target` are also seen at `base`.
@@ -40,6 +47,7 @@ struct AliasSpec {
   uint32_t base;
   uint32_t target;
   uint32_t size;
+  CoreList cores = {};  // that see it
 };
 
 // A register of a "stub" peripheral (stub.hpp).
@@ -63,6 +71,8 @@ struct PeripheralSpec {
   uint32_t size;
   std::vector<unsigned> irqs = {};  // interrupt lines, in the order the type documents
   Params params = {};
+  CoreList cores = {};      // that see it
+  CoreList irq_cores = {};  // that get its interrupts; empty: those that see it
   std::vector<StubRegister> registers = {};  // "stub" only
 };
 
@@ -80,8 +90,9 @@ std::optional<Unmodelled> parse_unmodelled(std::string_view name);
 // board file, or generated.
 struct BoardSpec {
   std::string name;
-  CoreSpec core;
-  std::vector<MemorySpec> memories;
+  CoreSpec core;  // the first, or only one
+  std::vector<CoreSpec> other_cores = {};
+  std::vector<MemorySpec> memories = {};
   std::vector<AliasSpec> aliases = {};
   std::vector<PeripheralSpec> peripherals = {};
   // The registers of the chip, for their names and reset values (svd.hpp).
@@ -91,6 +102,8 @@ struct BoardSpec {
   // Different for each machine of a world, so that two of the same board aren't
   // the same device: not from the board file.
   uint64_t serial = 0;
+  // How far one core may run ahead of another, in ns; 1: not at all.  See System.
+  Time quantum = 1;
 };
 
 using CoreFactory = std::function<std::unique_ptr<Core>(Chip&, Bus&, const CoreSpec&)>;

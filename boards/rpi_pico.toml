@@ -1,0 +1,5 @@
+# Raspberry Pi Pico, with an RP2040 and 2 MB of flash.
+#
+# LED: GPIO 25, lit when high.  Console: uart0 (GPIO 0 and 1), as the Pico SDK's
+# pico_stdio_uart.  GPIO 24 reads high while USB supplies the board.
+include = "chips/rp2040.toml"

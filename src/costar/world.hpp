@@ -47,6 +47,7 @@ struct Position {
   struct Stop {
     static constexpr uint64_t kNone = ~uint64_t{0};
     uint64_t machine = kNone;
+    uint64_t core = 0;  // several may come to the same address at the same time
     uint64_t address = 0;
     uint64_t steps = 0;  // taken by then
     Time at = 0;
@@ -129,7 +130,9 @@ class World {
   // A frame on a wire with no latency and no transmission time reaches a
   // machine that runs ahead at the next multiple of `quantum`, not at once:
   // the sender would otherwise have to be waited for after every
-  // instruction.  Machines that don't run ahead still get it at once.
+  // instruction.  Machines that don't run ahead still get it at once.  Wires of
+  // devices whose answers can't wait that long have a shorter one
+  // (DeviceSpec::quantum).
   void set_quantum(Time quantum);
   // Called with each trace record as it is recorded (streaming output, say).
   void on_record(Trace::Sink sink) { trace_.set_sink(std::move(sink)); }
@@ -191,7 +194,7 @@ class World {
   // Whether any machine runs ahead.
   bool runs_ahead() const { return !ahead_.empty(); }
   // The last instant of the quantum that `at` is in.
-  Time quantum_end(Time at) const { return next_quantum(at) - 1; }
+  Time quantum_end(Time at) const { return next_quantum(at, quantum_) - 1; }
   const Trace& trace() const { return trace_; }
   // Every time a machine was stopped as stalled, in time order.
   std::vector<Stall> stalls() const;
@@ -273,7 +276,11 @@ class World {
 
   // When a frame sent at `sent` over a wire that takes no time reaches a
   // machine that runs ahead.
-  Time next_quantum(Time sent) const;
+  Time next_quantum(Time sent, Time quantum) const;
+  // When the first of what is sent at `sent` or later can reach `machine` over
+  // paths that take no time.  Each has a quantum, and no multiple of one need be
+  // a multiple of another.
+  Time first_quantum(uint32_t machine, Time sent) const;
   Time horizon_of(uint32_t machine, Time at, Time limit);
   // The first time that something which is planned already reaches `machine`: an
   // event of its own, or the next turn of a CAN bus that it is on.

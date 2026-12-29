@@ -86,7 +86,7 @@ std::vector<uint8_t> read_bytes(const Bus& bus, uint32_t address, size_t size) {
     const uint32_t at = address + static_cast<uint32_t>(bytes.size());
     const size_t left = size - bytes.size();
     const size_t in_page = std::min<size_t>(left, Bus::kPageSize - at % Bus::kPageSize);
-    if (const uint8_t* direct = bus.direct_read(at, static_cast<uint32_t>(in_page))) {
+    if (const uint8_t* direct = bus.fetch(at, static_cast<uint32_t>(in_page))) {
       bytes.insert(bytes.end(), direct, direct + in_page);
       continue;
     }
@@ -154,6 +154,30 @@ uint64_t from_little_endian(std::span<const uint8_t> bytes) {
   return value;
 }
 
+// What GDB is told the registers are: the first core's, and those that only
+// others have.
+std::vector<Core::Register> all_registers(const System& system) {
+  std::vector<Core::Register> all = system.core(0).registers();
+  for (size_t number = 1; number < system.cores(); ++number) {
+    for (const Core::Register& reg : system.core(number).registers()) {
+      if (std::ranges::find(all, reg.name, &Core::Register::name) == all.end()) all.push_back(reg);
+    }
+  }
+  return all;
+}
+
+// The core's own number for a register; nullopt: it hasn't got it.
+std::optional<size_t> index_in(const Core& core, const Core::Register& reg) {
+  const auto found = std::ranges::find(core.registers(), reg.name, &Core::Register::name);
+  if (found == core.registers().end() || found->bits != reg.bits) return std::nullopt;
+  return static_cast<size_t>(found - core.registers().begin());
+}
+
+std::string value_of(const Core& core, const Core::Register& reg) {
+  const std::optional<size_t> index = index_in(core, reg);
+  return index ? little_endian(core.read_register(*index), bytes_of(reg)) : std::string(2 * bytes_of(reg), 'x');
+}
+
 // ── Virtual time in monitor commands ──────────────────────────────────
 
 // "250", "10us", "1.5s"; without a unit, nanoseconds.
@@ -169,7 +193,17 @@ std::optional<Time> parse_time(std::string_view text) {
 }
 
 std::string show_time(const DebugTarget& target) {
-  return std::format("{} ns, cycle {}\n", target.now(), target.system().core().cycles());
+  const System& system = target.system();
+  if (system.cores() == 1) return std::format("{} ns, cycle {}\n", target.now(), system.core(0).cycles());
+  std::string text = std::format("{} ns", target.now());
+  for (size_t core = 0; core < system.cores(); ++core) {
+    text += std::format(", cycle {} of {}", system.core(core).cycles(), system.core_name(core));
+  }
+  return text + "\n";
+}
+
+const char* state_of(const System& system, size_t core) {
+  return system.in_reset(core) ? "held in reset" : system.core(core).idle_cycles() != 0 ? "asleep" : "awake";
 }
 
 constexpr std::string_view kHelp =
@@ -179,6 +213,7 @@ constexpr std::string_view kHelp =
     "  run-for TIME       go on for so long: 500, 10us, 2.5ms, 1s\n"
     "  run-until TIME     go on until then\n"
     "The system:\n"
+    "  cores              the chip's cores, which are GDB's threads\n"
     "  reset              reset the chip; memory keeps its contents\n"
     "After these, `maintenance flush register-cache` shows GDB the new registers.\n";
 
@@ -261,10 +296,16 @@ std::string GdbSession::answer(std::string_view packet) {
     case 'Z':
     case 'z': return rest.size() < 2 ? kMalformed : change_breakpoint(rest[0], rest.substr(2), kind == 'Z');
     case 'c': return rest.empty() ? resume("c") : "";
-    case 's': return rest.empty() ? resume("s") : "";
+    case 's':
+      if (!rest.empty()) return "";
+      if (steps_) thread_ = *steps_;
+      return resume("s");
     case 'b': return packet == "bs" || packet == "bc" ? resume(packet) : "";
-    case 'H':
-    case 'T': return "OK";  // there is one thread
+    case 'H': return rest.empty() ? kMalformed : select(rest[0], rest.substr(1));
+    case 'T': {
+      const std::optional<uint64_t> thread = hex_number(rest);
+      return thread && *thread >= 1 && *thread <= target_.system().cores() ? "OK" : kMalformed;
+    }
     case 'D': end_ = End::Detached; return "OK";
     case 'k': end_ = End::Killed; return "";
     case 'q':
@@ -286,19 +327,25 @@ std::string GdbSession::query(std::string_view packet) {
     names_breakpoints_ = packet.find("swbreak+") != std::string_view::npos;
     std::string features = std::format("PacketSize={:x};QStartNoAckMode+;qXfer:features:read+;vContSupported+;swbreak+;hwbreak+",
                                        kPacketSize);
+    if (target_.system().cores() > 1) features += ";qXfer:threads:read+";
     if (target_.reversible()) features += ";ReverseStep+;ReverseContinue+";
     return features;
   }
   if (packet == "QStartNoAckMode") return "OK";
   if (packet == "qAttached") return "1";
-  if (packet == "qC") return "QC1";
-  if (packet == "qfThreadInfo") return "m1";
+  if (packet == "qC") return std::format("QC{:x}", thread_ + 1);
+  if (packet == "qfThreadInfo") {
+    std::string all = "m1";
+    for (size_t core = 1; core < target_.system().cores(); ++core) all += std::format(",{:x}", core + 1);
+    return all;
+  }
   if (packet == "qsThreadInfo") return "l";
   if (packet.starts_with("qSymbol")) return "OK";
-  if (take_prefix(packet, "qXfer:features:read:target.xml:")) {
+  const bool wants_registers = take_prefix(packet, "qXfer:features:read:target.xml:");
+  if (wants_registers || take_prefix(packet, "qXfer:threads:read::")) {
     const std::optional<Range> part = parse_range(packet);
     if (!part) return kMalformed;
-    const std::string xml = description();
+    const std::string xml = wants_registers ? description() : threads();
     const std::string chunk = part->begin < xml.size() ? xml.substr(part->begin, part->size) : "";
     const bool more = part->begin + chunk.size() < xml.size();
     return (more ? "m" : "l") + chunk;
@@ -311,47 +358,75 @@ std::string GdbSession::query(std::string_view packet) {
   return "";
 }
 
+// ── Threads: the cores ────────────────────────────────────────────────
+
+std::optional<size_t> GdbSession::thread_named(std::string_view thread) const {
+  const std::optional<uint64_t> number = hex_number(thread);
+  if (!number || *number < 1 || *number > target_.system().cores()) return std::nullopt;
+  return static_cast<size_t>(*number) - 1;
+}
+
+// Hg: the thread whose registers and memory come next.  Hc: the one that a
+// packet `s` steps.  0 and -1 leave that to us.
+std::string GdbSession::select(char what, std::string_view thread) {
+  if (what != 'g' && what != 'c') return kMalformed;
+  const std::optional<size_t> chosen = thread_named(thread);
+  if (!chosen && thread != "0" && thread != "-1") return kMalformed;
+  if (what == 'c') steps_ = chosen;
+  if (what == 'g' && chosen) thread_ = *chosen;
+  return "OK";
+}
+
+std::string GdbSession::threads() const {
+  const System& system = target_.system();
+  std::string xml = "<?xml version=\"1.0\"?><threads>";
+  for (size_t core = 0; core < system.cores(); ++core) {
+    xml += std::format("<thread id=\"{:x}\" core=\"{}\" name=\"{}\">{}</thread>", core + 1, core, system.core_name(core),
+                       state_of(system, core));
+  }
+  return xml + "</threads>";
+}
+
 // ── Registers and memory ──────────────────────────────────────────────
 
 std::string GdbSession::read_registers() {
-  const Core& core = target_.system().core();
   std::string all;
-  for (size_t i = 0; i < core.registers().size(); ++i) {
-    all += little_endian(core.read_register(i), bytes_of(core.registers()[i]));
-  }
+  for (const Core::Register& reg : all_registers(target_.system())) all += value_of(core(), reg);
   return all;
 }
 
 std::string GdbSession::write_registers(std::string_view hex) {
-  Core& core = target_.system().core();
-  const std::optional<std::vector<uint8_t>> bytes = from_hex(hex);
-  if (!bytes) return kMalformed;
-  std::span<const uint8_t> left = *bytes;
-  for (size_t i = 0; i < core.registers().size() && !left.empty(); ++i) {
-    const size_t size = bytes_of(core.registers()[i]);
-    if (left.size() < size) return kMalformed;
-    const uint64_t value = from_little_endian(left.first(size));
+  for (const Core::Register& reg : all_registers(target_.system())) {
+    if (hex.empty()) break;
+    const size_t digits = 2 * bytes_of(reg);
+    if (hex.size() < digits) return kMalformed;
+    const std::optional<std::vector<uint8_t>> bytes = from_hex(hex.substr(0, digits));
+    hex.remove_prefix(digits);
+    const std::optional<size_t> index = index_in(core(), reg);
+    if (!index) continue;
+    if (!bytes) return kMalformed;
+    const uint64_t value = from_little_endian(*bytes);
     // Writing a status register can do more than change its value.
-    if (value != core.read_register(i)) core.write_register(i, value);
-    left = left.subspan(size);
+    if (value != core().read_register(*index)) core().write_register(*index, value);
   }
   target_.changed();
   return "OK";
 }
 
 std::string GdbSession::read_register(std::string_view arguments) {
-  const Core& core = target_.system().core();
-  const std::optional<uint64_t> index = hex_number(arguments);
-  if (!index || *index >= core.registers().size()) return kMalformed;
-  return little_endian(core.read_register(*index), bytes_of(core.registers()[*index]));
+  const std::vector<Core::Register> all = all_registers(target_.system());
+  const std::optional<uint64_t> number = hex_number(arguments);
+  return number && *number < all.size() ? value_of(core(), all[*number]) : kMalformed;
 }
 
 std::string GdbSession::write_register(std::string_view arguments) {
-  Core& core = target_.system().core();
-  const std::optional<uint64_t> index = hex_number(take(arguments, '='));
+  const std::vector<Core::Register> all = all_registers(target_.system());
+  const std::optional<uint64_t> number = hex_number(take(arguments, '='));
   const std::optional<std::vector<uint8_t>> bytes = from_hex(arguments);
-  if (!index || *index >= core.registers().size() || !bytes) return kMalformed;
-  core.write_register(*index, from_little_endian(*bytes));
+  if (!number || *number >= all.size() || !bytes) return kMalformed;
+  const std::optional<size_t> index = index_in(core(), all[*number]);
+  if (!index) return kMalformed;
+  core().write_register(*index, from_little_endian(*bytes));
   target_.changed();
   return "OK";
 }
@@ -360,7 +435,8 @@ std::string GdbSession::read_memory(std::string_view arguments) {
   const std::optional<Range> range = parse_range(arguments);
   if (!range) return kMalformed;
   const size_t size = std::min<size_t>(range->size, kPacketSize / 2);
-  const std::vector<uint8_t> bytes = read_bytes(target_.system().bus(), range->begin, size);
+  const System::AsCore as_selected(target_.system(), thread_);
+  const std::vector<uint8_t> bytes = read_bytes(target_.system().bus(thread_), range->begin, size);
   return bytes.empty() && size > 0 ? kNoAccess : to_hex(bytes);
 }
 
@@ -371,7 +447,10 @@ std::string GdbSession::write_memory(std::string_view arguments, bool binary) {
       binary ? std::vector<uint8_t>(arguments.begin(), arguments.end()) : from_hex(arguments);
   if (!bytes || bytes->size() != range->size) return kMalformed;
   if (bytes->empty()) return "OK";
-  if (!write_bytes(target_.system().bus(), range->begin, *bytes)) return kNoAccess;
+  {
+    const System::AsCore as_selected(target_.system(), thread_);
+    if (!write_bytes(target_.system().bus(thread_), range->begin, *bytes)) return kNoAccess;
+  }
   target_.changed();
   return "OK";
 }
@@ -382,7 +461,7 @@ std::string GdbSession::description() const {
   std::string xml = "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\"><target version=\"1.0\">";
   xml += std::format("<architecture>{}</architecture>", machine == ElfImage::kArm ? "arm" : "riscv:rv32");
   std::string_view open;
-  const std::vector<Core::Register>& registers = target_.system().core().registers();
+  const std::vector<Core::Register> registers = all_registers(system);
   for (size_t i = 0; i < registers.size(); ++i) {
     const Core::Register& reg = registers[i];
     const std::string_view feature = feature_of(machine, reg.name, i);
@@ -443,15 +522,29 @@ std::string GdbSession::resume(std::string_view actions) {
     failure_shown_ = false;
   }
   if (actions == "bs") {
-    stopped_ = target_.step_back() ? Why::Stepped : Why::PastBegins;
+    stopped_ = step_back();
   } else if (actions == "bc") {
     const bool found = target_.run_back() == System::Stop::Breakpoint;
-    stopped_ = found ? Why::Breakpoint : Why::PastBegins;
+    stopped_ = found ? after(System::Stop::Breakpoint) : Why::PastBegins;
   } else if (target_.system().stopped()) {
     stopped_ = after(System::Stop::Stopped);
   } else {
-    std::string_view action = take(actions, ';');  // for the only thread
-    action = action.substr(0, action.find(':'));
+    // One core steps, and the others go on meanwhile: which is what GDB asks for with several.
+    std::string_view action = take(actions, ';');
+    while (!actions.empty() && (action.starts_with('c') || action.starts_with('C'))) {
+      const std::string_view next = take(actions, ';');
+      if (next.starts_with('s') || next.starts_with('S') || next.starts_with('r')) action = next;
+    }
+    if (const size_t colon = action.find(':'); colon != std::string_view::npos) {
+      const bool steps = !action.starts_with('c') && !action.starts_with('C');
+      const std::string_view thread = action.substr(colon + 1);
+      if (const std::optional<size_t> chosen = thread_named(thread)) {
+        if (steps) thread_ = *chosen;
+      } else if (thread != "0" && thread != "-1") {
+        return kMalformed;
+      }
+      action = action.substr(0, colon);
+    }
     const char kind = action.empty() ? '\0' : action[0];
     if (kind == 'c' || kind == 'C') {
       stopped_ = run_on();
@@ -479,8 +572,12 @@ bool GdbSession::interrupted() {
 }
 
 GdbSession::Why GdbSession::after(System::Stop stop) {
-  if (stop == System::Stop::Breakpoint) return Why::Breakpoint;
+  if (stop == System::Stop::Breakpoint) {
+    thread_ = target_.system().present_core();
+    return Why::Breakpoint;
+  }
   if (stop != System::Stop::Stopped) return Why::Stepped;
+  thread_ = target_.system().present_core();
   const bool failed = target_.system().status().value_or(0) != 0;
   if (!failed || failure_shown_) return Why::Ended;
   failure_shown_ = true;
@@ -502,9 +599,9 @@ GdbSession::Why GdbSession::run_on() {
   }
 }
 
-// One instruction, waiting for what wakes the core if it sleeps.
+// One instruction of the selected core, waiting for what wakes it if it sleeps.
 GdbSession::Why GdbSession::step() {
-  while (target_.system().core().idle_cycles() != 0) {
+  while (core().idle_cycles() != 0 || target_.system().in_reset(thread_)) {
     if (interrupted()) return Why::Interrupted;
     const Time next = target_.next_event();
     if (next == kNever) {
@@ -513,29 +610,46 @@ GdbSession::Why GdbSession::step() {
     }
     const bool this_nanosecond = next <= target_.now();
     const System::Stop stop = this_nanosecond ? target_.step() : target_.run(next);
-    if (stop == System::Stop::Stopped) return after(stop);
+    const bool other_core = target_.system().cores() > 1 && stop == System::Stop::Breakpoint;
+    if (stop == System::Stop::Stopped || other_core) return after(stop);
   }
   System* const system = &target_.system();
-  const uint64_t before = system->core().cycles();
-  const uint32_t from = system->core().pc();
+  const uint64_t before = core().cycles();
+  const uint32_t from = core().pc();
   for (;;) {
-    const System::Stop stop = target_.step();
+    // With several cores, the next instruction may start later than now, or be another's.
+    const Time next = system->cores() > 1 ? target_.next_event() : 0;
+    const System::Stop stop = next > target_.now() ? target_.run(next) : target_.step();
     const bool was_reset = &target_.system() != system;
-    const bool executed = was_reset || system->core().cycles() != before;
-    const bool elsewhere = executed || system->core().pc() != from;  // else it only met its own breakpoint
+    const bool other_core = !was_reset && stop == System::Stop::Breakpoint && system->present_core() != thread_;
+    const bool executed = was_reset || core().cycles() != before;
+    const bool elsewhere = executed || other_core || core().pc() != from;  // else it only met its own breakpoint
     if (stop == System::Stop::Stopped || (stop == System::Stop::Breakpoint && elsewhere)) return after(stop);
     if (executed) return Why::Stepped;
     if (interrupted()) return Why::Interrupted;  // its power is off, it seems
   }
 }
 
+// To before the selected core's last instruction, if that isn't too long ago:
+// else to before that of any core.
+GdbSession::Why GdbSession::step_back() {
+  constexpr unsigned kMost = 100;
+  const uint64_t before = target_.system().cores() > 1 ? core().cycles() : 0;
+  for (unsigned steps = 0; steps < kMost; ++steps) {
+    if (!target_.step_back()) return Why::PastBegins;
+    if (target_.system().cores() == 1 || core().cycles() != before) return Why::Stepped;
+  }
+  thread_ = target_.system().present_core();
+  return Why::Stepped;
+}
+
 GdbSession::Why GdbSession::step_range(uint32_t begin, uint32_t end) {
   constexpr unsigned kLookEvery = 1000;
   for (unsigned steps = 1;; ++steps) {
     const Why why = step();
-    const Core& core = target_.system().core();
-    const bool inside = core.pc() >= begin && core.pc() < end;
-    const bool at_breakpoint = software_.contains(core.pc()) || hardware_.contains(core.pc());
+    const uint32_t pc = core().pc();
+    const bool inside = pc >= begin && pc < end;
+    const bool at_breakpoint = software_.contains(pc) || hardware_.contains(pc);
     if (why != Why::Stepped || !inside || at_breakpoint) return why;
     if (steps % kLookEvery == 0 && interrupted()) return Why::Interrupted;
   }
@@ -544,8 +658,8 @@ GdbSession::Why GdbSession::step_range(uint32_t begin, uint32_t end) {
 std::string GdbSession::stop_reply() {
   constexpr int kInterruptSignal = 2, kTrap = 5, kAbort = 6;
   const System& system = target_.system();
-  const auto signal = [](int number, const std::string& reason) {
-    return std::format("T{:02x}{}thread:1;", number, reason);
+  const auto signal = [&](int number, const std::string& reason) {
+    return std::format("T{:02x}{}thread:{:x};", number, reason, thread_ + 1);
   };
   switch (stopped_) {
     case Why::Attached:
@@ -556,8 +670,7 @@ std::string GdbSession::stop_reply() {
     case Why::Ended: return std::format("W{:02x}", system.status().value_or(0) & 0xFF);
     case Why::Breakpoint: break;
   }
-  const Core& core = target_.system().core();
-  for (const Core::Touch& access : core.watched()) {
+  for (const Core::Touch& access : core().watched()) {
     for (const Watchpoint& w : watchpoints_) {
       if (!access.touches(w.address, w.size, w.kind)) continue;
       const char* reason = w.kind == Core::Watch::Write ? "watch" : w.kind == Core::Watch::Read ? "rwatch" : "awatch";
@@ -565,7 +678,7 @@ std::string GdbSession::stop_reply() {
     }
   }
   if (!names_breakpoints_) return signal(kTrap, "");
-  return signal(kTrap, hardware_.contains(core.pc()) ? "hwbreak:;" : "swbreak:;");
+  return signal(kTrap, hardware_.contains(core().pc()) ? "hwbreak:;" : "swbreak:;");
 }
 
 // ── Monitor commands ──────────────────────────────────────────────────
@@ -577,6 +690,15 @@ std::string GdbSession::monitor(const std::string& command) {
   if (name == "next") {
     const Time next = target_.next_event();
     return next == kNever ? "nothing will happen by itself\n" : std::format("{} ns\n", next);
+  }
+  if (name == "cores") {
+    const System& system = target_.system();
+    std::string text;
+    for (size_t core = 0; core < system.cores(); ++core) {
+      text += std::format("thread {}: {}, {}, pc 0x{:08x}\n", core + 1, system.core_name(core), state_of(system, core),
+                          system.core(core).pc());
+    }
+    return text;
   }
   if (name == "reset") {
     target_.system().reset();

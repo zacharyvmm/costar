@@ -27,8 +27,9 @@ namespace {
 struct Hooked {
   explicit Hooked(const std::vector<Hook>& wanted, Firmware of = called_firmware(), BoardSpec on = board())
       : firmware(std::move(of)), spec(std::move(on)), system(spec, firmware.image, out),
-        hooks(firmware, spec, [this](Time, std::string_view label, uint32_t, std::string text) {
+        hooks(firmware, spec, [this](Time at, std::string_view label, uint32_t, std::string text) {
           said.push_back(std::format("{}: {}", label, text));
+          said_at = at;
           if (heard) heard();
         }) {
     hooks.attach(system);
@@ -47,6 +48,7 @@ struct Hooked {
   }
 
   std::vector<std::string> said;
+  Time said_at = 0;  // the last of them
   std::function<void()> heard;  // whenever something was said
   Recorder out;
   Firmware firmware;
@@ -542,6 +544,19 @@ TEST_CASE("a hook that is added at a debugger's stop has that place, one that a 
   CHECK(told(4) == std::vector<std::string>{"from outside", "from a record", "last"});
 }
 
+TEST_CASE("a hook that a record adds where a debugger stops is for the next time, though nothing there changes the machine") {
+  Hooked hooked({{.on = Hook::On::Call, .what = {"leaf"}, .name = "tells"}});
+  hooked.heard = [&] {
+    if (hooked.said.size() == 1) hooked.hooks.add({.on = Hook::On::Call, .what = {"leaf"}, .name = "new"});
+  };
+  hooked.system.set_breakpoint(kLeaf, true);
+  REQUIRE(hooked.run(kEnd) == System::Stop::Breakpoint);
+  CHECK(hooked.said.size() == 1);
+  REQUIRE(hooked.run(kEnd) == System::Stop::Breakpoint);
+  CHECK(hooked.count("tells: ") == 2);
+  CHECK(hooked.count("new: ") == 1);
+}
+
 TEST_CASE("a hook that is added where one leads the program has that place") {
   const Hook redirect{.on = Hook::On::Address, .what = {"work"}, .name = "redirect", .times = 1,
                       .set = {{"pc", std::format("0x{:x}", kLeaf)}}};
@@ -719,18 +734,19 @@ namespace {
 // Hooks, what is done to them while they are told, and a debugger's breakpoints.
 struct Mixture {
   struct Change {
-    size_t said;  // after so many were said
+    size_t after;  // so many were said, or so many of a debugger's stops
     bool adds;
     Hook hook;  // or only its name
   };
   std::vector<Hook> hooks;
-  std::vector<Change> changes;
+  std::vector<Change> changes, at_stops;
   std::vector<uint32_t> breakpoints;
 };
 
 class Mixer {
  public:
-  explicit Mixer(uint32_t seed) : random_(seed) {}
+  // For the program of two harts, or of one.
+  Mixer(uint32_t seed, bool two) : random_(seed), two_(two) {}
 
   Mixture mix() {
     Mixture all;
@@ -738,9 +754,14 @@ class Mixer {
     for (uint32_t n = below(4); n > 0; --n) {
       const size_t said = 1 + below(12);
       const bool adds = below(2) == 0;
-      all.changes.push_back({.said = said, .adds = adds, .hook = hook()});
+      all.changes.push_back({.after = said, .adds = adds, .hook = hook()});
     }
     for (uint32_t n = 1 + below(3); n > 0; --n) all.breakpoints.push_back(place());
+    for (uint32_t n = 1 + below(4); n > 0; --n) {
+      const size_t stop = 1 + below(10);
+      const bool adds = below(4) != 0;
+      all.at_stops.push_back({.after = stop, .adds = adds, .hook = hook()});
+    }
     return all;
   }
 
@@ -749,6 +770,8 @@ class Mixer {
   uint32_t place() {
     static const std::vector<uint32_t> places{kWork, kWork, kLeaf,     kLeaf,     kLeaf + 4, kTimer,
                                               kWork + 20, kWork + 24, kWork + 32, kCode + 0x58, kCode + 0x90};
+    static const std::vector<uint32_t> of_second{kSecond + 0x48, kSecond + 0x54, kSecond + 0x58, kSecondTimer, kSecondTimer + 8};
+    if (two_ && below(4) == 0) return of_second[below(static_cast<uint32_t>(of_second.size()))];
     return places[below(static_cast<uint32_t>(places.size()))];
   }
   std::string number() { return std::to_string(below(8)); }
@@ -771,7 +794,7 @@ class Mixer {
         return hook;
       case 2:
         hook.on = Hook::On::Access;
-        hook.what = {"clint"};
+        hook.what = {two_ ? "clint*" : "clint"};
         return hook;
       case 3:
       case 4:
@@ -799,15 +822,18 @@ class Mixer {
   }
 
   std::mt19937 random_;
+  bool two_;
 };
 
-constexpr Time kLongEnough = 500;  // the program sleeps from about 200 on
+constexpr Time kLongEnough = 500;  // the program sleeps from about 200 on, that of two harts from 300
 
 struct Ways {
   bool translated = false;
   bool debugger = false;
+  bool client = false;  // changes hooks at the debugger's stops
   Time slice = kLongEnough;
   size_t cut = 0;  // a new machine goes on from a snapshot after so many slices and stops; 0: never
+  Time quantum = 0;  // of two harts; 0: there is one
 };
 
 struct Outcome {
@@ -819,16 +845,19 @@ struct Outcome {
 Outcome run(const Mixture& mixture, const Ways& ways) {
   Outcome outcome;
   const auto make = [&](const std::vector<Hook>& hooks) {
-    auto hooked = std::make_unique<Hooked>(hooks);
-    if (ways.translated) {
+    const bool two = ways.quantum != 0;
+    auto hooked = two ? std::make_unique<Hooked>(hooks, firmware_of_two(), board_of_two(ways.quantum)) : std::make_unique<Hooked>(hooks);
+    if (ways.translated && two) {
+      hooked->system.use(translation_of(hooked->system));
+    } else if (ways.translated) {
       const auto library = translation_of(hooked->system)->poll(0);
       REQUIRE(library != nullptr);
       hooked->system.core().use(library);
     }
     hooked->heard = [&outcome, &mixture, now = hooked.get()] {
-      outcome.said.push_back(std::format("{} {}", now->system.now(), now->said.back()));
+      outcome.said.push_back(std::format("{} {}", now->said_at, now->said.back()));
       for (const Mixture::Change& change : mixture.changes) {
-        if (change.said != outcome.said.size()) continue;
+        if (change.after != outcome.said.size()) continue;
         change.adds ? now->hooks.add(change.hook) : now->hooks.remove(change.hook.name);
       }
     };
@@ -841,8 +870,9 @@ Outcome run(const Mixture& mixture, const Ways& ways) {
   if (ways.debugger) breaks(true);
 
   Time until = 0;
-  for (size_t step = 1; until < kLongEnough || hooked->system.now() < kLongEnough; ++step) {
-    if (hooked->system.now() >= until) until = std::min<Time>(kLongEnough, until + ways.slice);
+  bool arrived = true;
+  for (size_t step = 1; !arrived || until < kLongEnough; ++step) {
+    if (arrived) until = std::min<Time>(kLongEnough, until + ways.slice);
     System::Stop stop;
     try {
       stop = hooked->run(until);
@@ -851,9 +881,17 @@ Outcome run(const Mixture& mixture, const Ways& ways) {
       return outcome;
     }
     if (stop == System::Stop::Stopped) break;
-    if (stop == System::Stop::Breakpoint) {
-      outcome.stops.push_back(std::format("{} 0x{:x}", hooked->system.cycles(), hooked->system.core().pc()));
+    arrived = stop != System::Stop::Breakpoint;
+    if (!arrived) {
+      REQUIRE_FALSE(hooked->system.stopped());
+      const size_t core = hooked->system.present_core();
+      const Core& stopped = hooked->system.core(core);
+      outcome.stops.push_back(std::format("{} {} 0x{:x}", core, stopped.cycles(), stopped.pc()));
       REQUIRE(outcome.stops.size() < 20'000);
+      for (const Mixture::Change& change : mixture.at_stops) {
+        if (!ways.client || change.after != outcome.stops.size()) continue;
+        change.adds ? hooked->hooks.add(change.hook) : hooked->hooks.remove(change.hook.name);
+      }
     }
     if (step != ways.cut) continue;
     StateIo saving;
@@ -865,6 +903,8 @@ Outcome run(const Mixture& mixture, const Ways& ways) {
     StateIo restoring(hooks);
     hooked->hooks.state(restoring);
     hooked->hooks.attach(hooked->system);
+    if (ways.debugger) breaks(true);
+    if (ways.client) hooked->system.pass_breakpoints();
   }
   outcome.failure = hooked->system.failure();
   hooked->hooks.detach();
@@ -872,44 +912,85 @@ Outcome run(const Mixture& mixture, const Ways& ways) {
   return outcome;
 }
 
+struct Counts {
+  size_t said = 0, stops = 0, failed = 0;
+};
+
+// The hooks of `seed`, in one hart or, with a quantum, in two.
+void check_all_ways(uint32_t seed, Time quantum, bool translates, Counts& counts) {
+  CAPTURE(seed);
+  CAPTURE(quantum);
+  const Mixture mixture = Mixer(seed, quantum != 0).mix();
+  const Outcome plain = run(mixture, {.quantum = quantum});
+  counts.said += plain.said.size();
+  counts.failed += plain.failure.empty() ? 0 : 1;
+  const auto same = [&](Ways ways) {
+    ways.quantum = quantum;
+    CAPTURE(ways.translated);
+    CAPTURE(ways.debugger);
+    CAPTURE(ways.slice);
+    CAPTURE(ways.cut);
+    const Outcome other = run(mixture, ways);
+    REQUIRE(other.said == plain.said);
+    REQUIRE(other.failure == plain.failure);
+    REQUIRE(other.state == plain.state);
+    return other.stops;
+  };
+  same({.slice = 1 + seed % 7});
+  same({.slice = 30, .cut = 1 + seed % 6});
+  const std::vector<std::string> seen = same({.debugger = true});
+  counts.stops += seen.size();
+  REQUIRE(same({.debugger = true, .slice = 1 + seed % 11}) == seen);
+  same({.debugger = true, .cut = 1 + seed % 5});
+  if (translates) {
+    same({.translated = true});
+    REQUIRE(same({.translated = true, .debugger = true, .slice = 100}) == seen);
+  }
+
+  // With a client it is another run, but the same one in every way.
+  const Outcome changed = run(mixture, {.debugger = true, .client = true, .quantum = quantum});
+  counts.said += changed.said.size();
+  const auto as_changed = [&](Ways ways) {
+    ways.debugger = ways.client = true;
+    ways.quantum = quantum;
+    CAPTURE(ways.translated);
+    CAPTURE(ways.slice);
+    CAPTURE(ways.cut);
+    const Outcome other = run(mixture, ways);
+    REQUIRE(other.said == changed.said);
+    REQUIRE(other.stops == changed.stops);
+    REQUIRE(other.failure == changed.failure);
+    REQUIRE(other.state == changed.state);
+  };
+  as_changed({.slice = 1 + seed % 13});
+  for (size_t cut = 1; cut < 6; ++cut) as_changed({.cut = cut});
+  if (translates) as_changed({.translated = true, .slice = 40});
+}
+
+// They aren't about nothing.
+void check(const Counts& counts) {
+  CAPTURE(counts.said);
+  CAPTURE(counts.stops);
+  CAPTURE(counts.failed);
+  CHECK(counts.said > 2'000);
+  CHECK(counts.stops > 2'000);
+  CHECK(counts.failed > 20);
+  CHECK(counts.failed < 200);
+}
+
 }  // namespace
 
 TEST_CASE("any hooks do the same in translated code, in slices, from snapshots, and under a debugger") {
   const bool translates = can_translate();
-  size_t said = 0, stops = 0, failed = 0;
-  for (uint32_t seed = 0; seed < 300; ++seed) {
-    CAPTURE(seed);
-    const Mixture mixture = Mixer(seed).mix();
-    const Outcome plain = run(mixture, {});
-    said += plain.said.size();
-    failed += plain.failure.empty() ? 0 : 1;
-    const auto same = [&](const Ways& ways) {
-      CAPTURE(ways.translated);
-      CAPTURE(ways.debugger);
-      CAPTURE(ways.slice);
-      CAPTURE(ways.cut);
-      const Outcome other = run(mixture, ways);
-      REQUIRE(other.said == plain.said);
-      REQUIRE(other.failure == plain.failure);
-      REQUIRE(other.state == plain.state);
-      return other.stops;
-    };
-    same({.slice = 1 + seed % 7});
-    same({.slice = 30, .cut = 1 + seed % 6});
-    const std::vector<std::string> seen = same({.debugger = true});
-    stops += seen.size();
-    REQUIRE(same({.debugger = true, .slice = 1 + seed % 11}) == seen);
-    same({.debugger = true, .cut = 1 + seed % 5});
-    if (!translates) continue;
-    same({.translated = true});
-    REQUIRE(same({.translated = true, .debugger = true, .slice = 100}) == seen);
-  }
-  // They aren't about nothing.
-  CAPTURE(said);
-  CAPTURE(stops);
-  CAPTURE(failed);
-  CHECK(said > 2'000);
-  CHECK(stops > 2'000);
-  CHECK(failed > 20);
-  CHECK(failed < 200);
+  Counts counts;
+  for (uint32_t seed = 0; seed < 300; ++seed) check_all_ways(seed, 0, translates, counts);
+  check(counts);
+}
+
+TEST_CASE("any hooks on two cores do the same in translated code, in slices, from snapshots, and under a debugger") {
+  const bool translates = can_translate();
+  constexpr Time kQuanta[] = {1, 50, 1000};
+  Counts counts;
+  for (uint32_t seed = 0; seed < 300; ++seed) check_all_ways(seed, kQuanta[seed % 3], translates, counts);
+  check(counts);
 }

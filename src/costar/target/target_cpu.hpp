@@ -86,6 +86,8 @@ class TargetCpu final : public Cpu, private Outside, private CpuMemory {
   void write_register(std::string_view name, uint64_t value) override;
   void set_breakpoint(uint64_t address, bool on) override;
   bool at_breakpoint() const override { return at_breakpoint_; }
+  void pass_breakpoint() override { if (system_) system_->pass_breakpoints(); }
+  size_t present_core() const override { return system_ ? system_->present_core() : 0; }
 
   // Hooks besides TargetSpec::hooks.  Snapshots have them all.  Throws
   // std::invalid_argument if the hook's names mean nothing in this firmware.
@@ -158,7 +160,7 @@ class TargetCpu final : public Cpu, private Outside, private CpuMemory {
   bool at_breakpoint_ = false;
   bool restoring_ = false;
   std::set<uint32_t> breakpoints_;
-  std::map<std::string, std::vector<uint8_t>, std::less<>> persistent_;  // memories, while the power is off
+  System::Contents persistent_;  // memories, while the power is off
   std::map<std::pair<std::string, uint32_t>, uint32_t> inputs_;  // (board device, register) → what the world set
 };
 

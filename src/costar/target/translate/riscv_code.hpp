@@ -37,7 +37,7 @@ struct Here {
   }
 
   template <class T>
-  COSTAR_RISCV_INLINE Next load(uint32_t address, uint32_t& value) const {
+  COSTAR_RISCV_INLINE Next load(uint32_t address, uint32_t& value, int more = 0) const {
     const uint8_t* host = find_aligned<T>(c.ram, address);
     if (host == nullptr) host = find_aligned<T>(c.rom, address);
     if (host != nullptr) [[likely]] {
@@ -46,19 +46,19 @@ struct Here {
       value = direct;
       return Next::Sequential;
     }
-    const Loaded loaded = c.load(c, address, sizeof(T), pc, left);
+    const Loaded loaded = c.load(c, address, sizeof(T) | static_cast<uint32_t>(more) << 16, pc, left);
     value = loaded.value;
     return next_after(loaded.outcome);
   }
 
   template <class T>
-  COSTAR_RISCV_INLINE Next store(uint32_t address, uint32_t value) const {
+  COSTAR_RISCV_INLINE Next store(uint32_t address, uint32_t value, int more = 0) const {
     if (uint8_t* host = find_aligned<T>(c.ram, address)) [[likely]] {
       const T direct = static_cast<T>(value);
       std::memcpy(host, &direct, sizeof direct);
       return Next::Sequential;
     }
-    return next_after(c.store(c, address, sizeof(T), value, pc, left));
+    return next_after(c.store(c, address, sizeof(T) | static_cast<uint32_t>(more) << 16, value, pc, left));
   }
 
   template <class F>
@@ -84,7 +84,8 @@ struct Here {
   Next illegal(const Insn& insn) const { return raise(Cause::IllegalInstruction, insn.bits); }
   static constexpr bool misaligned_target(uint32_t address) { return (address & 2) != 0 && !COSTAR_COMPRESSED; }
 
-  // Context::load's `how`: the size, or this for the first half of an atomic.
+  // Context::load's `how`: the size, or this for the first half of an atomic,
+  // with `more` in the upper half.
   static constexpr uint32_t kForAtomic = 0x100;
 };
 

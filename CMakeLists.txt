@@ -82,6 +82,7 @@ add_library(costar
   src/costar/target/board_file.cpp
   src/costar/target/bus.cpp
   src/costar/target/catalog.cpp
+  src/costar/target/cores.cpp
   src/costar/target/coverage.cpp
   src/costar/target/elf.cpp
   src/costar/target/gdb.cpp
@@ -122,6 +123,23 @@ add_library(costar
   src/costar/target/nrf/types.cpp
   src/costar/target/nrf/uart.cpp
   src/costar/target/nrf/usbd.cpp
+  src/costar/target/rp2040/adc.cpp
+  src/costar/target/rp2040/clocks.cpp
+  src/costar/target/rp2040/dma.cpp
+  src/costar/target/rp2040/i2c.cpp
+  src/costar/target/rp2040/model.cpp
+  src/costar/target/rp2040/pins.cpp
+  src/costar/target/rp2040/pio.cpp
+  src/costar/target/rp2040/pwm.cpp
+  src/costar/target/rp2040/resets.cpp
+  src/costar/target/rp2040/rom.cpp
+  src/costar/target/rp2040/sio.cpp
+  src/costar/target/rp2040/small.cpp
+  src/costar/target/rp2040/spi.cpp
+  src/costar/target/rp2040/ssi.cpp
+  src/costar/target/rp2040/timer.cpp
+  src/costar/target/rp2040/types.cpp
+  src/costar/target/rp2040/uart.cpp
   src/costar/target/stm32/adc.cpp
   src/costar/target/stm32/can.cpp
   src/costar/target/stm32/dac.cpp
@@ -145,6 +163,8 @@ add_library(costar
   src/costar/target/stm32/otg.cpp
   src/costar/target/stm32/usart.cpp
   src/costar/target/stm32/watchdog.cpp
+  src/costar/target/semihosting_memory.cpp
+  src/costar/target/sharing.cpp
   src/costar/target/calls.cpp
   src/costar/target/hooks.cpp
   src/costar/target/interrupt_names.cpp

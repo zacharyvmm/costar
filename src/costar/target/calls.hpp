@@ -43,27 +43,27 @@ class Calls {
     const DataType* type = nullptr;   // nullptr: not known
     std::vector<uint32_t> words = {}; // empty: it can't be told where it is
   };
-  // While the first instruction of `function` is next.  Without debug
-  // information, the registers that arguments are passed in, without a name.
-  std::vector<Value> arguments(System& system, const ElfImage::Symbol& function) const;
+  // While the first instruction of `function` is next, on core `core`.  Without
+  // debug information, the registers that arguments are passed in, without a name.
+  std::vector<Value> arguments(System& system, const ElfImage::Symbol& function, size_t core = 0) const;
   // As it returns; nullopt: nothing.
-  std::optional<Value> result(System& system, const ElfImage::Symbol& function) const;
+  std::optional<Value> result(System& system, const ElfImage::Symbol& function, size_t core = 0) const;
   // While the first instruction of `function` is next: returns from it at once, with
   // `value`, or with the float that it is.  What it says is why it can't, and then
   // nothing has changed; empty: it has.
-  std::string leave(System& system, const ElfImage::Symbol& function, int64_t value) const;
+  std::string leave(System& system, const ElfImage::Symbol& function, int64_t value, size_t core = 0) const;
   // What leave() would say, whatever the value.
-  std::string why_stay(System& system, const ElfImage::Symbol& function) const;
+  std::string why_stay(System& system, const ElfImage::Symbol& function, size_t core = 0) const;
   // What it says where Core::returns_to() is nullopt.
   static std::string no_caller(const ElfImage::Symbol& function);
 
   // As C has it: 5, "text", SENSOR_CHAN_ALL, 0x20000400 <my_sem>.
-  std::string text(System& system, const Value& value) const;
+  std::string text(System& system, const Value& value, size_t core = 0) const;
   // "k_sem_take(sem=0x20000400 <my_sem>, timeout=...)"
-  std::string text(System& system, const ElfImage::Symbol& function, const std::vector<Value>& arguments) const;
+  std::string text(System& system, const ElfImage::Symbol& function, const std::vector<Value>& arguments, size_t core = 0) const;
   // Whether `value` is `wanted`: a number, a string that it points to, or the
   // name of an enumerator or of what it points to.
-  bool is(System& system, const Value& value, std::string_view wanted) const;
+  bool is(System& system, const Value& value, std::string_view wanted, size_t core = 0) const;
 
   // Registers with a part in calls, by their place in Core::registers().
   size_t stack_pointer() const { return riscv_ ? 2 : 13; }

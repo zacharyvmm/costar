@@ -1,0 +1,240 @@
+# Raspberry Pi's examples for the Pico (pico-examples), unmodified, and how to
+# tell that each works.  run_suites.py pico builds them with the SDK that
+# PICO_SDK_PATH names, for the board "pico" with the console on UART0.
+#
+#   example   its directory
+#   target    its name for CMake, if that isn't the directory's
+#   until     what the console says at the end
+#   peer      the directory of what a second Pico runs
+#   run       options of costar_run_board: wires, inputs and what to expect
+
+[[suite]]
+example = "hello_world/serial"
+target = "hello_serial"
+until = "Hello, world!\r\nHello, world!"
+
+[[suite]]
+example = "blink"
+until = "gpio.41 = 1 (#4)"
+run = ["--watch", "gpio.41"]
+
+# (hello_uart stops at a breakpoint of the SDK's exit() before its text is sent.)
+[[suite]]
+example = "uart/uart_advanced"
+until = "ifmmp"
+run = ["--type", "uart interrupts=hello"]
+
+[[suite]]
+example = "divider"
+target = "hello_divider"
+until = "outer divide 123456 / -321 = -384"
+
+[[suite]]
+example = "interp/hello_interp"
+until = "0x23\r\n0x20\r\n0x20\r\n0x31\r\n0x31"
+
+# ── Two cores ─────────────────────────────────────────────────────────
+
+[[suite]]
+example = "multicore/hello_multicore"
+until = "all gone well on core 0!"
+
+[[suite]]
+example = "multicore/multicore_fifo_irqs"
+until = "core 0 got 123, core 1 got 321!"
+
+[[suite]]
+example = "multicore/multicore_runner"
+until = "Fibonacci 10 is 55"
+
+[[suite]]
+example = "multicore/multicore_runner_queue"
+until = "Fibonacci 10 is 55"
+
+# FreeRTOS from third_party/, with its own port for the RP2040: SMP, and on one core.
+[[suite]]
+example = "freertos/hello_freertos"
+target = "hello_freertos_two_cores"
+until = "Hello from main task count=1"
+
+[[suite]]
+example = "freertos/hello_freertos"
+target = "hello_freertos_one_core"
+until = "Hello from main task count=1"
+
+# ── Timers, RTC, watchdog ─────────────────────────────────────────────
+
+[[suite]]
+example = "timer/hello_timer"
+until = "Done"
+
+[[suite]]
+example = "timer/periodic_sampler"
+until = "Done"
+
+[[suite]]
+example = "timer/timer_lowlevel"
+until = "Alarm IRQ fired\r\nAlarm IRQ fired"
+
+[[suite]]
+example = "rtc/hello_rtc"
+until = "15:45:03 2020"
+
+[[suite]]
+example = "rtc/rtc_alarm"
+until = "Alarm Fired At Wednesday 13 January 11:20:05 2020"
+
+[[suite]]
+example = "rtc/rtc_alarm_repeat"
+until = "11:20:01 2020"  # it is due for a whole second, and fires all along
+
+[[suite]]
+example = "watchdog/hello_watchdog"
+until = "Rebooted by Watchdog!"
+
+[[suite]]
+example = "reset/hello_reset"
+until = "Hello, reset!"
+
+# ── DMA and flash ─────────────────────────────────────────────────────
+
+[[suite]]
+example = "dma/hello_dma"
+until = "Hello, world! (from DMA)"
+
+[[suite]]
+example = "dma/control_blocks"
+target = "dma_control_blocks"
+until = "DMA finished."
+
+[[suite]]
+example = "dma/channel_irq"
+target = "dma_channel_irq"
+until = "gpio.41 = 1 (#200)"
+run = ["--watch", "gpio.41"]
+
+[[suite]]
+example = "dma/sniff_crc"
+until = "CRC32 check is good"
+
+[[suite]]
+example = "flash/program"
+target = "flash_program"
+until = "Programming successful!"
+
+[[suite]]
+example = "flash/ssi_dma"
+target = "flash_ssi_dma"
+until = "Data check ok"
+
+[[suite]]
+example = "flash/xip_stream"
+target = "flash_xip_stream"
+until = "Data check OK"
+
+# ── PIO ───────────────────────────────────────────────────────────────
+
+[[suite]]
+example = "pio/addition"
+target = "pio_addition"
+until = " + "
+run = ["--ms", "1000"]
+
+[[suite]]
+example = "pio/hello_pio"
+until = "gpio.41 = 1 (#4)"
+run = ["--watch", "gpio.41"]
+
+[[suite]]
+example = "pio/pio_blink"
+until = "gpio.19 = 1 (#8)"
+run = ["--watch", "gpio.19"]
+
+[[suite]]
+example = "pio/manchester_encoding"
+target = "pio_manchester_encoding"
+until = "00000000\r\n0ff0a55a\r\n12345678"
+run = ["--set", "gpio.jumpers=2:3"]
+
+[[suite]]
+example = "pio/differential_manchester"
+target = "pio_differential_manchester"
+until = "00000000\r\n0ff0a55a\r\n12345678"
+run = ["--set", "gpio.jumpers=2:3"]
+
+[[suite]]
+example = "pio/spi"
+target = "pio_spi_loopback"
+until = "Example PASSED"
+
+[[suite]]
+example = "pio/uart_dma"
+target = "pio_uart_dma"
+until = "Test passed"
+# The line is held high until the sender drives it: with the receiver's pull-up against the reset
+# pull-down of the sender's pin it would be low, which is a start bit.
+run = ["--set", "gpio.jumpers=4:5", "--at", "0:gpio.21=1"]
+
+[[suite]]
+example = "pio/logic_analyser"
+target = "pio_logic_analyser"
+until = "17: "
+
+[[suite]]
+example = "pio/ws2812"
+target = "pio_ws2812"
+until = "gpio.18 = 1 (#2000)"
+run = ["--watch", "gpio.18"]
+
+# ── PWM, ADC, pins, buses ─────────────────────────────────────────────
+
+[[suite]]
+example = "pwm/measure_duty_cycle"
+target = "pwm_measure_duty_cycle"
+until = "Output duty cycle = 100.0%, measured input duty cycle = 100.0%"
+run = ["--set", "gpio.jumpers=2:5"]
+
+[[suite]]
+example = "adc/hello_adc"
+until = "Raw value: 0x800, voltage: 1.65"
+run = ["--at", "0:adc.0=1650"]
+
+[[suite]]
+example = "adc/onboard_temperature"
+until = "Onboard temperature = 27."
+
+[[suite]]
+example = "gpio/hello_gpio_irq"
+until = "GPIO 2 EDGE_RISE"
+run = ["--at", "100:gpio.18=0", "--at", "200:gpio.18=1"]
+
+[[suite]]
+example = "i2c/slave_mem_i2c"
+until = "Read  at 0xE5: ', I2C slave! - 0xE0'"
+run = ["--link", "i2c0=i2c1"]
+
+[[suite]]
+example = "i2c/slave_mem_i2c"
+target = "slave_mem_i2c_burst"
+until = "Read  at 0x40: 'Hello, I2C slave! - 0x40'"
+run = ["--link", "i2c0=i2c1"]
+
+[[suite]]
+example = "spi/spi_dma"
+until = "All good"
+run = ["--link", "spi0=spi0"]
+
+# Two Picos: the slave starts first, and this is the end of what it sends.
+[[suite]]
+example = "spi/spi_master_slave/spi_master"
+peer = "spi/spi_master_slave/spi_slave"
+until = "1f 1e 1d 1c 1b 1a 19 18 17 16 15 14 13 12 11 10\r\n0f 0e 0d 0c 0b 0a 09 08 07 06 05 04 03 02 01 00\r\n"
+run = ["--link", "spi0=peer:spi0", "--hold", "100"]
+
+[[suite]]
+example = "system/narrow_io_write"
+until = "Should be 0xf00df00d: 0xf00df00d"
+
+[[suite]]
+example = "system/unique_board_id"
+until = "Unique identifier: "

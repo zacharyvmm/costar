@@ -35,6 +35,7 @@ enum Exception : unsigned {
   kPendSv = 14,
   kSysTick = 15,
   kFirstIrq = 16,
+  kHeld = ~0u,  // none: the instruction has to wait for another core (Bus::held())
 };
 
 // Bits of the fault status registers: MMFSR, BFSR, UFSR, HFSR and SFSR.
@@ -131,6 +132,7 @@ class CortexM final : public Core {
   uint64_t idle_cycles() const override;
   void skip(uint64_t count) override;
   void set_irq(unsigned line, bool level) override;
+  void receive_event() override;
 
   const std::vector<Register>& registers() const override { return registers_; }
   uint64_t read_register(size_t index) const override;
@@ -138,6 +140,7 @@ class CortexM final : public Core {
   uint32_t pc() const override { return s.r[15]; }
   void set_breakpoint(uint32_t address, bool on) override;
   bool at_breakpoint() const override { return at_breakpoint_; }
+  void pass_breakpoint() override { at_breakpoint_ = true; }
   bool set_watchpoint(uint32_t address, uint32_t size, Watch kind, bool on) override;
   // LR has a special value for returns from exceptions, and to code of the other security state.
   std::optional<uint32_t> returns_to() const override {
@@ -339,6 +342,9 @@ class CortexM final : public Core {
   Raised more_urgent(const Raised& a, const Raised& b) const;
   void pend(const Raised& raised);
   bool raise(const Raised& raised);  // for the current instruction; always false
+  bool hold();                       // the same
+  bool claim(uint32_t address, uint32_t size, bool write);
+  bool claim_frame(uint32_t sp, bool returning);
   uint32_t next_instruction() const;  // after the one just executed, for the observer
   bool raise_usage_fault(uint32_t status);
   Raised secure_fault(uint32_t status);
@@ -474,6 +480,8 @@ class CortexM final : public Core {
   std::set<uint32_t> breakpoints_;
   std::vector<Watched> watchpoints_;
   bool at_breakpoint_ = false;
+  static constexpr uint32_t kNoBreakpoint = 1;  // no instruction has an odd address
+  uint32_t passed_breakpoint_ = kNoBreakpoint;  // stopped here before: go on
   std::optional<uint32_t> watch_hit_;
   std::vector<Touch> watched_;
   InstructionObserver* observer_ = nullptr;

@@ -6,6 +6,7 @@
 #include "costar/os.hpp"
 #include "costar/target/board_file.hpp"
 #include "costar/target/nrf/model.hpp"
+#include "costar/target/rp2040/model.hpp"
 #include "costar/target/stm32/model.hpp"
 #include "costar/target/system.hpp"
 
@@ -59,5 +60,6 @@ int main(int argc, char** argv) {
     Peripheral* model = system.find(part.name);
     if (const auto* st = dynamic_cast<const stm32::Model*>(model)) print(part.name, part.base, st->registers());
     if (const auto* nordic = dynamic_cast<const nrf::Model*>(model)) print(part.name, nordic->base(), nordic->registers());
+    if (const auto* pico = dynamic_cast<const rp2040::Model*>(model)) print(part.name, part.base, pico->registers());
   }
 }

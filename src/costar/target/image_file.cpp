@@ -5,6 +5,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 #include <span>
@@ -343,12 +344,14 @@ std::string range_text(uint64_t from, uint64_t to) { return std::format("0x{:08x
 uint64_t end_of(const Segment& segment) { return uint64_t{segment.address} + segment.bytes.size(); }
 
 void check_machine(uint16_t machine, const std::string& name, const BoardSpec& board) {
-  const std::string& core = board.core.type;
   const bool arm = machine == ElfImage::kArm;
-  if ((core.starts_with("cortex") && !arm) || (core.starts_with("rv") && arm)) {
+  const auto check = [&](const std::string& core) {
+    if ((!core.starts_with("cortex") || arm) && (!core.starts_with("rv") || !arm)) return;
     throw std::invalid_argument(
         std::format("{} is for {}, and board {} has a {}", name, arm ? "Arm" : "RISC-V", board.name, core));
-  }
+  };
+  check(board.core.type);
+  for (const CoreSpec& core : board.other_cores) check(core.type);
 }
 
 void check_inside(const Loaded& file, const BoardSpec& board) {

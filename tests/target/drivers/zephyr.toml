@@ -1,4 +1,4 @@
-# Zephyr's driver tests for the STM32F4 and nRF52 boards, unmodified, and what each needs
+# Zephyr's driver tests for the STM32F4, nRF52 and RP2040 boards, unmodified, and what each needs
 # around it: a devicetree overlay and options (as the test's README asks of a
 # real board), and the wires between pins (options of costar_run_board).
 # run_suites.py builds and runs them; docs/ARCHITECTURE.md lists the results.
@@ -561,4 +561,164 @@ until = "ECB mode ENCRYPT - Match"
 [[suite]]
 name = "hwinfo"
 board = "nrf52840dk/nrf52840"
+test = "hwinfo/api"
+
+# Raspberry Pi Pico.
+
+[[suite]]
+name = "hello"
+board = "rpi_pico"
+test = "/samples/hello_world"
+until = "Hello World! rpi_pico"
+
+[[suite]]
+name = "kernel_common"
+board = "rpi_pico"
+test = "/tests/kernel/common"
+
+[[suite]]
+name = "kernel_sched"
+board = "rpi_pico"
+test = "/tests/kernel/sched/schedule_api"
+
+[[suite]]
+name = "kernel_semaphore"
+board = "rpi_pico"
+test = "/tests/kernel/semaphore/semaphore"
+
+[[suite]]
+name = "kernel_mutex"
+board = "rpi_pico"
+test = "/tests/kernel/mutex/mutex_api"
+
+[[suite]]
+name = "kernel_timer"
+board = "rpi_pico"
+test = "/tests/kernel/timer/timer_api"
+
+[[suite]]
+name = "arm_interrupt"
+board = "rpi_pico"
+test = "/tests/arch/arm/arm_interrupt"
+
+[[suite]]
+name = "kernel_mpu"
+board = "rpi_pico"
+test = "/tests/kernel/mem_protect/protection"
+config = ["CONFIG_ARM_MPU=y"]  # off by default on this board
+
+[[suite]]
+name = "uart_basic"
+board = "rpi_pico"
+test = "uart/uart_basic_api"
+run = ["--type", "Please send characters to serial console=hello\r",
+       "--type", "Please send characters to serial console=hello\r",
+       "--type", "Please send characters to serial console=hello\r"]
+
+[[suite]]
+name = "gpio_basic"
+board = "rpi_pico"
+test = "gpio/gpio_basic_api"
+run = ["--set", "gpio.jumpers=12:13"]
+
+[[suite]]
+name = "gpio_1pin"
+board = "rpi_pico"
+test = "gpio/gpio_api_1pin"
+
+[[suite]]
+name = "spi_loopback"
+board = "rpi_pico"
+test = "spi/spi_loopback"
+# Two of its tests time out: with interrupts, the driver never ends a transfer
+# without data.  At 16 Mbit/s it keeps interrupts off for longer than the
+# receive FIFO lasts, hence 4 here.
+test_overlay = "boards/rpi_pico_pl022.overlay"
+overlay = "&spi0 { fast@0 { spi-max-frequency = <4000000>; }; };"
+until = "[spi_loopback]: pass = 20, fail = 2, skip = 6"
+config = ["CONFIG_SPI_PL022_INTERRUPT=y", "CONFIG_SPI_PL022_DMA=n"]
+run = ["--set", "spi0.loopback=true"]
+
+[[suite]]
+name = "spi_loopback_dma"
+board = "rpi_pico"
+test = "spi/spi_loopback"
+test_overlay = "boards/rpi_pico_pl022_dma.overlay"
+config = ["CONFIG_SPI_PL022_INTERRUPT=n", "CONFIG_SPI_PL022_DMA=y", "CONFIG_DMA=y"]
+run = ["--set", "spi0.loopback=true"]
+
+[[suite]]
+name = "spi_loopback_pio"
+board = "rpi_pico"
+test = "spi/spi_loopback"
+test_overlay = "boards/rpi_pico_pio.overlay"
+config = ["CONFIG_SPI_ASYNC=n"]
+run = ["--set", "gpio.jumpers=16:19"]
+
+[[suite]]
+name = "i2c_target"
+board = "rpi_pico"
+test = "i2c/i2c_target_api"
+# In one role: once the driver has been a master, it isn't a target again.
+run = ["--link", "i2c0=i2c1"]
+
+[[suite]]
+name = "dma_loop"
+board = "rpi_pico"
+test = "dma/loop_transfer"
+
+[[suite]]
+name = "adc"
+board = "rpi_pico"
+test = "adc/adc_api"
+
+[[suite]]
+name = "pwm"
+board = "rpi_pico"
+test = "pwm/pwm_api"
+
+[[suite]]
+name = "counter"
+board = "rpi_pico"
+test = "counter/counter_basic_api"
+
+[[suite]]
+name = "counter_pit"
+board = "rpi_pico"
+test = "counter/rpi_pico_pit"
+
+[[suite]]
+name = "flash"
+board = "rpi_pico"
+test = "flash/common"
+overlay = """
+&code_partition {
+  reg = <0x100 0x1eff00>;
+};
+
+&flash0 {
+  partitions {
+    storage_partition: partition@1f0000 {
+      compatible = "zephyr,mapped-partition";
+      label = "storage";
+      reg = <0x1f0000 0x10000>;
+    };
+  };
+};
+"""
+
+[[suite]]
+name = "watchdog"
+board = "rpi_pico"
+test = "watchdog/wdt_basic_api"
+
+[[suite]]
+name = "rtc"
+board = "rpi_pico"
+test = "rtc/rtc_api"
+run = ["--ms", "120000"]
+
+[[suite]]
+name = "hwinfo"
+board = "rpi_pico"
 test = "hwinfo/api"

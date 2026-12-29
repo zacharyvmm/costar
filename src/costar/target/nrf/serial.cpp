@@ -28,6 +28,7 @@
 
 #include "costar/target/nrf/gpio.hpp"
 #include "costar/target/nrf/types.hpp"
+#include "costar/target/spi_wire.hpp"
 #include "costar_i2c.h"
 #include "costar_spi.h"
 
@@ -102,7 +103,7 @@ class Serial final : public Model, private PinListener {
 
   std::vector<DeviceSpec> devices() const override {
     std::vector<DeviceSpec> all;
-    if (!spi_.empty()) all.push_back({.name = spi_, .kind = DeviceKind::Channel});
+    if (!spi_.empty()) all.push_back({.name = spi_, .kind = DeviceKind::Channel, .quantum = kSpiQuantum});
     if (!i2c_.empty()) all.push_back({.name = i2c_, .kind = DeviceKind::Channel});
     return all;
   }
@@ -317,7 +318,8 @@ class Serial final : public Model, private PinListener {
     const bool answers = frame.size() >= COSTAR_SPI_REPLY_HEADER && frame[1] == tag_ && awaiting_;
     if (!answers) {
       if (frame.size() == COSTAR_SPI_REPLY_HEADER || loopback_) return;  // to a chip select that was released
-      return warn_once(RXD | 1, "an answer arrives after its transfer ended: the wire's latency is too long for SPI");
+      return warn_once(RXD | 1, "an answer arrives after its transfer ended: the wire's latency is too long for SPI, or the slave's slave_hz is "
+                                   "less than this clock");
     }
     awaiting_ = false;
     if (frame[2] != COSTAR_SPI_OK) return unsupported("the SPI part refused a request");

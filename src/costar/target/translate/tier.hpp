@@ -99,6 +99,7 @@ class Tier {
   void drop_all();
   void find_pages();
   void find_memories();
+  const uint8_t* directly_accessible(uint32_t page) const;
   Window window(bool writable, bool stores, const Allowed& allowed, std::optional<uint32_t> around = {});
   void add_run(uint32_t address, uint32_t size, bool stores, const uint8_t* memory);
   bool same_as_memory(uint32_t first, uint32_t end) const;

@@ -20,7 +20,7 @@ one.
 | Bare-metal images | implemented |
 | Devices, wires, plants | implemented |
 | Device models (parts on a bus, answered on the host) | implemented (I2C registers, I2C EEPROM, SPI NOR flash) |
-| Target binaries (Arm, RISC-V ELF files) beside images built for the host | implemented: RISC-V and Cortex-M cores (§15), STM32F4 (§16) and nRF52 boards (§18). Eight systems other than Zephyr run on them unmodified (§19) |
+| Target binaries (Arm, RISC-V ELF files) beside images built for the host | implemented: RISC-V and Cortex-M cores (§15), STM32F4 (§16), nRF52 (§18) and RP2040 boards (§20). Eight systems other than Zephyr run on them unmodified (§19) |
 | Scenarios, CLI, trace output (filters, JSON lines, Perfetto), overrides and sweeps | implemented |
 | Sessions, gRPC server | implemented |
 | Python client, pytest plugin | implemented |
@@ -34,6 +34,8 @@ one.
 | Watchdog devices that reboot unfed firmware | implemented |
 | STM32F4 boards at register level, for target binaries (§16) | implemented (F401, F405/F407, F411, F429, F446) |
 | nRF52 boards at register level (§18), and radio between machines (§6) | implemented (nRF52840, nRF52832; Bluetooth LE, IEEE 802.15.4) |
+| Several cores in one chip (§15) | implemented, for cores of one architecture |
+| Raspberry Pi Pico at register level (§20) | implemented (RP2040, without USB) |
 | 32-bit (ILP32) builds of engine and images | implemented |
 | Hosts other than Linux: macOS and Windows | implemented, but for Zephyr images and QEMU guests; tested only as §13 says |
 | Releases: install tarball, container image, GitHub Action, dev container | implemented (Ubuntu 24.04; x86_64, and arm64 except the container image) |
@@ -723,7 +725,12 @@ Nothing in Zephyr or in twister is patched. Upstream suites pass:
   To a machine that runs ahead (§8), a wire with no latency and no
   transmission time delivers at the next multiple of the **quantum** (1 µs;
   `World::set_quantum`, `quantum_us` in a scenario) after the frame was sent,
-  not at once. Every other machine still gets it at once.
+  not at once. Every other machine still gets it at once. A device can ask for a
+  shorter quantum on its wires (`DeviceSpec::quantum`): the SPI controllers of the chips
+  in `boards/` do, 50 ns, since a request and its answer have to cross the wire within
+  a data frame. Two busy boards that such a wire joins run in slices of 50 ns: two Picos take
+  twice as long as with a microsecond. A longer `latency_ns` of the wire, up to half a data frame's
+  time, makes them faster again.
 - **Radio** (`src/costar/radio.*`, a scenario's `[[radio]]`) is a wire that is the
   air between channel devices. A frame ([`costar_radio.h`](../include/costar_radio.h))
   is one transmission, sent when its preamble starts: the PHY, the frequency, the
@@ -747,7 +754,7 @@ Nothing in Zephyr or in twister is patched. Upstream suites pass:
   transmissions and the two ends, so a run is repeatable, and a change to one pair
   of radios leaves the luck of the others as it was.
 - **GPIO wires** (`src/costar/gpio_wires.*`, a scenario's `[[gpio]]`) connect pins:
-  of STM32, Nordic and SiFive ports, of images' GPIO devices, and single registers
+  of STM32, Nordic, RP2040 and SiFive ports, of images' GPIO devices, and single registers
   such as a part's output. The level is what the drivers say, and low if they
   disagree, which is a `contention` record; if nobody drives, the pull resistors
   decide, on the wire and in the chips, and again low wins. An `open_drain` pin only
@@ -1468,7 +1475,7 @@ what `test --artifacts` leaves of a scenario that failed.
   process; seek and clones replay it instead (§8). Real-time runs with bridges
   can't be saved either, since the other end isn't in the file.
 - The file is for the costar that wrote it, on the same kind of computer: it has the
-  version of its format (5) and of costar, the byte order and word size, and a
+  version of its format (6) and of costar, the byte order and word size, and a
   checksum. Another's is an error.
 - It is for a run that would have come to the same point and goes on the same way.
   `fingerprint.*` says what that depends on, and the file has a digest of each part:
@@ -1701,7 +1708,8 @@ That is the first of:
   that machine can next act, plus the shortest time a path from there takes
   (latencies, and the transmission of the shortest frame). Its own come back, too:
   as answers, or directly where a wire has an echo, as a LIN bus does;
-- for a path that takes no time: the next multiple of the quantum (§6);
+- for a path that takes no time: the next multiple of the quantum (§6), or of a shorter
+  one that one of its own wires has: whichever comes first;
 - for the nodes of a CAN bus: the bus's next turn, such as the end of an
   arbitration. Other machines may be past that already, so a turn runs none of them.
 
@@ -1824,6 +1832,7 @@ src/costar/                         the engine (namespace costar)
   debug.*     costar_debug_worlds and breaks, for debuggers
   target/     binaries built for a microcontroller, on a simulated chip (§15)
     system.*, bus.*, elf.*, board.hpp, core.hpp, peripheral.hpp, catalog.cpp
+    cores.cpp, sharing.hpp   several cores: whose turn it is, and which memory they share
     target_cpu.*   a System as a Cpu
     image_file.*   the files that a machine's memories hold at first: ELF, HEX, S-record, UF2, uImage, raw
     board_file.*   TOML board file → BoardSpec (§16)
@@ -1831,6 +1840,8 @@ src/costar/                         the engine (namespace costar)
     riscv/    the RV32 core, its interrupt controllers, SiFive's peripherals
     nrf/      the nRF52 peripherals, on model.* (tasks, events, shortcuts); ppi.*
               joins them, radio.cpp is on the air (§18)
+    rp2040/   the RP2040's peripherals, on model.* (aliases that set and clear bits, narrow
+              writes), pio.cpp among them; rom.cpp and rom/ are its boot ROM (§20)
     stm32/    the STM32 peripherals, one file each, on model.* (registers, clock
               gate, warnings); rcc.* hands out clocks, resets and shared interrupts
     gdb.*, gdb_server.cpp, history.*, debug_target.hpp   GDB's protocol, over TCP, and going back in time
@@ -2556,6 +2567,157 @@ and IDAU, priority bits, interrupt lines, bit-banding.
 - **Consoles.** Semihosting (console, clock, exit; no host files) and ITM's
   stimulus ports.
 
+### Several cores in one chip
+
+A board file may list several cores, of the same or of different types and clocks:
+
+```toml
+quantum_ns = 1000          # how far one core may run ahead
+
+[core.m7]
+type = "cortex-m7"
+hz = 480_000_000
+
+[core.m4]
+type = "cortex-m4"
+hz = 240_000_000
+held_in_reset = true       # until a peripheral lets it start
+
+[memory.dtcm]              # only the M7 has it
+base = 0x20000000
+size = 0x20000
+cores = ["m7"]
+```
+
+`cores` says who sees a memory, an alias or a peripheral, and `irq_cores` who gets its
+interrupts; without them it's every core. So two cores can have different things at
+one address. A model reaches one core's interrupts with `Chip::set_irq_of()`, holds a
+core in reset with `hold_in_reset()`, and knows who is accessing it from
+`core_index()`.
+
+- **Order.** All cores run on one thread, one after the other. With a quantum of
+  1 ns, every instruction of every core is executed in the order of the times they
+  start at; at the same time, in board order. That is exact, and slow: the loop
+  changes cores at each instruction.
+- **Running ahead.** With a longer quantum, a core runs on alone up to the quantum's
+  end. Before it does what another could notice, or notices what another did, it waits
+  for its turn: at a peripheral, and at a page of memory that another core has used. So
+  these accesses are in exact order at any quantum. Registers that each core has for
+  itself, such as the RP2040's dividers, need no turn: `Peripheral::is_private()`. A
+  core with nothing awake beside it runs on freely.
+- **An instruction waits as a whole.** One that has to wait is executed again, so
+  it asks for all of its accesses before it makes one that another core, or a peripheral,
+  could notice: load and store multiple, pairs, unaligned and misaligned ones, exception
+  frames, semihosting's arguments. Only a store multiple that begins in the core's own
+  memory and ends elsewhere stores its first words there before it asks for the rest. It
+  stores the same words again later, as the architecture allows. A
+  model of a core does that with `Bus::claim()`.
+- **What the quantum changes.** An interrupt or event that one core causes reaches
+  another that is awake when the quantum ends, up to `quantum_ns` late. A core that is
+  the first to touch a page after another has had it to itself waits until then too. So does
+  one that is let out of reset while two others run, and a reset of the chip that
+  firmware asks for while another core runs.
+  All are decided by virtual time in the guest. The results differ between quanta, but
+  never between slices, runs, hosts, or translated and interpreted code.
+- **Memory that something else changes.** Reading flash needs no turn, so a core may
+  have read ahead what is programmed or erased then. Every core, the one that asked for it
+  too, sees the new contents when the quantum ends. A peripheral reads them back at once,
+  and `Chip::program()` returns the time from which on the cores do, so that a flash
+  controller stays busy until then. An alias that is mapped elsewhere (as what is at 0)
+  changes at once for the core that asked, and for others when the quantum ends. What
+  a hook or a plant stores to memory follows the same rule.
+- **The end.** When firmware ends itself, the other cores go on to the end of the
+  quantum, or to where they would have waited, and stop there. So what is left in memory
+  and registers is the same in any slices, but it depends on the quantum: with 1 ns it is
+  exact, with 1 us another core's own memory may be up to 1 us older or newer than the end.
+  Exactness at a longer quantum would need a way back for a core that is already
+  past the end: its stores go straight to memory, where nothing remembers what was there,
+  and to log them would slow down every store of every run for the sake of its last
+  microsecond. What reached a peripheral or another core is in order at any quantum.
+- **Exclusives, events, code.** A store clears the other cores' exclusive monitors
+  (LDREX/STREX, LR/SC), whichever address it reaches the memory by. An exclusive store asks for
+  the reserved memory before it looks at the monitor, so it sees every store that came before it, and no
+  later one. SEV wakes all cores. Code that one core writes is seen by
+  another that is told so by a store, an event or an interrupt. Changing code that the
+  other core is executing at that moment has no defined order, as on a chip.
+- **DMA** of a peripheral follows the same rules through `dma_waits_until()`.
+
+Two cores' private memories may be at the same address: a segment of the image that is for
+there is loaded into each.
+
+A system with one core has no epochs, and no page of its memory belongs to anybody. Its core
+takes the same instruction paths, though: one with several accesses still asks for all of them
+first, and always gets them.
+
+`tests/target/cores_test.cpp` runs random programs on two cores, with shared memory,
+exclusives, events and interrupts between them, at four quanta: each in several slices,
+translated or not, and through snapshots, and compares all reports and the final state.
+
+**Tools.** GDB sees each core as a thread: `info threads`, `thread 2`, and breakpoints
+that name the one that stopped. All cores stop together, a step steps the chosen core,
+and `reverse-step` goes back on it. Memory is read and written as the thread that GDB looks
+at sees it, with its own memories and registers. `monitor cores` shows each core's time and state.
+While somebody looks, no core runs ahead, but what they do is the same. A core that waits
+for the quantum's end may stay at its instruction for a step. Coverage adds the cores
+up; an execution trace marks each line with its core.
+
+**Not supported**: cores of different architectures in one ELF file; a CLINT or PLIC
+for several RISC-V harts.
+
+#### Two chips that aren't there yet
+
+This is how two mixed chips would be described; neither has a board file, and the
+register names are to be checked against the manuals when somebody writes it.
+
+**STM32H745** (Cortex-M7 at 480 MHz and M4 at 240 MHz, RM0399). The chip file would
+include the parts that the STM32H743 has and add the M4.
+
+- *Memory.* ITCM and DTCM have `cores = ["m7"]`. The M4 sees SRAM1 to 3 at
+  0x10000000 as well: an `alias` with `cores = ["m4"]`. Flash, AXI SRAM, SRAM4 and backup
+  SRAM are shared. The M4 starts from bank 2, 0x08100000: its `vtor` parameter.
+- *Starting.* Both cores start at reset if the option bytes BCM7 and BCM4 say so.
+  Otherwise one is `held_in_reset`, and RCC_GCR's BOOT_C1 or BOOT_C2 releases it with
+  `hold_in_reset()`. So flash's option bytes decide at reset.
+- *Registers for each core.* RCC shows each core its own clock enables at the same
+  offsets, and both sets at fixed ones (RCC_C1_ and RCC_C2_). A part is clocked if either
+  core enables it; `core_index()` picks the set. EXTI has a mask for each core (C1IMR,
+  C2IMR), and its lines go to one of them with `set_irq_of()`. PWR has a CPUCR for each,
+  and a domain stops only when both cores let it.
+- *Between the cores.* HSEM, the semaphores, tells readers apart by core and process, and
+  has an interrupt for each core (HSEM1, HSEM2). SEV of one core can also be an
+  interrupt of the other (CM7_SEV, CM4_SEV); the core already tells the chip of its SEV.
+- *Interrupts.* Nearly all lines go to both NVICs with the same numbers, which is the
+  default here. Only a few, such as the two window watchdogs' own resets, need
+  `irq_cores`.
+- *Images.* ST's tools make an ELF file for each core. They don't overlap, so an image
+  could be a list of files that are loaded one after the other, with each file's
+  symbols and line table. This is the only change to the engine.
+- *Caches.* The M7's data cache isn't modelled. Firmware that forgets to clean it works
+  here and fails on the chip.
+
+**nRF5340** (application core M33 with TrustZone, FPU and DSP at 64 or 128 MHz; network
+core M33 without them at 64 MHz).
+
+- *Memory.* The cores have different maps. The application core's flash (1 MB at 0) and
+  RAM (512 KB at 0x20000000), and its peripherals at 0x50000000 (Secure) and
+  0x40000000, against the network core's flash (256 KB at 0x01000000), RAM (64 KB at
+  0x21000000) and peripherals at 0x41000000. Each entry names its core. The network core
+  also sees the application core's RAM, where the two share buffers, unless DCNF or SPU
+  closes it.
+- *Starting.* The network core is `held_in_reset`. The application core's RESET has
+  NETWORK.FORCEOFF, which calls `hold_in_reset()`.
+- *Between the cores.* An IPC peripheral each, with 16 channels: a task of one raises an
+  event of the other. A model with two parts that find each other by name, whose
+  interrupts have `irq_cores`. MUTEX is shared by both.
+- *Interrupts.* No line goes to both cores, and the same number means different
+  things: every peripheral has `irq_cores` with one core.
+- *Models.* The nRF52's serial parts, timers, RTC, GPIOTE and radio carry over with new
+  registers around them; DPPI replaces PPI, one for each core. The radio belongs to the
+  network core. The Secure and Non-secure addresses of a peripheral are one part and an
+  alias, and SPU decides who may use which.
+- *Images* are one for each core, as above. A quantum of a microsecond is far below the
+  time between two messages through IPC.
+
 ### Translated code
 
 The interpreters run 100 to 200 million instructions a second. For longer runs
@@ -2711,6 +2873,10 @@ Latency is known for interrupts that the core itself sees becoming pending. For 
 that go through a RISC-V CLIC, only the time in handlers is. What interrupt the
 core sleeps through is in the latency, in nanoseconds of virtual time.
 
+With several cores each has a table, a set of tracks and a first line of its stacks
+(`pico;core1;main;...`) of its own, and time in which it was held in reset counts as
+asleep. FreeRTOS's and Zephyr's threads are found on whichever core runs them.
+
 A profiled run has the same trace as any other. It is slower, since every
 instruction is looked at, as with coverage.
 
@@ -2778,13 +2944,27 @@ be more: `return` has a function return a value without being executed, to let
   turns.
 - They are part of the machine's state, so save points, clones and state files have
   them.
+- With several cores a hook is for all of them, and a record's text starts with the
+  name of the core that came by: `core1: k_sem_give(sem=...)`. No core runs ahead of
+  another while there are hooks, so the records are in order. An instruction that has to
+  wait for another core is told about once, before it waits. Each core has a place, a
+  circle and calls of its own; `skip` and `times` count what all cores do together. If a
+  debugger has stopped one core before a hook that changes the machine, hooks that a
+  script adds or removes at another core's place wait until the first has met the rest,
+  or was put in reset. What the client itself adds or removes at the stop doesn't wait.
 
 They are breakpoints and watchpoints of the core (`System::set_breakpoint()`), of
 which each knows whether a hook or a debugger wants it, and stays while either does.
 `Hooks` counts how many hooks want each. After an instruction the core tells all
 accesses that it made to watched memory (`Core::watched()`), as a store of several
 registers makes. Accesses to a peripheral go through a `Peripheral` put in front of
-it. So nothing is checked while there are none.
+it. So nothing is checked while there are none. Every core has the same breakpoints and
+watchpoints; which hook, or whether the debugger, wanted a stop is decided by the core
+that made it. What a script does to the hooks while it is told about one happens as soon
+as no core is inside an instruction, or has hooks left to meet (`StopHandler::stands()`).
+Before a core runs on from a stop, `StopHandler::resumes()` tells it those that are left.
+Where a core stands is known by the cycles in which it executed something
+(`System::executed()`), as its clock goes on while it waits.
 
 ### Registers without a model
 
@@ -2949,7 +3129,7 @@ models, plants and inputs work as they do for Zephyr's costar drivers (§5).
 | USART | Channel; one frame per byte, sent when its start bit goes out. Bytes that arrive in one frame are received at the bit rate. |
 | CAN | Channel; the frames of the Zephyr driver. On a `[[can]]` bus, bxCAN's error counters, error codes, bus-off and arbitration losses are the bus's. |
 | USB OTG FS and HS | Channel; a cable's end for `[[usb]]`. Device mode at full speed, without the HS core's DMA. |
-| I2C, SPI | Channel; the requests of `costar_i2c.h` and `costar_spi.h`. The I2C controller sends each byte as a request that holds the bus (`COSTAR_I2C_MSG_HOLD`), and stretches the clock until it is answered. A SPI answer must arrive before the data frame ends, so with a fast clock give the wire a small latency (`latency_ns = 10`). |
+| I2C, SPI | Channel; the requests of `costar_i2c.h` and `costar_spi.h`. The I2C controller sends each byte as a request that holds the bus (`COSTAR_I2C_MSG_HOLD`), and stretches the clock until it is answered. A SPI answer must arrive before the data frame ends: over a wire that takes no time, or no more than half a data frame's. As a slave, the controller answers when the last data frame begins (`costar_spi.h`). |
 | Ethernet | Channel; frames without FCS. `<name>-phy` register 0 pulls the cable out. |
 | GPIO | Registers: 0 the inputs, 1 the outputs, 16 to 31 one pin each (2: released) |
 | ADC, DAC | Registers: a channel each, in millivolts |
@@ -3394,3 +3574,130 @@ run_systems.py build/tests/target/costar_run_board WORK [NAME...]
 
 Mynewt, Arduino and RTIC haven't been tried. None of these systems has a RISC-V
 image here: the RISC-V boards are tested with FreeRTOS (§15).
+
+## 20. The Raspberry Pi Pico
+
+`rpi_pico` is Raspberry Pi's board with an RP2040: two Cortex-M0+ (§15), 264 KB of RAM
+and 2 MB of flash outside the chip. The models are in `src/costar/target/rp2040/`, from
+the RP2040 datasheet. What §16 says about board files, mistakes, time and the outside
+holds here too. ELF files as the Pico SDK or Zephyr makes them for flash run as they are.
+
+- **The ROM is costar's own** (`rom/`), written from the datasheet; Raspberry Pi's isn't
+  in this repository. It starts as the chip does: core 1 waits for its vector table,
+  stack and entry point through the FIFO, while core 0 reads the second stage from
+  the flash, checks its CRC, and runs it. A second stage that is wrong stops the machine
+  with a message, as the chip would go to USB boot. The table at 0x14 has the
+  functions that firmware looks up: bits, memory, flash. The floating-point functions
+  are computed by the host (`rom.cpp`), so they take about 25 cycles instead of 70 to
+  700. Arithmetic and conversions are exact; sine and the like are correct to a few units in the
+  last place, but not bit for bit what the chip's ROM returns.
+- **The flash is a SPI NOR part** behind the SSI. The second stage, the ROM's
+  functions and firmware's own commands reach it by its commands: read, program, erase,
+  status, JEDEC and unique ID. It takes the time a real part does. Code can still run
+  from flash meanwhile, where a chip would read garbage.
+- **PIO programs are executed**, each instruction in its cycle of the system clock.
+  The block runs ahead by itself until something shows: a pin, an interrupt, a request
+  for data. If something from outside comes first, it goes on from there. So a slow
+  program costs little, and one that changes a pin every few cycles costs an event
+  for each change. As on the chip, a pin passes a register on its way out and another on its
+  way in, so a program sees its own output two cycles later, or four through the
+  synchroniser.
+- **DMA moves one item in a cycle** of the system clock, and whoever looks at its registers
+  or at memory in between, or stops it, finds it as far as that. Items of the cycles
+  up to the next instant at which a core executes something or another event comes are
+  moved at once, as if one after the other, as long as both addresses of each are plain memory
+  that no core is ahead with. An item that reads or writes a register always goes in its own
+  cycle. So a copy costs little while the cores sleep, and an event for each item while they
+  run.
+- **Pins.** SIO, PIO and PWM drive them, with pulls, overrides and the outside, and PIO
+  programs see each other's pins, and those that a wire on the board joins
+  (`jumpers = "2:3 4:5"`). UART, SPI and I2C don't: they are on their own channels, as
+  the table says, whatever pins firmware gave them. On a `[[gpio]]` wire a pin of PWM
+  looks undriven too. A wire that `resets` the Pico is its RUN pin: it holds both cores.
+  INTR has PWM's edges on pins with an interrupt enabled, and on the others from the time
+  when firmware first reads it.
+- **PWM's counters** cost nothing while nobody waits for a wrap or an edge (as a pad with both
+  pulls does, which keeps its last level): what firmware or PIO reads of them then is worked
+  out from the time. That shows nowhere. A fractional
+  divider counts in whole cycles of the system clock, as PIO's does: a count that falls due within
+  a cycle comes in that cycle, for the counter, the pins, the interrupt and DMA alike. A wrap that
+  passed before a DMA channel began to wait asks for nothing, though INTR has it.
+- **A snapshot** has the registers of each part. What a part works out from another's, as the
+  bank does from the pads, it does again once all are there (`Peripheral::restored()`),
+  and tells nobody.
+- **The quantum** is 1 us. `quantum_ns = 1` in a board file keeps the cores in exact order.
+  Both cores' SIO, their FIFOs and spinlocks, are always in exact order.
+
+| Part | Device |
+|---|---|
+| UART | Channel, as for the STM32 |
+| SPI, I2C | Channel, as for the STM32, as master and as slave. A chip select is a GPIO pin which the board file names: `cs = "17"` |
+| GPIO | Registers: 0 the inputs, 1 the outputs, 16 to 45 one pin each (2: released) |
+| PWM | Registers: period, pulse and polarity of each output, 2n for slice n's A and 2n+1 for its B |
+| ADC | Registers: an input each, in millivolts; 4 is the temperature sensor |
+
+**What isn't modelled.** USB: firmware that turns it on stops the machine, so build with the console
+on the UART (`pico_enable_stdio_usb` off, the SDK's default). An image for RAM only
+(`no_flash`) can't be started. Also refused: interrupts as NMI, IrDA, Microwire, clocks
+from pins, PIO's `OUT_STICKY`. Without effect: the flash cache and its counters, the
+bus priorities, drive strengths, clock outputs on pins, and sleeping clocks.
+`DORMANT` stops the machine. A watchdog can reset the whole chip, with or without
+its oscillators, or a core, or what RESETS names; another choice in `PSM.WDSEL` is refused.
+
+**Two boards on one bus.** UART, SPI and I2C pass whole items, not levels, between a Pico and
+whatever is at the other end: another Pico, or a board with another chip. What follows from that:
+- *Settings of the two ends* aren't compared: a baud rate, parity or number of bits that differs, or
+  SPI's clock polarity and phase. The bytes arrive as they were sent. Only a SPI data frame that
+  isn't a whole number of the slave's stops the machine.
+- *A UART's byte* arrives when the Pico's stop bit ends, and the STM32's when its start bit goes out; a
+  Pico that receives has it one byte's time later still, as its receiver takes the bytes one after the
+  other. So a byte between two Picos comes a byte's time late. CTS always lets a Pico send. With RTS on, what
+  arrives while the FIFO is full waits, as the other side would.
+- *A break* (`UARTLCR_H.BRK`) is sent once: when it ends, or after 13 bits, the longest that a LIN
+  receiver waits for. If the line is low for less than a byte's time, a byte with the fitting
+  bits arrives. Bytes in the FIFO wait for its end.
+- *A SPI slave* has one wire, and answers whatever chip select the master names; its own chip select
+  pin has no effect, `SPH` = 0 with chip select held low between data frames included. It isn't told
+  its master's clock: the parameter `slave_hz` (1 MHz) says how long it takes for a data frame. With a master that
+  sends one data frame at a time (a Pico, an STM32, an FE310) that is only when its firmware has the last one, or
+  when another comes, and it goes along with any clock, though a chip can't follow more than `clk_peri` / 12.
+  An nRF's SPIM sends all of a transfer at once, and the slave answers after the time of all data frames but the
+  last: set `slave_hz` to that master's clock or more, or the answer comes too late. An answer that comes too
+  late for its data frame, over a wire that takes too long, stops the machine if a Pico is the master. An
+  STM32F4, nRF or SiFive master loses the answer: it reads 1s and goes on, with a warning in the trace.
+  A master that releases its chip select in the middle of a transfer ends it there, with the data frame it is in.
+- *An I2C slave* runs the bus at its `slave_hz` (100 kHz), so a faster master is slowed down to that.
+  Nobody ever loses an arbitration, and a second master on the bus is refused as long as the first one's request lasts.
+  A slave that is turned off or reset in the middle of a request lets go of the bus: the master
+  reads 1s, or has its byte refused.
+  A master keeps the bus between two bytes until its firmware asks for a stop, also while `IC_ENABLE`
+  is 0: the Pico SDK clears and sets that before each call, and goes on with a transaction that the last
+  call left open (`nostop`). A reset, of the chip too, or `IC_ENABLE` = 0 in the middle of a byte ends the
+  transaction with a stop.
+
+**Times.** An item of UART, SPI or I2C, a conversion of the ADC and a DMA beat that they ask for come at
+a whole nanosecond, rounded for each item, and not at a cycle of `clk_sys`. A slice of PWM whose
+`CTR` or `DIV` is written starts a new count of its divider there; the chip doesn't say what
+it does with the part of a count that has passed.
+
+**What is ready at once.** PLLs lock, resets are done, clocks switch, the frequency
+counter has counted and the ADC is ready in the moment that firmware asks for it. On the
+chip that takes from a few cycles (a clock's glitch-free switch) to some 100 us (a PLL).
+Firmware that waits for the flag works in both; one that forgets to works only here.
+The crystal takes its `STARTUP` time, and SIO's divider is busy for its 8 cycles, but its
+result can be read at once.
+
+A machine stops when all its cores have locked up or firmware ends itself: the SDK's
+`exit()` runs into a breakpoint, and what the UART hasn't sent by then is lost.
+
+Tested with, on `rpi_pico`:
+
+| What | Result |
+|---|---|
+| `raspberrypi/pico-examples` 2.2.0 | 43 examples, unmodified: UART, FIFO and its interrupts, spinlocks and other `pico_sync` parts, timers and alarms, RTC, watchdog, DMA (chains, control blocks, sniffer), flash, PIO (9), PWM, ADC, GPIO interrupts, I2C, SPI, and a SPI master and slave on two Picos |
+| FreeRTOS V11 from the same repository | one image with SMP on two cores, and one on one core |
+| Zephyr v4.5.0 | 24 suites: the kernel's (common, scheduler, semaphore, mutex, timer, interrupts, MPU) and the drivers' (UART, GPIO, SPI by interrupts, DMA and PIO, I2C, DMA, ADC, PWM, counters, flash, watchdog, hardware information, RTC). Two tests of the interrupt-driven SPI driver fail, as it never ends a transfer without data |
+| The vendor's SVD file | all registers of the models have the place and reset value it says, but for 8 whose differences `tools/boards/svd.py` explains |
+
+`tests/target/drivers/pico.toml` lists the examples, and `run_suites.py pico` builds and
+runs them; CMake does with `-DCOSTAR_PICO_EXAMPLES=DIR -DCOSTAR_PICO_SDK=DIR`.

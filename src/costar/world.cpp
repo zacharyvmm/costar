@@ -95,6 +95,10 @@ void World::connect(Wire wire) {
     std::vector<size_t>& wires = wires_on_[endpoint.machine];
     if (wires.empty() || wires.back() != index) wires.push_back(index);
   }
+  for (const Endpoint& endpoint : wire.endpoints) {
+    const Devices& devices = machine(endpoint.machine).devices();
+    if (const int dev = devices.find(endpoint.device); dev >= 0) wire.quantum = std::min(wire.quantum, devices.at(dev).quantum);
+  }
   if (wire.usb) {
     const Endpoint &device = wire.endpoints.at(0), &host = wire.endpoints.at(1);
     machine(device.machine).put_on(device.device, COSTAR_MEDIUM_USB, /*shows_packets=*/!machine(device.machine).has_firmware());
@@ -186,7 +190,7 @@ void World::start_model_timer(uint32_t model, uint32_t part, uint32_t timer, uin
 void World::change_register(const Endpoint& to, uint32_t reg, uint32_t mask, uint32_t value) {
   HostEvent::RegisterChange change{to, reg, mask, value & mask};
   if (!machine(to.machine).cpu().runs_ahead()) return apply(change);
-  events_.schedule(next_quantum(now_), to.machine, std::move(change));
+  events_.schedule(next_quantum(now_, quantum_), to.machine, std::move(change));
 }
 
 void World::apply(const HostEvent::RegisterChange& change) {
@@ -393,7 +397,10 @@ void World::run_to(const Position& position) {
     const Position::Stop& stop = position.stop;
     const auto id = static_cast<uint32_t>(stop.machine);
     advance(stop.at, stop.steps);
-    const Time reached = advance_to_breakpoint(id, stop.address, after(stop.at), stop.steps);
+    Time reached;
+    do {
+      reached = advance_to_breakpoint(id, stop.address, after(stop.at), stop.steps);
+    } while (reached == stop.at && steps_ == stop.steps && machine(id).cpu().present_core() != stop.core);
     if (reached != stop.at || steps_ != stop.steps) {
       throw std::logic_error(std::format("World::run_to: the run took another course: no stop at {:#x} at {} ns", stop.address, stop.at));
     }
@@ -417,11 +424,7 @@ void World::run_to(const Position& position) {
 
 bool World::run_to_breakpoint(uint32_t id, uint64_t address, Time until) {
   const Time limit = after(until);
-  const Position::Stop from = position().stop;
-  Time reached = advance_to_breakpoint(id, address, limit);
-  // A machine from a snapshot doesn't know that it stopped here before.
-  const bool same = from.machine == id && from.address == address && from.at == reached;
-  if (same) reached = advance_to_breakpoint(id, address, limit);
+  const Time reached = advance_to_breakpoint(id, address, limit);
   if (reached == limit) {
     run_until(until);  // time only
     return false;
@@ -429,13 +432,14 @@ bool World::run_to_breakpoint(uint32_t id, uint64_t address, Time until) {
   if (reached > 0) now_ = std::max(now_, reached - 1);
   ahead_to_ = std::max(ahead_to_, reached);
   trace_.release(ahead_to_);
-  stop_ = {.machine = id, .address = address, .steps = steps_, .at = reached};
+  stop_ = {.machine = id, .core = machine(id).cpu().present_core(), .address = address, .steps = steps_, .at = reached};
   return true;
 }
 
 Time World::advance_to_breakpoint(uint32_t id, uint64_t address, Time limit, uint64_t count) {
   Cpu& cpu = machine(id).cpu();
   cpu.set_breakpoint(address, true);
+  cpu.pass_breakpoint();
   leader_ = id;
   const auto done = [&] {
     leader_.reset();
@@ -628,7 +632,7 @@ void World::route_outputs(Machine& sender) {
         // to (its answer may go on to a machine that runs ahead): an empty
         // frame is faster than one of a byte.
         if (runs_ahead()) delivery.at = std::max(delivery.at, time_add(sent, transit));
-        if (transit == 0 && machine(to).cpu().runs_ahead()) delivery.at = std::max(delivery.at, next_quantum(sent));
+        if (transit == 0 && machine(to).cpu().runs_ahead()) delivery.at = std::max(delivery.at, next_quantum(sent, wire.quantum));
         const Time at = delivery.at;
         events_.schedule(at, to, std::move(delivery));
       }
@@ -666,9 +670,20 @@ void World::run_ahead(Time at, Time& limit) {
   }
 }
 
-Time World::next_quantum(Time sent) const {
-  const Time quanta = sent / quantum_ + 1;
-  return quanta > kNever / quantum_ ? kNever : quanta * quantum_;
+Time World::next_quantum(Time sent, Time quantum) const {
+  quantum = std::min(quantum, quantum_);
+  const Time quanta = sent / quantum + 1;
+  return quanta > kNever / quantum ? kNever : quanta * quantum;
+}
+
+Time World::first_quantum(uint32_t id, Time sent) const {
+  Time first = next_quantum(sent, quantum_);
+  if (id >= wires_on_.size()) return first;
+  for (const size_t index : wires_on_[id]) {
+    const Wire& wire = wires_[index];
+    if (wire.quantum < quantum_ && wire.shortest_transit() == 0) first = std::min(first, next_quantum(sent, wire.quantum));
+  }
+  return first;
 }
 
 // Nothing outside `id` can reach it before this, so it can execute
@@ -700,7 +715,7 @@ Time World::horizon_of(uint32_t id, Time at, Time limit) {
     const Time act = answers_only ? ahead_sends_.of(id) : next_act(other);
     if (act == kNever) continue;
     const Time soonest = std::max(act, at);
-    if (at_once) horizon = std::min(horizon, next_quantum(soonest));
+    if (at_once) horizon = std::min(horizon, first_quantum(id, soonest));
     horizon = std::min(horizon, time_add(soonest, delay));
   }
   return horizon;

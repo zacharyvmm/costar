@@ -53,7 +53,7 @@ class Flash final : public Model {
   Time erase_time(uint32_t size) const;
   bool write_protected(const Sector& sector) const;
   const Sector* sector_at(uint32_t address) const;
-  void begin(Time duration);
+  void begin(Time duration, Time seen = 0);
   void fail(uint32_t flag);
   void update_interrupt();
 
