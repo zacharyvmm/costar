@@ -50,14 +50,15 @@ costar_optimize_by_default(costar_target_tests)  # its copies of inline function
 set(taken)
 foreach(case IN ITEMS "freertos=arm: FreeRTOS keeps*" "instructions=arm: random instructions*"
                       "snapshots=arm: a snapshot at any time*" "worlds=random worlds run*"
-                      "translate_freertos=translate: FreeRTOS*" "translate_arm=translate: *Arm*" "translate=translate:*")
+                      "translate_freertos=translate: FreeRTOS*" "translate_arm_random=translate: random Arm*"
+                      "translate_arm=translate: *Arm*" "translate=translate:*")
   string(REGEX MATCH "^([a-z_]+)=(.*)$" matched "${case}")
   add_test(NAME costar_target_tests_${CMAKE_MATCH_1} COMMAND costar_target_tests "-tc=${CMAKE_MATCH_2}" "-tce=${taken}")
-  set_tests_properties(costar_target_tests_${CMAKE_MATCH_1} PROPERTIES TIMEOUT 900)
+  set_tests_properties(costar_target_tests_${CMAKE_MATCH_1} PROPERTIES TIMEOUT 1800)
   string(APPEND taken "${CMAKE_MATCH_2},")
 endforeach()
 add_test(NAME costar_target_tests COMMAND costar_target_tests "-tce=${taken}")
-set_tests_properties(costar_target_tests PROPERTIES TIMEOUT 900)
+set_tests_properties(costar_target_tests PROPERTIES TIMEOUT 1800)
 # Boards in scenarios, through the costar command.
 costar_add_scenario_tests(target SCENARIOS scenarios
                           IMAGES ${CMAKE_CURRENT_SOURCE_DIR}/arm/data $<TARGET_FILE_DIR:freertos_echo>

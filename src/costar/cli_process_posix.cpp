@@ -252,8 +252,10 @@ WorkResult ProcessPool::Child::finish(int status) {
                     .seconds = std::chrono::duration<double>(Clock::now() - started).count()};
   if (overdue) {
     result.ended = "hung, and was killed";
+    result.killed = true;
   } else if (WIFSIGNALED(status)) {
     result.ended = crashed_with(WTERMSIG(status));
+    result.killed = WTERMSIG(status) == SIGKILL;
   } else if (WEXITSTATUS(status) != 0) {
     result.ended = "its process exited with status " + std::to_string(WEXITSTATUS(status));
   }

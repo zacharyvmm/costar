@@ -2,18 +2,27 @@
 // (firmware/bare_probe).
 #include <doctest/doctest.h>
 
+#ifdef __linux__
+#include <sched.h>
+#include <sys/stat.h>
+#endif
+
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <format>
+#include <fstream>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "costar/image.hpp"
 #include "costar/irq.hpp"
+#include "costar/os.hpp"
 #include "costar/scenario.hpp"
 #include "costar/session.hpp"
 #include "costar/world.hpp"
@@ -248,6 +257,124 @@ TEST_CASE("libc functions costar can't give each image its own of stop the machi
   CHECK(records[1].text.value().find("initstate()") != std::string::npos);
   CHECK(records[2] == TraceRecord{0, 0, "stop", 1});
 }
+
+#ifdef __linux__
+TEST_CASE("of an image, only what the loader needs is copied") {
+  namespace fs = std::filesystem;
+  // An image with something at its end that no segment has.
+  const std::string marker = "not for the loader";
+  std::string image = (fs::temp_directory_path() / "costar-image-test-XXXXXX.so").string();
+  costar::os::close_file(costar::os::create_unique_file(image));
+  fs::copy_file(BARE_PROBE, image, fs::copy_options::overwrite_existing);
+  std::ofstream(image, std::ios::binary | std::ios::app) << marker;
+  std::string path = (fs::temp_directory_path() / "costar-image-test-XXXXXX.so").string();
+  const int fd = costar::os::create_unique_file(path);
+  REQUIRE(fd >= 0);
+  CHECK(costar::os::copy_loaded_parts(image, fd));
+  CHECK(fs::file_size(path) == fs::file_size(image));
+  std::string end(marker.size(), '?');
+  std::ifstream(path, std::ios::binary).seekg(-static_cast<std::streamoff>(end.size()), std::ios::end).read(end.data(), static_cast<std::streamsize>(end.size()));
+  CHECK(end == std::string(marker.size(), '\0'));
+  void* library = costar::os::load_library(path);
+  CHECK(costar::os::library_symbol(library, COSTAR_IMAGE_ATTACH_SYMBOL) != nullptr);
+  costar::os::unload_library(library);
+
+  // Files that the loader will complain about are copied whole, for its message.
+  CHECK_FALSE(costar::os::copy_loaded_parts(__FILE__, fd));
+  CHECK_FALSE(costar::os::copy_loaded_parts("/nonexistent/firmware.so", fd));
+  // Nobody writes to this pipe: it must not be waited for.
+  fs::remove(image);
+  REQUIRE(mkfifo(image.c_str(), 0600) == 0);
+  CHECK_FALSE(costar::os::copy_loaded_parts(image, fd));
+  CHECK_THROWS(costar::Image(fs::path(image)));
+  costar::os::close_file(fd);
+  fs::remove(path);
+  fs::remove(image);
+}
+
+TEST_CASE("the processors costar uses are those it is allowed") {
+  namespace fs = std::filesystem;
+  // Room for every processor the kernel can have, or it refuses to tell.
+  constexpr size_t kMost = 1 << 16;
+  using Set = std::vector<unsigned long>;
+  const size_t size = CPU_ALLOC_SIZE(kMost);
+  const auto as_set = [](Set& set) { return reinterpret_cast<cpu_set_t*>(set.data()); };
+  Set before(size / sizeof(unsigned long));
+  REQUIRE(sched_getaffinity(0, size, as_set(before)) == 0);
+  CHECK(costar::os::usable_processors() >= 1);
+  CHECK(costar::os::usable_processors() <= static_cast<unsigned>(CPU_COUNT_S(size, as_set(before))));
+  Set one(before.size());
+  size_t cpu = 0;
+  while (!CPU_ISSET_S(cpu, size, as_set(before))) ++cpu;
+  CPU_SET_S(cpu, size, as_set(one));
+  REQUIRE(sched_setaffinity(0, size, as_set(one)) == 0);
+  CHECK(costar::os::usable_processors() == 1);
+  REQUIRE(sched_setaffinity(0, size, as_set(before)) == 0);
+}
+
+TEST_CASE("the processors costar uses are those its control groups allow") {
+  namespace fs = std::filesystem;
+  std::string base = (fs::temp_directory_path() / "costar-quota-test-XXXXXX").string();
+  REQUIRE(mkdtemp(base.data()) != nullptr);
+  const fs::path root = fs::path(base) / "a mount";  // mountinfo writes the space as \040
+  fs::create_directories(root / "a/b");
+  const auto limit = [&](const char* group, const char* text) { std::ofstream(root / group / "cpu.max") << text; };
+  const auto mount = [&](const char* shown, const char* type = "cgroup2 cgroup2 rw", int id = 49, int parent = 46) {
+    return std::format("{} {} 0:32 {} {}/a\\040mount rw,nosuid shared:7 master:1 - {}\n", id, parent, shown, base, type);
+  };
+  const auto quota = [](const std::string& mounts, const std::string& groups) {
+    std::istringstream mountinfo("22 1 8:1 / / rw - ext4 /dev/root rw\n" + mounts);
+    std::istringstream cgroup(groups);
+    return costar::os::processor_quota(mountinfo, cgroup);
+  };
+  CHECK(quota("", "0::/a/b\n") == 0);  // nothing to see
+  CHECK(quota(mount("/"), "0::/a/b\n") == 0);
+  limit("a/b", "max 100000\n");
+  CHECK(quota(mount("/"), "0::/a/b\n") == 0);
+  limit("a", "350000 100000\n");
+  CHECK(quota(mount("/"), "0::/a/b\n") == 3);  // a limit holds for the groups below
+  limit("a/b", "50000 100000\n");
+  CHECK(quota(mount("/"), "0::/a/b\n") == 1);
+  CHECK(quota(mount("/"), "0::/a\n") == 3);
+  CHECK(quota(mount("/"), "0::/\n") == 0);
+  limit(".", "200000 100000\n");
+  CHECK(quota(mount("/"), "0::/\n") == 2);
+
+  // A container that sees its own part of the hierarchy only, by its outer name.
+  limit("a/b", "100000 100000\n");
+  limit("a", "max 100000\n");
+  CHECK(quota(mount("/docker"), "0::/docker\n") == 2);
+  CHECK(quota(mount("/docker"), "0::/docker/a/b\n") == 1);
+  // Of several mounts at a point, the one on top is there, wherever it is in the list.
+  const std::string below = mount("/");
+  const std::string above = mount("/docker", "cgroup2 cgroup2 rw", 50, 49);
+  CHECK(quota(below + above, "0::/docker/a/b\n") == 1);
+  CHECK(quota(above + below, "0::/docker/a/b\n") == 1);
+  CHECK(quota(above + below, "0::/a/b\n") == 1);  // not to be seen
+  CHECK(quota(below + mount("/", "tmpfs tmpfs rw", 50, 49), "0::/a/b\n") == 0);
+  // A namespace with the mount from outside: nobody can tell which group it is.
+  CHECK(quota(mount("/../.."), "0::/\n") == 1);
+  CHECK(quota(mount("/docker"), "0::/docker2\n") == 1);
+  CHECK(quota(mount("/"), "0::/../a\n") == 1);
+  CHECK(quota(mount("/"), "0::/..a\n") == 2);  // a name like any other
+
+  // Version 1, alone and beside version 2 for other controllers.
+  const auto limit1 = [&](const char* group, const char* most) {
+    std::ofstream(root / group / "cpu.cfs_quota_us") << most;
+    std::ofstream(root / group / "cpu.cfs_period_us") << "50000\n";
+  };
+  const std::string version1 = mount("/", "cgroup cgroup rw,cpu,cpuacct");
+  const std::string groups = "5:memory:/m\n4:cpu,cpuacct:/a/b\n1:name=systemd:/s\n0::/s\n";
+  limit1("a/b", "-1\n");
+  CHECK(quota(version1, groups) == 0);
+  limit1("a", "200000\n");
+  CHECK(quota(version1, groups) == 4);
+  limit1("a/b", "150000\n");
+  CHECK(quota(version1, groups) == 3);
+  CHECK(quota(mount("/", "cgroup cgroup rw,cpuset"), groups) == 0);
+  fs::remove_all(base);
+}
+#endif
 
 TEST_CASE("an image that can't be copied leaves no temporary file behind") {
   namespace fs = std::filesystem;

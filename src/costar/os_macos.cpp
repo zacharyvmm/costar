@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <xlocale.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <system_error>
+#include <thread>
 
 #include "costar/os.hpp"
 
@@ -32,6 +34,10 @@ std::from_chars_result read_number(const char* first, const char* last, double& 
   value = number;
   return {stop, std::errc()};
 }
+
+bool copy_loaded_parts(const std::filesystem::path&, int) noexcept { return false; }
+
+unsigned usable_processors() { return std::max(1u, std::thread::hardware_concurrency()); }
 
 bool debugger_attached() {
   int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};

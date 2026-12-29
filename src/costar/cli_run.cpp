@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <future>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -164,16 +163,27 @@ Run run_scenario(const Scenario& scenario, const PlantFactories& plants, const R
 
 Watchdog::Watchdog(std::optional<std::chrono::seconds> budget, std::function<void(const std::string&)> expire)
     : budget_(budget), expire_(std::move(expire)) {
-  if (budget_) thread_ = std::thread([this] { watch(); });
+  if (!budget_) return;
+  reporter_ = std::thread([this] { report(); });
+  try {
+    watcher_ = std::thread([this] { watch(); });
+  } catch (...) {
+    stop();
+    throw;
+  }
 }
 
-Watchdog::~Watchdog() {
+Watchdog::~Watchdog() { stop(); }
+
+void Watchdog::stop() {
   {
     const std::lock_guard lock(mutex_);
     done_ = true;
   }
   wake_.notify_all();
-  if (thread_.joinable()) thread_.join();
+  for (std::thread* thread : {&watcher_, &reporter_}) {
+    if (thread->joinable()) thread->join();
+  }
 }
 
 void Watchdog::start(const std::string& scenario) {
@@ -191,16 +201,23 @@ void Watchdog::watch() {
   while (!done_) {
     const Clock::time_point deadline = deadline_;
     if (wake_.wait_until(lock, deadline) == std::cv_status::timeout && deadline == deadline_ && !done_) {
-      auto said = std::make_shared<std::promise<void>>();
-      std::future<void> done = said->get_future();
-      std::thread([expire = expire_, name = scenario_, said] {
-        expire(name);
-        said->set_value();
-      }).detach();
-      done.wait_for(kGrace);
+      expired_ = true;
+      wake_.notify_all();
+      wake_.wait_for(lock, kGrace, [this] { return reported_; });
       std::_Exit(1);
     }
   }
+}
+
+void Watchdog::report() {
+  std::unique_lock lock(mutex_);
+  wake_.wait(lock, [this] { return expired_ || done_; });
+  if (!expired_) return;
+  lock.unlock();
+  expire_(scenario_);  // it no longer changes: watch() ends the process
+  lock.lock();
+  reported_ = true;
+  wake_.notify_all();
 }
 
 }  // namespace costar::cli

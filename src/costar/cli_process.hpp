@@ -22,6 +22,7 @@ struct WorkResult {
   std::string out = {}, err = {};         // its standard output and error; in this process, they went there
   std::optional<std::string> ended = {};  // "crashed with SIGSEGV (Segmentation fault)"; none: it returned
   double seconds = 0;
+  bool killed = false;                    // from outside: at its limit, or by a system out of memory
 };
 
 // Runs pieces of work side by side, each in a process of its own.  Where a

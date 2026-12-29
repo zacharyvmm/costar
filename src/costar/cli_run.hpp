@@ -92,7 +92,9 @@ class Watchdog {
   void start(const std::string& scenario);
 
  private:
-  void watch();
+  void watch();   // on watcher_
+  void report();  // on reporter_, which is there from the start: later there may be no room for a thread
+  void stop();
 
   static constexpr std::chrono::seconds kGrace{2};
 
@@ -101,9 +103,11 @@ class Watchdog {
   std::mutex mutex_;
   std::condition_variable wake_;
   bool done_ = false;
+  bool expired_ = false;
+  bool reported_ = false;
   std::string scenario_;
   Clock::time_point deadline_ = Clock::time_point::max();
-  std::thread thread_;
+  std::thread watcher_, reporter_;
 };
 
 }  // namespace costar::cli

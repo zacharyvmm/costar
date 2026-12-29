@@ -6,10 +6,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 #include "costar/os.hpp"
 
@@ -57,6 +60,8 @@ bool write_all(int fd, std::string_view text) noexcept {
   return true;
 }
 
+bool has_room(int) noexcept { return true; }
+
 bool close_file(int fd) noexcept { return _close(fd) == 0; }
 
 void keep_newlines() noexcept {
@@ -66,6 +71,27 @@ void keep_newlines() noexcept {
 
 std::from_chars_result read_number(const char* first, const char* last, double& value) noexcept {
   return std::from_chars(first, last, value);
+}
+
+bool copy_loaded_parts(const std::filesystem::path&, int) noexcept { return false; }
+
+unsigned usable_processors() {
+  DWORD_PTR allowed = 0;
+  DWORD_PTR present = 0;
+  // Of the process's (primary) group of up to 64 processors; both are 0 if its threads were spread by hand.
+  if (GetProcessAffinityMask(GetCurrentProcess(), &allowed, &present) != 0 && allowed != present) {
+    return static_cast<unsigned>(std::popcount(static_cast<unsigned long long>(allowed)));
+  }
+  // Without a restriction: all of its groups, which is one before Windows 11, and then every one.
+  std::vector<USHORT> groups(1);
+  auto count = static_cast<USHORT>(groups.size());
+  while (GetProcessGroupAffinity(GetCurrentProcess(), &count, groups.data()) == 0) {
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || count <= groups.size()) return std::max(1u, std::thread::hardware_concurrency());
+    groups.resize(count);
+  }
+  DWORD processors = 0;
+  for (size_t i = 0; i < count; ++i) processors += GetActiveProcessorCount(groups[i]);
+  return std::max(1u, static_cast<unsigned>(processors));
 }
 
 bool debugger_attached() { return IsDebuggerPresent() != 0; }

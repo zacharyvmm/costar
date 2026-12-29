@@ -22,12 +22,18 @@
 #ifdef _WIN32
     #define _CRT_RAND_S /* rand_s() */
 #endif
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #ifndef _WIN32
+    #include <fcntl.h>
+    #include <poll.h>
+    #include <signal.h>
+    #include <sys/file.h>
     #include <sys/random.h>
+    #include <unistd.h>
 #endif
 
 #include "costar.h"
@@ -185,6 +191,27 @@ static void time_zone(void)
 #endif
 }
 
+// Take 1.2 s of the host's time, one process after another: as if there were
+// one processor for all.  Or as if there were memory for one: die at once if
+// another has it.
+static void one_at_a_time(bool wait) {
+#ifndef _WIN32
+    const int lock = open(getenv("COSTAR_TEST_LOCK"), O_CREAT | O_RDWR, 0600);
+    if (flock(lock, wait ? LOCK_EX : LOCK_EX | LOCK_NB) != 0) raise(SIGKILL);
+    poll(NULL, 0, 1200);
+    close(lock);
+    costar_trace("had_its_turn", 1);
+#endif
+}
+
+// Be killed the first time, and only then: when COSTAR_TEST_TRIED isn't there.
+static void killed_once(void) {
+#ifndef _WIN32
+    if (open(getenv("COSTAR_TEST_TRIED"), O_CREAT | O_EXCL, 0600) >= 0) raise(SIGKILL);
+    costar_trace("had_its_turn", 1);
+#endif
+}
+
 void costar_image_reset(void)
 {
     costar_cpu_init(isr, switch_context);
@@ -215,6 +242,9 @@ void costar_image_reset(void)
     case 10: calendar_time(); break;
     case 11: entropy(); break;
     case 12: time_zone(); break;
+    case 13: one_at_a_time(true); break;
+    case 14: one_at_a_time(false); break;
+    case 15: killed_once(); break;
     default: costar_cpu_stop(1);
     }
     costar_cpu_stop(0);

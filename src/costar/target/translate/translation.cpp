@@ -102,7 +102,7 @@ std::shared_ptr<const Library> Translation::poll(uint64_t instructions) {
     const std::lock_guard lock(mutex_);
     if (state_ != State::NotStarted) return nullptr;
     state_ = State::Working;
-    worker_ = std::thread([this] { work(std::max(1u, std::thread::hardware_concurrency() / 2)); });
+    worker_ = std::thread([this] { work(std::max(1u, os::usable_processors() / 2)); });
     return nullptr;
   }
   const std::lock_guard lock(mutex_);
@@ -113,7 +113,7 @@ void Translation::finish() {
   std::unique_lock lock(mutex_);
   if (state_ == State::NotStarted) {
     state_ = State::Working;
-    worker_ = std::thread([this] { work(std::max(1u, std::thread::hardware_concurrency())); });
+    worker_ = std::thread([this] { work(os::usable_processors()); });
   }
   lock.unlock();
   while (state_ == State::Working) state_.wait(State::Working);

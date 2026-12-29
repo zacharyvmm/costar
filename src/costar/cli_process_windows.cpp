@@ -273,6 +273,7 @@ WorkResult ProcessPool::Child::finish() {
   GetExitCodeProcess(process.get(), &status);
   if (overdue) {
     result.ended = "hung, and was killed";
+    result.killed = true;
   } else if (std::optional<std::string> crash = crashed_with(status)) {
     result.ended = std::move(crash);
   } else if (status != 0) {
