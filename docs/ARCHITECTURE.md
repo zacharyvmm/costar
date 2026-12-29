@@ -3798,7 +3798,11 @@ What §16 says about board files, mistakes, time and the outside holds here too.
   and its tails. Whitening, the CRC, address and device address matching, the bit
   counter, RSSI, energy detection and clear channel assessment are what the
   registers ask for. What isn't there stops the machine: direction finding and
-  the 802.15.4 header match.
+  the 802.15.4 header match. To test a driver's turnaround timing, a board can
+  set `rxidle_tx_ramp_ns` under `[peripheral.radio]`. This sets the delay from
+  TXEN to TXREADY only in IEEE 802.15.4 mode with fast ramp-up when the receiver
+  is already in RXIDLE. It defaults to 40,100 ns. Starting from DISABLED and
+  the interframe spacing set by TIFS are unchanged.
 
 | Part | Device |
 |---|---|

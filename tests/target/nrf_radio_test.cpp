@@ -480,6 +480,41 @@ TEST_CASE("nrf radio: without its crystal it warns, and with a mode it lacks it 
   CHECK(board.unsupported("radio: MODE = 9"));
 }
 
+TEST_CASE("nrf radio: a board can time fast IEEE 802.15.4 turnaround from RXIDLE") {
+  const auto ramp = [](int64_t ns) {
+    return [ns](BoardSpec& b) { part_of(b, "radio").params["rxidle_tx_ramp_ns"] = ns; };
+  };
+  CHECK_THROWS_AS(NrfBoard{ramp(0)}, std::invalid_argument);
+  CHECK_THROWS_AS(NrfBoard{ramp(-1)}, std::invalid_argument);
+  CHECK_THROWS_AS(NrfBoard{ramp(1LL << 32)}, std::invalid_argument);
+
+  NrfBoard::Change change = ramp(32'000);
+  Time delay = 32'000;
+  bool receive = true, fast = true;
+  uint32_t mode = kIeee802154;
+  SUBCASE("configured") {}
+  SUBCASE("default") { change = {}; delay = 40'100; }
+  SUBCASE("from DISABLED") { receive = false; delay = 40'100; }
+  SUBCASE("BLE") { mode = kBle1M; delay = 40'100; }
+  SUBCASE("normal ramp") { fast = false; delay = 130'000; }
+  NrfBoard board(change);
+  board.task("clock.TASKS_HFCLKSTART");
+  board.run_us(400);
+  board.write("radio.MODE", mode);
+  board.write("radio.MODECNF0", fast ? 0x201 : 0x200);
+  if (receive) {
+    board.task("radio.TASKS_RXEN");
+    board.run_ns(fast ? 40'100 : 130'000);
+    REQUIRE(board.read("radio.STATE") == 2);
+  }
+  board.task("radio.TASKS_TXEN");
+  CHECK(board.system().next_event() == board.now() + delay);
+  board.run_ns(delay - 100);
+  CHECK_FALSE(board.happened("radio.EVENTS_TXREADY"));
+  board.run_ns(100);
+  CHECK(board.happened("radio.EVENTS_TXREADY"));
+}
+
 TEST_CASE("nrf radio: the pattern of a MAC header can be set, but not waited for") {
   NrfBoard board;
   board.task("clock.TASKS_HFCLKSTART");
