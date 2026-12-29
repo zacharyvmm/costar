@@ -4038,6 +4038,9 @@ it does with the part of a count that has passed.
 counter has counted and the ADC is ready in the moment that firmware asks for it. On the
 chip that takes from a few cycles (a clock's glitch-free switch) to some 100 us (a PLL).
 Firmware that waits for the flag works in both; one that forgets to works only here.
+With clock resuscitation enabled, a stopped or too slow `clk_sys` switches to
+`clk_ref` and raises the resus interrupt if unmasked. The model checks the rates
+when they change and switches immediately, without waiting out `TIMEOUT`.
 The crystal takes its `STARTUP` time, and SIO's divider is busy for its 8 cycles, but its
 result can be read at once.
 
