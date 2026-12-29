@@ -326,11 +326,68 @@ TEST_CASE("usb otg: bulk endpoints toggle, fill the FIFO, and stall") {
   CHECK(board.warnings() == 0);
 }
 
+TEST_CASE("usb otg: the controllers of the STM32F7 and H7") {
+  struct Controller {
+    const char* board;
+    uint32_t base;
+    unsigned irq, endpoints;
+    uint32_t cid, release, hwcfg2, phy;
+  };
+  for (const Controller& c : {Controller{"nucleo_f746zg", 0x5000'0000, 67, 6, 0x2000, 0x4F54'320A, 0x229E'D520, 1u << 6},
+                              Controller{"nucleo_f767zi", 0x5000'0000, 67, 6, 0x2000, 0x4F54'320A, 0x229E'D520, 1u << 6},
+                              Controller{"nucleo_h743zi", 0x4008'0000, 101, 9, 0x2300, 0x4F54'330A, 0x229F'E190, 0}}) {
+    CAPTURE(std::string(c.board));
+    {
+      TestBoard fresh(c.board);
+      fresh.clock({"usb_otg_fs"});
+      CHECK(fresh.address("usb_otg_fs.GOTGCTL") == c.base);
+      CHECK(fresh.read("usb_otg_fs.GUSBCFG") == (0x1400 | c.phy));
+      CHECK(fresh.read("usb_otg_fs.CID") == c.cid);
+      CHECK(fresh.read("usb_otg_fs.GSNPSID") == c.release);
+      CHECK(fresh.read("usb_otg_fs.GHWCFG2") == c.hwcfg2);
+    }
+    Stm32Usb board(c.board);
+    CHECK(board.said().empty());  // no VBUS
+    CHECK_FALSE(board.tell(packet(usb::Bus::Power)).empty());
+    board.write("usb_otg_fs.GCCFG", 1u << 16);  // without VBDEN it doesn't look at VBUS
+    CHECK(board.said() == Said{packet(usb::Bus::Detached)});
+    board.write("usb_otg_fs.GOTGCTL", 1u << 6 | 1u << 7);  // BVALOEN and BVALOVAL
+    CHECK(board.said() == Said{packet(usb::Bus::Attached)});
+    board.connect();
+    CHECK(board.irq(c.irq));
+    CHECK(board.tell(packet(Pid::Setup, {0, 0}, kGetDevice)) == kAck);
+
+    // The last endpoint, by its own FIFO.
+    const unsigned last = c.endpoints - 1;
+    const auto number = static_cast<uint8_t>(last);
+    const std::string n = std::to_string(last);
+    board.write("usb_otg_fs.DIEPTXF" + n, 16u << 16 | 256);
+    board.write("usb_otg_fs.DIEPTSIZ" + n, 1u << 19 | 3);
+    board.write("usb_otg_fs.DIEPCTL" + n, 1u << 15 | 2u << 18 | 64 | last << 22 | 1u << 28 | 1u << 31 | 1u << 26);
+    CHECK(board.read("usb_otg_fs.DTXFSTS" + n) == 16);
+    board.write(c.base + 0x1000 * (last + 1), 0x0003'0201);
+    board.said();
+    CHECK(board.tell(packet(Pid::In, {0, number})) ==
+          Said{packet(Pid::Data0, {static_cast<uint8_t>(0x80 | last)}, std::vector<uint8_t>{1, 2, 3})});
+    CHECK_FALSE(board.has("usb_otg_fs.DTXFSTS" + std::to_string(c.endpoints)));
+    CHECK(board.warnings() == 0);
+
+    board.stop_clock("usb_otg_fs");
+    CHECK(board.said() == Said{packet(usb::Bus::Detached)});
+  }
+}
+
 TEST_CASE("usb otg: what it can't do stops the machine") {
   SUBCASE("DMA") {
     Stm32Usb board;
     board.set("usb_otg_fs.GAHBCFG", 1u << 5);
     CHECK(board.unsupported("its own DMA"));
+  }
+  SUBCASE("high speed, which the H7 has after a reset") {
+    Stm32Usb board("nucleo_h743zi");
+    board.write("usb_otg_fs.GUSBCFG", 0x1400);
+    board.tell(packet(usb::Bus::Power));
+    CHECK(board.unsupported("high speed with an external PHY"));
   }
   SUBCASE("host mode") {
     Stm32Usb board;

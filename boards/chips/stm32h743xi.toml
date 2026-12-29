@@ -819,10 +819,21 @@ type = "stm32-not-modelled"
 base = 0x40040000
 size = 0x40000
 
+# The second controller for high speed, but its pins only go to the full-speed PHY
 [peripheral.usb_otg_fs]
-type = "stm32-not-modelled"
+type = "stm32-otg"
 base = 0x40080000
 size = 0x40000
+irqs = [101]
+clock = "ahb1:27"
+endpoints = 9
+fifo_words = 1024
+guid = 0x2300
+high_speed = true
+release = 0x4F54330A
+hwcfg2 = 0x229FE190
+hwcfg3 = 0x03B8D2E8
+hwcfg4 = 0xE3F00030
 
 [peripheral.dcmi]
 type = "stm32-not-modelled"

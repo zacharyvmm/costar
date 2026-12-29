@@ -641,9 +641,17 @@ base = 0x40040000
 size = 0x40000
 
 [peripheral.usb_otg_fs]
-type = "stm32-not-modelled"
+type = "stm32-otg"
 base = 0x50000000
 size = 0x40000
+irqs = [67]
+clock = "ahb2:7"
+endpoints = 6
+guid = 0x2000
+release = 0x4F54320A
+hwcfg2 = 0x229ED520
+hwcfg3 = 0x0200D1E8
+hwcfg4 = 0x17F08030
 
 [peripheral.dcmi]
 type = "stm32-not-modelled"
