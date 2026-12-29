@@ -187,6 +187,51 @@ TEST_CASE("stm32 spi: a master that becomes a slave during a data frame drops it
   CHECK((board.read("spi1.SR") & 0x81) == 0);
 }
 
+TEST_CASE("stm32 spi: a slave answers as the last data frame begins, and has what came in as each ends") {
+  TestBoard board;
+  board.clock({"spi1"});
+  board.write("spi1.CR1", 1u << 9 | 1u << 6);  // SSM, SPE
+  const auto received = [&] { return (board.read("spi1.SR") & 1) != 0; };
+  board.write("spi1.DR", 0xA1);
+  const Time start = board.now();
+  board.receive("spi1", {0, 1, 0, 0, 1, 0, 1, 0x11});
+  REQUIRE(board.sent("spi1").size() == 1);
+  CHECK(board.sent("spi1")[0].at == start);
+  CHECK(board.sent("spi1")[0].frame == Frame{0, 1, COSTAR_SPI_OK, 0xA1});
+  CHECK((board.read("spi1.SR") & 2) != 0);  // TXE: room for the next one's
+  board.write("spi1.DR", 0xA2);
+  board.run_ns(7'900);  // slave_hz: 1 MHz
+  CHECK_FALSE(received());
+  board.run_ns(200);
+  CHECK(received());
+  CHECK(board.read("spi1.DR") == 0x11);
+
+  board.receive("spi1", {0, 2, 0, 0, 2, 0, 2, 0x12, 0x13});
+  CHECK(board.sent("spi1").size() == 1);
+  board.write("spi1.DR", 0xA3);
+  board.run_ns(8'100);
+  REQUIRE(board.sent("spi1").size() == 2);
+  CHECK(board.sent("spi1")[1].at >= start + 16'000);
+  CHECK(board.sent("spi1")[1].frame == Frame{0, 2, COSTAR_SPI_OK, 0xA2, 0xA3});
+  CHECK(board.read("spi1.DR") == 0x12);
+
+  // A faster master: the next data frame shows that the last one has ended.
+  board.write("spi1.DR", 0xA4);
+  board.receive("spi1", {0, 3, 0, 0, 1, 0, 1, 0x14});
+  CHECK(board.sent("spi1").back().frame.back() == 0xA4);
+  CHECK(received());
+  CHECK(board.read("spi1.DR") == 0x13);
+
+  // Turned off, it leaves the line to whatever pulls it up.
+  board.run_us(10);
+  board.receive("spi1", {0, 4, 0, 0, 3, 0, 3, 1, 2, 3});
+  const size_t before = board.sent("spi1").size();
+  board.write("spi1.CR1", 1u << 9);
+  REQUIRE(board.sent("spi1").size() == before + 1);
+  CHECK(board.sent("spi1").back().frame.size() == 6);
+  CHECK(board.sent("spi1").back().frame.back() == 0xFF);
+}
+
 TEST_CASE("stm32 spi: with nothing connected, MISO reads 1s") {
   TestBoard board;
   board.clock({"spi1"});
@@ -344,6 +389,37 @@ TEST_CASE("stm32 i2c: as a slave it is written to and read from") {
   board.run_ms(1);
   REQUIRE(board.sent("i2c1").size() == 1);
   CHECK(board.sent("i2c1")[0].frame == Frame{0x00, 0x30, 7, COSTAR_I2C_ACK, 0x99, 0x88});
+}
+
+TEST_CASE("stm32 i2c: a slave that is turned off, or that the master gives up on, lets go of the bus") {
+  constexpr uint8_t kReads = COSTAR_I2C_MSG_READ, kHolds = COSTAR_I2C_MSG_HOLD;
+  for (const bool given_up : {false, true}) {
+    for (const bool reads : {true, false}) {
+      CAPTURE(given_up);
+      CAPTURE(reads);
+      TestBoard board;
+      start_i2c(board);
+      board.write("i2c1.OAR1", 1u << 14 | 0x30 << 1);
+      board.set("i2c1.CR1", 1u << 10);
+      // It holds the clock until firmware has seen the address.
+      board.receive("i2c1", reads ? Frame{0, 0x30, 1, kHolds | kReads, 0, 2} : Frame{0, 0x30, 1, kHolds, 0, 2, 0x11, 0x11});
+      board.run_ms(1);
+      CHECK(board.sent("i2c1").empty());
+      if (given_up) {
+        board.receive("i2c1", {0, 0x30, 2, COSTAR_I2C_MSG_STOP, 0, 0});
+        CHECK(board.sent("i2c1").empty());
+        CHECK((board.read("i2c1.SR2") & 2) == 0);  // BUSY
+        board.receive("i2c1", {0, 0x30, 3, static_cast<uint8_t>(COSTAR_I2C_MSG_STOP), 0, 1, 5});
+        CHECK((board.read("i2c1.SR1") & 2) != 0);  // ADDR: it listens again
+        CHECK(board.sent("i2c1").empty());
+      } else {
+        board.write("i2c1.CR1", 0);
+        REQUIRE(board.sent("i2c1").size() == 1);
+        CHECK(board.sent("i2c1")[0].frame == (reads ? Frame{0, 0x30, 1, COSTAR_I2C_ACK, 0xFF, 0xFF}
+                                                    : Frame{0, 0x30, 1, COSTAR_I2C_NACK_DATA}));
+      }
+    }
+  }
 }
 
 // ── bxCAN (ch. 32) ────────────────────────────────────────────────────

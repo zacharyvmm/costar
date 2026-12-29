@@ -61,7 +61,7 @@ struct Hook {
 
 // The hooks of one machine, over all its Systems.  In what order they act:
 // docs/ARCHITECTURE.md, Hooks.
-class Hooks final : private StopHandler, private ExceptionObserver {
+class Hooks final : private StopHandler {
  public:
   using Trace = std::function<void(Time at, std::string_view label, uint32_t value, std::string text)>;
   Hooks(const Firmware& firmware, const BoardSpec& board, Trace trace);
@@ -69,8 +69,8 @@ class Hooks final : private StopHandler, private ExceptionObserver {
 
   // Throws std::invalid_argument if the hook's names mean nothing in this firmware.
   void check(const Hook& hook) const { compile(hook); }
-  // The same, if it sets registers that `core` doesn't have.  Only a System has one.
-  static void check_registers(const Hook& hook, const Core& core);
+  // The same, if it sets registers that no core of `system` has.
+  static void check_registers(const Hook& hook, const System& system);
   // What a Trace adds or removes changes nothing for the event that it is told
   // about: all hooks there were have that first.  What it does itself to the
   // machine is no event.
@@ -104,15 +104,24 @@ class Hooks final : private StopHandler, private ExceptionObserver {
   struct Active {
     std::shared_ptr<const Compiled> compiled;
     uint64_t seen = 0;
-    Repeated last = {};
+    std::vector<Repeated> last = {};  // by each core
   };
   // A call that a hook wants to know the end of.
   struct Return {
+    uint32_t core;
     uint32_t address, stack;  // it returns there, with this stack pointer
     uint32_t function;
     uint64_t hook;
     uint64_t called_at;
     bool counted;
+  };
+  // Tells of a core's interrupts, and of its reset, before which it won't finish anything.
+  struct CoreObserver final : ExceptionObserver {
+    CoreObserver(Hooks& all, size_t core) : all(all), core(core) {}
+    void entered(uint32_t number, uint32_t handler) override { all.entered(core, number, handler); }
+    void held() override { all.places_[core] = {}; }
+    Hooks& all;
+    const size_t core;
   };
   class Watched;           // a peripheral whose accesses are logged
   class WatchedElsewhere;  // and what no model has
@@ -128,11 +137,11 @@ class Hooks final : private StopHandler, private ExceptionObserver {
     std::shared_ptr<const Compiled> added;  // or, if there is none:
     std::string removed;                    // hooks with this name
   };
-  // Where the program is, and which hooks have been told that: a debugger can
-  // stop there before the others, a snapshot be taken, and hooks be added that
-  // have this place too.
+  // Where a core is, and which hooks have been told that: a debugger can stop there
+  // before the others, a snapshot be taken, hooks be added that have this place too,
+  // and the core come again after it had to wait for another one.
   struct Place {
-    uint64_t cycle = UINT64_MAX;
+    uint64_t cycle = UINT64_MAX;  // System::executed()
     uint32_t pc = 0;
     uint64_t next = 0;  // hooks from this one on haven't; 0: nor have those that wait for a return to there
   };
@@ -141,7 +150,7 @@ class Hooks final : private StopHandler, private ExceptionObserver {
     Moved,   // one led the program elsewhere
     Before,  // the next one changes the machine, and a debugger wants to see this place first
   };
-  struct Dispatch;  // while there is one, hooks are told about something
+  struct Dispatch;  // while there is one, hooks are told about something that a core did
   // Hooks that lead to each other's places with nothing executed do so for ever once
   // all is as it was before.  Where they were is remembered at ever longer distances,
   // so a circle is found however long the way into it is.
@@ -166,23 +175,31 @@ class Hooks final : private StopHandler, private ExceptionObserver {
   void watch_peripherals(bool on);
   bool wants_accesses() const;
   void erase_return(size_t index);
-  // The core stands where it was when hooks were last told about a place.
-  bool stands_there() const { return place_.cycle == system_->cycles() && place_.pc == system_->core().pc(); }
-  // The core stands at a place, maybe one that it stood at before.
-  void arrive();
-  // Tells what is left to tell here and wherever hooks lead from here.  Whether the
-  // core goes on then.  `seen`: a debugger has stopped here already.
-  bool tell_places(bool seen);
+  // That core stands where it was when hooks were last told about its place.
+  bool stands_there(size_t core) const {
+    return places_[core].cycle == system_->executed(core) && places_[core].pc == system_->core(core).pc();
+  }
+  // And some have not been told yet.
+  bool has_more_to_tell(size_t core) const {
+    const uint64_t next = places_[core].next;
+    return stands_there(core) && (next == 0 || active_.lower_bound(next) != active_.end());
+  }
+  // That core stands at a place, maybe one that it stood at before.
+  void arrive(size_t core);
+  // Tells what is left to tell where that core is, and wherever hooks lead it from
+  // there.  Whether it goes on then.  `seen`: a debugger has stopped it here already.
+  bool tell_places(size_t core, bool seen);
   Told tell_place(bool seen);
   // All that decides what hooks do as long as nothing is executed.
   std::vector<uint64_t> standing() const;
 
-  bool goes_on() override;
-  bool resumes() override;
+  bool goes_on(size_t core) override;
+  bool resumes(size_t core) override;
   void stands() override;
-  void entered(uint32_t number, uint32_t handler) override;
+  void entered(size_t core, uint32_t number, uint32_t handler);
   void accessed(const Peripheral* peripheral, uint32_t address, uint32_t offset, bool write, uint32_t value);
 
+  // What follows is about core core_, at at_.
   void at_watch(std::span<const Core::Touch> accesses);
   // Whether the call returned what its hook waits for.
   bool wanted(const Return& call) const;
@@ -201,7 +218,8 @@ class Hooks final : private StopHandler, private ExceptionObserver {
   std::string where(uint32_t pc) const;
   void set_registers(const Hook& hook);
 
-  uint32_t reg(size_t index) const { return static_cast<uint32_t>(system_->core().read_register(index)); }
+  uint32_t reg(size_t index) const { return static_cast<uint32_t>(core().read_register(index)); }
+  Core& core() const { return system_->core(core_); }
 
   const Firmware& firmware_;
   const BoardSpec& board_;
@@ -216,8 +234,12 @@ class Hooks final : private StopHandler, private ExceptionObserver {
   std::map<Watch, uint32_t> watches_;
   bool dispatching_ = false;
   std::vector<Change> changes_;  // for when all have been told
-  Place place_;                  // the last one
-  Circle circle_;                // on the way there, in the same cycle
+  // Of each core: the last one that hooks were told about, and how it came there.
+  std::vector<Place> places_;
+  std::vector<Circle> circles_;
+  size_t core_ = 0;
+  Time at_ = 0;
+  std::vector<std::unique_ptr<CoreObserver>> observers_;
   bool watching_ = false;  // the two below are in place
   std::vector<std::unique_ptr<Watched>> watched_;
   std::unique_ptr<WatchedElsewhere> elsewhere_;

@@ -14,8 +14,11 @@
 // with a constant `insn` and `pc` only the operation itself is left.  `Env` is
 // what surrounds the instructions (memory, traps, CSRs):
 //
-//   template <class T> Next load(uint32_t address, uint32_t& value);  // T: uint8_t, uint16_t, uint32_t
-//   template <class T> Next store(uint32_t address, uint32_t value);
+//   // T: uint8_t, uint16_t, uint32_t.  `more`: how many words the instruction accesses after
+//   // this one, or before it if that is negative.  With several cores an instruction may have
+//   // to wait for another, and is executed again: so it is told before the first access.
+//   template <class T> Next load(uint32_t address, uint32_t& value, int more = 0);
+//   template <class T> Next store(uint32_t address, uint32_t value, int more = 0);
 //   // Replace the word at `address` by update(old), if update gives one.
 //   template <class F> Next atomic(uint32_t address, uint32_t& old, F update);
 //   Next raise(Cause cause, uint32_t value);
@@ -244,17 +247,21 @@ COSTAR_RISCV_DEFINE(LrW) {
   const uint32_t address = s.x[i.rs1];
   if (address % 4 != 0) return env.raise(Cause::LoadMisaligned, address);
   const Next next = load<int32_t>(s, i, env);
-  if (next != Next::Trap) s.reservation = address;
+  if (next == Next::Trap) return next;
+  s.reservation = address;
+  env.reserved(address);
   return next;
 }
 COSTAR_RISCV_DEFINE(ScW) {
   const uint32_t address = s.x[i.rs1];
   if (address % 4 != 0) return env.raise(Cause::StoreMisaligned, address);
-  const bool reserved = s.reservation == address;
+  if (s.reservation == address && !env.claim_reservation()) return Next::Trap;  // it is executed again
+  const bool reserved = s.reservation == address && !env.reservation_lost();
   s.reservation = State::kNoReservation;
   if (!reserved) return set(s, i, 1);
   const Next next = store<uint32_t>(s, i, env);
   if (next != Next::Trap) s.x[i.rd] = 0;
+  if (next == Next::Trap && env.held()) s.reservation = address;  // it is executed again
   return next;
 }
 
@@ -389,7 +396,7 @@ COSTAR_RISCV_DEFINE(Fld) {
   if (float_off(s)) return env.illegal(i);
   const uint32_t address = s.x[i.rs1] + static_cast<uint32_t>(i.imm);
   uint32_t low, high;
-  const Next first = env.template load<uint32_t>(address, low);
+  const Next first = env.template load<uint32_t>(address, low, 1);
   if (first == Next::Trap) return first;
   const Next second = env.template load<uint32_t>(address + 4, high);
   if (second == Next::Trap) return second;
@@ -399,7 +406,7 @@ COSTAR_RISCV_DEFINE(Fld) {
 COSTAR_RISCV_DEFINE(Fsd) {
   if (float_off(s)) return env.illegal(i);
   const uint32_t address = s.x[i.rs1] + static_cast<uint32_t>(i.imm);
-  const Next first = env.template store<uint32_t>(address, static_cast<uint32_t>(s.f[i.rs2]));
+  const Next first = env.template store<uint32_t>(address, static_cast<uint32_t>(s.f[i.rs2]), 1);
   if (first == Next::Trap) return first;
   const Next second = env.template store<uint32_t>(address + 4, static_cast<uint32_t>(s.f[i.rs2] >> 32));
   return second == Next::Trap || first != Next::Leave ? second : first;
@@ -540,7 +547,7 @@ COSTAR_RISCV_DEFINE(CmPush) {
   uint32_t address = s.x[kSp];
   for (unsigned index = i.rs2; index-- > 0;) {
     address -= 4;
-    const Next next = env.template store<uint32_t>(address, s.x[stacked_register(index)]);
+    const Next next = env.template store<uint32_t>(address, s.x[stacked_register(index)], -static_cast<int>(index));
     if (next == Next::Trap) return next;
     leave |= next == Next::Leave;
   }
@@ -555,7 +562,7 @@ COSTAR_RISCV_DEFINE(CmPop) {
   for (unsigned index = i.rs2; index-- > 0;) {
     address -= 4;
     uint32_t value;
-    const Next next = env.template load<uint32_t>(address, value);
+    const Next next = env.template load<uint32_t>(address, value, -static_cast<int>(index));
     if (next == Next::Trap) return next;
     s.x[stacked_register(index)] = value;
     leave |= next == Next::Leave;

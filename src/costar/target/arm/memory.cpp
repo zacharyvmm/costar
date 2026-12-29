@@ -203,6 +203,7 @@ CortexM::Raised CortexM::access(Access kind, bool write, uint32_t address, unsig
     return {};
   }
 
+  if (bus_.held() != Bus::Held::No) return {.number = kHeld};
   if (!write) value = 0;
   bool negative = negative_priority_requested(secure);
   if (kind == Access::Normal) {
@@ -228,6 +229,7 @@ bool CortexM::bus_access(bool write, uint32_t address, unsigned size, uint32_t& 
   const uint32_t offset = address & 0x01FF'FFFF;
   const uint32_t target = ((address & 0xF000'0000) + (offset >> 5)) & ~(size - 1);
   const uint32_t bit = (offset >> 2) & (8 * size - 1);
+  if (write && !bus_.claim(target, size, true)) return false;  // before the read
   uint32_t bits = 0;
   if (!bus_.read(target, size, bits)) return false;
   if (!watchpoints_.empty()) check_watchpoints(target, size, write);
@@ -239,11 +241,18 @@ bool CortexM::bus_access(bool write, uint32_t address, unsigned size, uint32_t& 
   return bus_.write(target, size, bits);
 }
 
+// Whether an instruction may make all of its accesses there, or has to be held.
+bool CortexM::claim(uint32_t address, uint32_t size, bool write) {
+  return is_system_address(address) || bus_.claim(address, size, write);
+}
+
 // ── Loads and stores ──────────────────────────────────────────────────
 
 // MemU, MemA and their unprivileged forms.
 bool CortexM::data_access(bool write, uint32_t address, unsigned size, unsigned flags, uint32_t& value) {
   const bool is_privileged = privileged() && (flags & Insn::kUnprivileged) == 0;
+  const uint32_t following = flags >> 8;
+  if (following != 0 && !claim(address, size + 4 * following, write)) return hold();
   if ((address & (size - 1)) == 0) {
     const Raised raised = access(Access::Normal, write, address, size, is_privileged, secure_, value);
     if (raised) return raise(raised);
@@ -257,6 +266,7 @@ bool CortexM::data_access(bool write, uint32_t address, unsigned size, unsigned 
     const Permission permission = protect(address, write, false, is_privileged, secure_, mpu_bypassed(secure_));
     if (permission.allowed && permission.device) return raise_usage_fault(ufsr::kUnaligned);
   }
+  if (!claim(address, size, write)) return hold();
   uint32_t loaded = 0;
   for (unsigned n = 0; n < size; ++n) {
     uint32_t byte = value >> (8 * n) & 0xFF;
@@ -303,17 +313,20 @@ void CortexM::remember(bool write, uint32_t address, bool is_privileged) {
 
 // ── Exclusive accesses ────────────────────────────────────────────────
 
-// The monitor of a single-core chip doesn't look at addresses: a store
-// succeeds if there was a load, and neither CLREX nor an exception since.
+// The monitor of this core alone doesn't look at addresses: a store succeeds if
+// there was a load, and neither CLREX nor an exception since.  What other cores
+// store there is the Bus's to watch.
 bool CortexM::load_exclusive(uint32_t address, unsigned size, uint32_t& value) {
   if (!load_slow(address, size, Insn::kAligned, value)) return false;
   exclusive_ = 1;
+  bus_.reserve(address, size);
   return true;
 }
 
 bool CortexM::store_exclusive(uint32_t address, unsigned size, uint32_t value, uint32_t& failed) {
   if ((address & (size - 1)) != 0) return raise_usage_fault(ufsr::kUnaligned);
-  failed = exclusive_ == 0;
+  if (exclusive_ != 0 && !bus_.claim_reservation()) return hold();
+  failed = exclusive_ == 0 || bus_.reservation_lost();
   if (failed != 0) return true;
   if (!store_slow(address, size, Insn::kAligned, value)) return false;
   exclusive_ = 0;

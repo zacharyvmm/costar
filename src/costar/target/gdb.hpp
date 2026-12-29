@@ -21,6 +21,9 @@ namespace costar::target {
 // watchpoints, stepping and continuing, backwards too if the target can, and
 // `monitor` commands for virtual time (`monitor help`).
 //
+// Each core of the chip is a thread, numbered from 1 in board order.  They stop
+// together, and while one steps the others go on.
+//
 // Virtual time stands still while the system is stopped, and where a stop or
 // a step ends doesn't depend on the debugger: only Ctrl-C lands anywhere.
 //
@@ -69,15 +72,21 @@ class GdbSession {
   std::string write_memory(std::string_view arguments, bool binary);
   std::string change_breakpoint(char type, std::string_view arguments, bool on);
   std::string description() const;  // target.xml
+  std::string threads() const;
+  std::optional<size_t> thread_named(std::string_view thread) const;
+  std::string select(char what, std::string_view thread);
   std::string monitor(const std::string& command);
 
   Why run_on();
   Why step();
+  Why step_back();
   Why step_range(uint32_t begin, uint32_t end);
   Why after(System::Stop stop);
   bool interrupted();
   std::string stop_reply();
   void remove_breakpoints();
+
+  Core& core() const { return target_.system().core(thread_); }
 
   DebugTarget& target_;
   Line& line_;
@@ -86,6 +95,8 @@ class GdbSession {
   bool acknowledges_ = true;
   bool names_breakpoints_ = false;  // GDB knows the swbreak and hwbreak stop reasons
   Why stopped_ = Why::Attached;
+  size_t thread_ = 0;  // the core that the debugger looks at, or that stopped
+  std::optional<size_t> steps_;  // the one that it wants to step, if it said so
   bool failure_shown_ = false;
   std::set<uint32_t> software_, hardware_;
   std::set<Watchpoint> watchpoints_;

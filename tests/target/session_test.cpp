@@ -416,6 +416,18 @@ TEST_CASE("a saved state goes on only with what its run depends on") {
   other = s;
   other.machines[1].target->board.unmodelled = target::Unmodelled::Warn;
   refused(other, "machine 'counter' has another board");
+  // Of a chip with several cores.
+  const auto changes = [&](const std::function<void(target::BoardSpec&)>& change) {
+    other = s;
+    change(other.machines[1].target->board);
+    refused(other, "machine 'counter' has another board");
+  };
+  changes([](target::BoardSpec& board) { board.other_cores.push_back(board.core); });
+  changes([](target::BoardSpec& board) { board.quantum = 7; });
+  changes([](target::BoardSpec& board) { board.core.name = "main"; });
+  changes([](target::BoardSpec& board) { board.memories.at(0).cores = {0}; });
+  changes([](target::BoardSpec& board) { board.peripherals.at(0).cores = {0}; });
+  changes([](target::BoardSpec& board) { board.peripherals.at(0).irq_cores = {0}; });
   other = s;
   other.machines[0].target->hooks[0].name = "said";
   refused(other, "machine 'ticker' has other hooks");

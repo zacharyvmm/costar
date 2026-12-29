@@ -22,6 +22,9 @@ namespace costar::target {
 //   irq_lines = 82
 //   fpu = true                          # what else the core type takes
 //
+//   [core.m4]                           # instead of [core]: each of several cores
+//   held_in_reset = true                # until the chip lets it start
+//
 //   [memory.sram]
 //   base = 0x20000000
 //   size = 0x20000
@@ -40,6 +43,10 @@ namespace costar::target {
 //   irqs = [38]
 //   clock = "apb1:17"                   # what else the peripheral type takes
 //
+// With several cores, `cores = ["m4"]` says which of them see a memory, an alias
+// or a peripheral, and `irq_cores` which get a peripheral's interrupts, if not
+// all.  `quantum_ns = 1000`, before the first table, is how far one core may run
+// ahead of the others (System).
 //   [peripheral.sensor_hub]            # no model: registers that only answer (stub.hpp)
 //   type = "stub"
 //   base = 0x40020000

@@ -200,22 +200,33 @@ struct Terminal : Outside {
 };
 
 // What --coverage and --trace write.
-struct Records final : InstructionObserver {
+struct Records {
   Records(const Options& options, System& system) : options(options), system(system) {
     if (options.coverage.empty() && options.trace.empty()) return;
     lines = load_line_table(options.file);
     if (!options.trace.empty()) {
       trace_file.open(options.trace, std::ios::binary);
-      trace.emplace(trace_file, system, lines);
     }
-    if (!system.core().observe(this)) throw std::runtime_error("this core can't be observed");
+    system.keep_together(true);
+    for (size_t number = 0; number < system.cores(); ++number) {
+      OfCore& core = *cores.emplace_back(std::make_unique<OfCore>(*this));
+      if (!options.trace.empty()) core.trace.emplace(trace_file, system, lines, number);
+      if (!system.core(number).observe(&core)) throw std::runtime_error("this core can't be observed");
+    }
   }
-  void executed(uint32_t pc, uint32_t next) override {
-    if (!options.coverage.empty()) coverage.executed(pc, next);
-    if (trace) trace->executed(pc, next);
-  }
+  struct OfCore final : InstructionObserver {
+    explicit OfCore(Records& all) : all(all) {}
+    void executed(uint32_t pc, uint32_t next) override {
+      if (!all.options.coverage.empty()) all.coverage.executed(pc, next);
+      if (trace) trace->executed(pc, next);
+    }
+    Records& all;
+    std::optional<ExecutionTrace> trace;
+  };
   void write() {
-    if (trace) trace->finish();
+    for (const auto& core : cores) {
+      if (core->trace) core->trace->finish();
+    }
     if (options.coverage.empty()) return;
     std::ofstream out(options.coverage, std::ios::binary);
     coverage.write_lcov(out, system.firmware(), lines);
@@ -226,7 +237,7 @@ struct Records final : InstructionObserver {
   LineTable lines;
   Coverage coverage;
   std::ofstream trace_file;
-  std::optional<ExecutionTrace> trace;
+  std::vector<std::unique_ptr<OfCore>> cores;
 };
 
 uint32_t word(const System& system, Bus& bus, const char* symbol) {
@@ -288,7 +299,7 @@ int run(const Options& options) {
   std::fflush(stdout);
   records.write();
   if (options.speed) {
-    const double millions = static_cast<double>(system.core().cycles()) / 1e6;
+    const double millions = static_cast<double>(system.cycles()) / 1e6;
     std::fprintf(stderr, "%.1f M cycles, %.6f s virtual, %.4f s real, %.1f MIPS\n", millions,
                  static_cast<double>(system.now()) / 1e9, took.count(), millions / took.count());
   }

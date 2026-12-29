@@ -10,8 +10,9 @@
 // An answer must arrive before the data frame ends on the bus: a wire to a SPI
 // part needs no latency.  Without one, MISO reads 1s.
 //
-// As a slave, the peripheral answers requests that arrive: each byte takes
-// slave_hz bit times, and it answers for any chip select.
+// As a slave, the peripheral answers when it has what it sends (costar_spi.h),
+// for any chip select.  Its own data frames end at slave_hz, or when the master
+// begins the next one.
 //
 // Board: `irqs` = the interrupt.  Parameters:
 //   cs         "gpioe.3 gpioa.4": the chip select pins; "nss" for the NSS
@@ -25,6 +26,7 @@
 #include <optional>
 
 #include "costar_spi.h"
+#include "costar/target/spi_wire.hpp"
 #include "costar/target/stm32/dma.hpp"
 #include "costar/target/stm32/gpio.hpp"
 #include "costar/target/stm32/types.hpp"
@@ -72,7 +74,7 @@ class Spi final : public Model, public PinListener {
     selected_ = tied_;
   }
 
-  std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Channel}}; }
+  std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Channel, .quantum = kSpiQuantum}}; }
 
   void receive(std::string_view, Frame frame) override {
     if (!master()) return serve_master(std::move(frame));
@@ -114,7 +116,7 @@ class Spi final : public Model, public PinListener {
     done_at_ = left_ = kNever;
     received_ = holding_ = shift_ = 0;
     miso_ = 0xFFFF;
-    request_.clear();
+    if (!request_.empty()) answer_master();
     reply_.clear();
     position_ = 0;
     status_read_ = 0;
@@ -193,6 +195,7 @@ class Spi final : public Model, public PinListener {
     if (turned_off || ((before ^ reg_(CR1)) & kMaster) != 0) {  // a frame doesn't survive a change of roles
       shifting_ = awaiting_ = false;
       done_at_ = kNever;
+      if (!request_.empty()) answer_master();  // with 1s for the rest
       schedule_next();
     }
     select_nss();
@@ -204,7 +207,6 @@ class Spi final : public Model, public PinListener {
     holding_ = data;
     reg_(SR) &= ~kEmpty;
     if (on() && master() && !shifting_ && !receive_only()) start_frame(chip_.now());
-    if (on() && !master()) schedule_slave();
   }
 
   // ── Chip selects ────────────────────────────────────────────────────
@@ -322,6 +324,11 @@ class Spi final : public Model, public PinListener {
 
   void serve_master(Frame request) {
     if (request.size() < COSTAR_SPI_REQUEST_HEADER) return;
+    // The master has begun another data frame, so the last one is over, whatever slave_hz says.
+    if (shifting_ && request_.empty()) {
+      slave_frame_done();
+      update();
+    }
     if (!on()) {
       warn_once(DR | 2, "a master's data arrives while SPI is off: lost, and the master reads 1s");
       Frame reply{request[0], request[1], COSTAR_SPI_OK};
@@ -336,39 +343,46 @@ class Spi final : public Model, public PinListener {
     request_ = std::move(request);
     request_.resize(COSTAR_SPI_REQUEST_HEADER + length, 0);
     reply_.clear();
-    position_ = 0;
-    schedule_slave();
+    position_ = COSTAR_SPI_REQUEST_HEADER;
+    next_slave_frame();
+    update();
   }
 
-  void schedule_slave() {
-    if (request_.empty() || shifting_) return;
-    shifting_ = true;
-    done_at_ = chip_.now() + ticks_to_ns(8 * data_bytes(), slave_hz_);
-    schedule_next();
+  bool slave_frame_left() const { return position_ + data_bytes() <= request_.size(); }
+
+  // What goes out leaves the data register as the data frame begins, and what comes in is
+  // there when it ends.  The master needs its answer by then, so that is sent as the last
+  // one begins.
+  void next_slave_frame() {
+    if (slave_frame_left()) {
+      const Frame out = on_wire((reg_(SR) & kEmpty) == 0 ? holding_ : 0);
+      reg_(SR) |= kEmpty;
+      reply_.insert(reply_.end(), out.begin(), out.end());
+      shift_ = from_wire(request_[position_]);
+      if (data_bytes() == 2) {
+        const uint8_t second = from_wire(request_[position_ + 1]);
+        shift_ = static_cast<uint16_t>((reg_(CR1) & kLsbFirst) != 0 ? second << 8 | shift_ : shift_ << 8 | second);
+      }
+      position_ += data_bytes();
+      shifting_ = true;
+      done_at_ = chip_.now() + ticks_to_ns(8 * data_bytes(), slave_hz_);
+      schedule_next();
+    }
+    if (!slave_frame_left()) answer_master();
   }
 
   void slave_frame_done() {
     shifting_ = false;
     done_at_ = kNever;
-    const size_t length = request_.size() - COSTAR_SPI_REQUEST_HEADER;
-    if (position_ + data_bytes() <= length) {
-      const bool loaded = (reg_(SR) & kEmpty) == 0;
-      const Frame out = on_wire(loaded ? holding_ : 0);
-      reply_.insert(reply_.end(), out.begin(), out.end());
-      reg_(SR) |= kEmpty;
-      uint16_t in = from_wire(request_[COSTAR_SPI_REQUEST_HEADER + position_]);
-      if (data_bytes() == 2) {
-        const uint8_t second = from_wire(request_[COSTAR_SPI_REQUEST_HEADER + position_ + 1]);
-        in = static_cast<uint16_t>((reg_(CR1) & kLsbFirst) != 0 ? second << 8 | in : in << 8 | second);
-      }
-      position_ += data_bytes();
-      take(in);
-    }
-    if (position_ + data_bytes() <= length) return schedule_slave();
+    take(shift_);
+    if (!request_.empty()) next_slave_frame();
+  }
+
+  void answer_master() {
     const size_t wanted = request_[5] << 8 | request_[6];
     Frame reply{request_[0], request_[1], COSTAR_SPI_OK};
-    reply_.resize(std::max(reply_.size(), wanted), 0xFF);
-    reply.insert(reply.end(), reply_.begin(), reply_.begin() + static_cast<std::ptrdiff_t>(wanted));
+    reply_.resize(wanted, 0xFF);
+    reply.insert(reply.end(), reply_.begin(), reply_.end());
     request_.clear();
     chip_.send(name(), std::move(reply));
   }

@@ -50,8 +50,8 @@ class ReversibleTarget : public DebugTarget {
   virtual System::Stop advance(Time horizon, uint64_t pause = System::kNoPause) = 0;
   // now() is followed by another future than the one that was visited.
   virtual void forget_future() = 0;
-  // Whether the core has an instruction to execute now.
-  virtual bool executes() const { return system().idle_cycles() == 0; }
+  // Whether a core has an instruction to execute now.
+  virtual bool executes() const { return system().executes(); }
 
  private:
   struct Snapshot {

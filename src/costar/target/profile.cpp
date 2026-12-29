@@ -51,50 +51,76 @@ void Timeline::slice(uint32_t machine, uint32_t track, std::string_view name, Ti
 
 namespace {
 
+// Counted from Profile::first_track_.
 constexpr uint32_t kRunningTrack = 1, kInterruptTrack = 2, kFirstThreadTrack = 3;
+constexpr uint32_t kTracksOfCore = 10'000;
 constexpr uint32_t kNoStack = UINT32_MAX;  // of a stack's first frame: nothing returns from it
+
+std::string name_of_core(const BoardSpec& board, size_t core) {
+  if (board.other_cores.empty()) return "";
+  const std::string& name = core == 0 ? board.core.name : board.other_cores.at(core - 1).name;
+  return name.empty() ? std::format("core{}", core) : name;
+}
 
 }  // namespace
 
 Profile::Profile(const Firmware& firmware, const BoardSpec& board, std::string machine, const Settings& settings, Timeline* timeline,
-                 uint32_t machine_id)
+                 uint32_t machine_id, size_t core)
     : firmware_(firmware),
       board_(board),
+      core_(core),
+      core_name_(name_of_core(board, core)),
       machine_(std::move(machine)),
       settings_(settings),
       windowed_(settings.from != 0 || settings.until != kNever),
       timeline_(timeline),
       machine_id_(machine_id),
+      first_track_(static_cast<uint32_t>(core) * kTracksOfCore),
       calls_(firmware),
       rtos_(firmware) {
   if (timeline_ == nullptr) return;
-  timeline_->name_machine(machine_id_, machine_);
-  timeline_->name_track(machine_id_, kRunningTrack, "running");
-  timeline_->name_track(machine_id_, kInterruptTrack, "interrupts");
+  if (core == 0) timeline_->name_machine(machine_id_, machine_);
+  name_track(kRunningTrack, "running");
+  name_track(kInterruptTrack, "interrupts");
+}
+
+void Profile::name_track(uint32_t track, const std::string& name) {
+  timeline_->name_track(machine_id_, first_track_ + track, core_name_.empty() ? name : core_name_ + ": " + name);
 }
 
 void Profile::attach(System& system) {
   system_ = &system;
-  last_ = run_began_ = system.now();
+  last_ = run_began_ = now();
+  start();
+  system.keep_together(true);  // a stack belongs to a time that all cores have reached
+  system.core(core_).observe(this);
+  system.observe_exceptions(*this, true, core_);
+}
+
+void Profile::start() {
   threads_.clear();
   interrupts_.clear();
   pended_.clear();
   thread_ = 0;
   // Until an RTOS runs its first thread.
-  threads_[0] = begin(root_named("startup"), kFirstThreadTrack, system.core().pc());
-  if (tracks_.empty() && timeline_ != nullptr) timeline_->name_track(machine_id_, kFirstThreadTrack, "startup");
+  threads_[0] = begin(root_named("startup"), kFirstThreadTrack, system_->core(core_).pc());
+  if (system_->in_reset(core_)) --nodes_[threads_[0].frames.back().node].calls;  // it isn't anywhere yet
+  if (tracks_.empty() && timeline_ != nullptr) name_track(kFirstThreadTrack, "startup");
   tracks_.try_emplace(0, kFirstThreadTrack);
   context_ = &threads_[0];
   function_ = nodes_[context_->frames.back().node].function;
-  check_thread_ = false;
-  system.core().observe(this);
-  system.observe_exceptions(*this, true);
+  check_thread_ = returning_ = false;
 }
 
 void Profile::detach() {
   if (system_ == nullptr) return;
   if (returning_) finish_return();
   charge();
+  if (last_ < system_->now()) {  // the clock of a core that sleeps, or is held in reset, isn't up to date
+    const Time since = std::exchange(last_, system_->now());
+    if (system_->in_reset(core_)) stood_still(since, "held in reset");
+    else if (system_->core(core_).idle_cycles() != 0) stood_still(since, "asleep");
+  }
   end_run();
   while (!interrupts_.empty()) end_interrupt();
   for (auto& [id, context] : threads_) end_context(context);
@@ -106,8 +132,8 @@ void Profile::detach() {
 
 void Profile::let_go() {
   if (system_ == nullptr) return;
-  system_->core().observe(nullptr);
-  system_->observe_exceptions(*this, false);
+  system_->core(core_).observe(nullptr);
+  system_->observe_exceptions(*this, false, core_);
   system_ = nullptr;
 }
 
@@ -148,7 +174,7 @@ uint32_t Profile::root_named(const std::string& name) {
 
 std::string Profile::thread_name(uint32_t thread) const {
   const auto module = modules_.find(thread);
-  const std::string name = module == modules_.end() ? "" : rtos_.name(*system_, module->second, thread);
+  const std::string name = module == modules_.end() ? "" : rtos_.name(*system_, module->second, thread, core_);
   return name.empty() ? std::format("thread {}", calls_.place(thread)) : name;
 }
 
@@ -161,7 +187,7 @@ Time Profile::counted(Time from, Time to) const {
 }
 
 void Profile::charge() {
-  const Time now = system_->now(), time = counted(last_, now);
+  const Time now = this->now(), time = counted(last_, now);
   Node& node = nodes_[context_->frames.back().node];
   node.self += time;
   node.instructions += instructions_ - charged_instructions_;
@@ -174,13 +200,26 @@ void Profile::charge() {
 void Profile::slept(uint64_t cycles) {
   if (returning_) finish_return();
   charge();
-  const Time began = system_->before_now(cycles), slept = counted(began, last_);
+  const Time began = system_->before_now(cycles, core_), slept = counted(began, last_);
   nodes_[context_->frames.back().node].self -= slept;
   context_->self -= slept;
   ran_ -= slept;
-  asleep_ += slept;
+  stood_still(began, "asleep");
+}
+
+void Profile::stood_still(Time from, std::string_view how) {
+  asleep_ += counted(from, last_);
   end_run();
-  slice(kRunningTrack, "asleep", began, last_, true);
+  slice(kRunningTrack, how, from, last_, true);
+}
+
+void Profile::released() {
+  while (!interrupts_.empty()) end_interrupt();
+  for (auto& [id, context] : threads_) end_context(context);
+  const Time since = std::exchange(last_, now());
+  run_began_ = last_;
+  stood_still(since, "held in reset");
+  start();
 }
 
 void Profile::slice(uint32_t track, std::string_view name, Time from, Time to, bool always) {
@@ -188,7 +227,7 @@ void Profile::slice(uint32_t track, std::string_view name, Time from, Time to, b
   from = std::max(from, settings_.from);
   to = std::min(to, settings_.until);
   if (to <= from || (!always && to - from < settings_.shortest)) return;
-  timeline_->slice(machine_id_, track, name, from, to);
+  timeline_->slice(machine_id_, first_track_ + track, name, from, to);
 }
 
 // What ran since the last change ran until now.
@@ -248,7 +287,7 @@ void Profile::end_context(Context& context) {
 bool Profile::follow_thread(uint32_t next, bool starts) {
   check_thread_ = false;
   const uint16_t module = function_at(next)->module;
-  const uint32_t thread = rtos_.current(*system_, module);
+  const uint32_t thread = rtos_.current(*system_, module, core_);
   if (thread == thread_ && !starts) return false;
   if (thread == 0 && !starts) return false;  // the RTOS has no thread now: whoever ran goes on
   charge();
@@ -257,7 +296,7 @@ bool Profile::follow_thread(uint32_t next, bool starts) {
   if (known == threads_.end() || starts) {
     const auto [track, is_new] = tracks_.try_emplace(thread, kFirstThreadTrack + static_cast<uint32_t>(tracks_.size()));
     const std::string name = thread_name(thread);
-    if (is_new && timeline_ != nullptr) timeline_->name_track(machine_id_, track->second, name);
+    if (is_new && timeline_ != nullptr) name_track(track->second, name);
     if (known != threads_.end() && thread != 0) end_context(known->second);  // another thread in the old one's memory
     threads_[thread] = begin(root_named(name), track->second, next);
   }
@@ -268,7 +307,7 @@ bool Profile::follow_thread(uint32_t next, bool starts) {
 
 bool Profile::is_call(uint32_t pc) const {
   uint8_t code[4] = {};
-  system_->bus().read_block(pc, code);
+  system_->bus(core_).read_block(pc, code);
   const uint32_t first = code[0] | code[1] << 8, second = code[2] | code[3] << 8;
   uint32_t length = 0;
   if (firmware_.image.machine == ElfImage::kArm) {
@@ -314,7 +353,7 @@ void Profile::transfer(uint32_t pc, uint32_t next) {
   charge();
   if (interrupts_.empty()) {
     follow_thread(next);
-  } else if (const uint32_t thread = rtos_.current(*system_, function_at(next)->module); threads_.contains(thread)) {
+  } else if (const uint32_t thread = rtos_.current(*system_, function_at(next)->module, core_); threads_.contains(thread)) {
     // RISC-V: a handler can switch to a thread that gave up the processor by
     // itself, and goes on without an MRET.
     if (returns(threads_.at(thread), next, stack)) {
@@ -331,7 +370,7 @@ void Profile::transfer(uint32_t pc, uint32_t next) {
 // ── Exceptions ────────────────────────────────────────────────────────
 
 // Again without a handler in between: something cleared it, and the wait begins now.
-void Profile::pended(uint32_t number) { pended_.insert_or_assign(number, system_->now()); }
+void Profile::pended(uint32_t number) { pended_.insert_or_assign(number, now()); }
 
 void Profile::entered(uint32_t number, uint32_t handler) {
   if (returning_) finish_return();
@@ -392,7 +431,7 @@ void Profile::write_folded(std::ostream& out) const {
       stack = (node.function != nullptr ? node.function->name : node.name) + (stack.empty() ? "" : ";" + stack);
       if (node.function == nullptr) break;
     }
-    stacks[machine_ + ";" + stack] += nodes_[i].self;
+    stacks[machine_ + ";" + (core_name_.empty() ? "" : core_name_ + ";") + stack] += nodes_[i].self;
   }
   for (const auto& [stack, time] : stacks) out << stack << ' ' << time << '\n';
 }
@@ -469,7 +508,8 @@ std::string percent(Time part, Time whole) {
 
 void Profile::write_report(std::ostream& out) const {
   const Time whole = ran_ + asleep_;
-  out << std::format("{}: {} ms, of which {} ms ({}) asleep, and {} instructions\n", machine_, milliseconds_text(whole),
+  out << std::format("{}: {} ms, of which {} ms ({}) asleep, and {} instructions\n",
+                     core_name_.empty() ? machine_ : machine_ + ", " + core_name_, milliseconds_text(whole),
                      milliseconds_text(asleep_), percent(asleep_, whole), instructions_);
 
   // A function's whole time is that of its topmost calls: not again of itself within itself.
@@ -522,6 +562,7 @@ void Profile::write_report(std::ostream& out) const {
     return std::pair(a.first->name, a.first->begin) < std::pair(b.first->name, b.first->begin);
   });
   for (const auto& [function, total] : sorted) {
+    if (total.calls == 0 && total.instructions == 0) continue;
     out << std::format("{:>14} {:>8} {:>14} {:>12} {:>14}  {}\n", milliseconds_text(total.self), percent(total.self, whole),
                        milliseconds_text(total.all), total.calls, total.instructions, function->name);
   }

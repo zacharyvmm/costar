@@ -156,7 +156,7 @@ std::optional<uint32_t> Hart::read_csr(uint32_t number) const {
     case kMvendorid: return mvendorid_;
     case kMarchid: return marchid_;
     case kMimpid: return mimpid_;
-    case kMhartid:
+    case kMhartid: return mhartid_;
     case kMconfigptr: return 0;
   }
   if (within(number, kMhpmevent3, kMhpmevent31)) return 0;

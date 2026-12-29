@@ -28,6 +28,9 @@ class Chip {
   // levels: a peripheral keeps its line high while its condition holds, and
   // the controller does the latching.  For a pulse, drive it high, then low.
   virtual void set_irq(unsigned line, bool level) = 0;
+  // The same for one core of several, and not for the others that get this
+  // peripheral's interrupts.
+  virtual void set_irq_of(unsigned core, unsigned line, bool level) { if (core == 0) set_irq(line, level); }
   // Have `peripheral.on_time()` called at `at` (kNever: not at all).  Each
   // peripheral has one deadline; this replaces it.
   virtual void schedule(Peripheral& peripheral, Time at) = 0;
@@ -35,10 +38,27 @@ class Chip {
   // Bus accesses by a bus master other than the core.  False on a bus error.
   virtual bool dma_read(uint32_t address, std::span<uint8_t> to) = 0;
   virtual bool dma_write(uint32_t address, std::span<const uint8_t> from) = 0;
+  // When another bus master than a core may do that: 0, or a time a little later
+  // if a core that is ahead of this moment may have used the memory already
+  // (System, quantum).  The controller has to wait until then.
+  virtual Time dma_waits_until(uint32_t address, uint32_t size, bool write) { return (void)address, (void)size, (void)write, 0; }
+  // The bytes there, if all are in one page of memory, where an access does nothing else
+  // and doesn't fail; or nullptr.  They tell whether two addresses are the same memory.
+  virtual const uint8_t* memory_at(uint32_t address, uint32_t size, bool write) const {
+    return (void)address, (void)size, (void)write, nullptr;
+  }
+  // Until when nobody can see or change anything but the peripheral whose deadline
+  // it is: no core executes, no other deadline comes.  now() at the least.  What it
+  // does at several instants before that it may do at once.
+  virtual Time undisturbed_until() const { return now(); }
   // Replace bytes of memory, also where stores can't (flash): for a flash
-  // controller, which first decides what is programmed or erased.  False if
-  // there is no memory there.
-  virtual bool program(uint32_t address, std::span<const uint8_t> bytes) { return (void)address, (void)bytes, false; }
+  // controller, which first decides what is programmed or erased.  Nothing if
+  // there is no memory there, else when the cores see it: now(), or a little
+  // later if one may have read ahead there (System, quantum).  The controller
+  // has to be busy until then.  dma_read() sees it at once.
+  virtual std::optional<Time> program(uint32_t address, std::span<const uint8_t> bytes) {
+    return (void)address, (void)bytes, std::nullopt;
+  }
   // Show `size` bytes of memory from `target` at `base` too (Bus::map_alias).
   virtual void map_alias(uint32_t base, uint32_t target, uint32_t size) { (void)base, (void)target, (void)size; }
 
@@ -52,6 +72,15 @@ class Chip {
   virtual void set_core_clock(uint64_t hz) = 0;
   // Reset the whole chip once the current instruction is done.
   virtual void request_reset() = 0;
+
+  // ── Several cores ───────────────────────────────────────────────────
+  virtual unsigned core_count() const { return 1; }
+  // Whose access, or whose instruction, is being handled.
+  virtual unsigned core_index() const { return 0; }
+  // Hold a core in reset, or let it start from its reset vector.
+  virtual void hold_in_reset(unsigned core, bool on) { (void)core, (void)on; }
+  // The present core has signalled an event to the others (Arm's SEV).
+  virtual void signal_event() {}
 
   // ── The outside: the machine's costar devices ───────────────────────
   // Send a frame on channel device `device`, from now.
@@ -104,12 +133,19 @@ class Peripheral {
     return std::nullopt;
   }
 
+  // With several cores: whether each core has what is at `offset` for itself, so
+  // that accesses to it concern no other core and need no turn (System,
+  // quantum).  They must then leave time, interrupts and the outside alone.
+  virtual bool is_private(uint32_t offset) const { return (void)offset, false; }
   // What its manual calls the register at `offset`; "": nothing is there, or it can't tell.
   virtual std::string register_name(uint32_t offset) const { return (void)offset, std::string(); }
 
   // Chip reset: registers take their reset values.  Called once after the
   // whole board is built, too, so find() works here.
   virtual void reset() = 0;
+  // The chip is about to be reset, and all of its parts are still what they were.
+  // Called before the first reset() too.
+  virtual void before_chip_reset() {}
   // The chip's reset pin goes low: the next reset(), which follows at once, is
   // its doing (for the register that tells firmware why it starts).
   virtual void reset_pin_low() {}
@@ -136,6 +172,9 @@ class Peripheral {
 
   // Every field that changes at run time.
   virtual void state(StateIo& io) = 0;
+  // All parts have been restored by it: the place to work out again what isn't saved, if it
+  // comes from other parts too.  Nothing has happened, so this tells nobody and asks for no time.
+  virtual void restored() {}
 
  protected:
   Chip& chip_;

@@ -228,7 +228,7 @@ void CortexM::reset(uint32_t) {
 void CortexM::run(uint64_t budget) {
   stopping_ = false;
   // The instruction a breakpoint stopped before is executed regardless of it.
-  uint32_t resumed_at = std::exchange(at_breakpoint_, false) && !watch_hit_ ? s.r[15] : 1;
+  if (std::exchange(at_breakpoint_, false) && !watch_hit_) passed_breakpoint_ = s.r[15];
   watch_hit_.reset();
   watched_.clear();
   const uint64_t end = budget > UINT64_MAX - cycles() ? UINT64_MAX : cycles() + budget;
@@ -240,14 +240,14 @@ void CortexM::run(uint64_t budget) {
       take_exception();
       continue;
     }
-    const bool resuming = s.r[15] == resumed_at;
+    const bool resuming = s.r[15] == passed_breakpoint_;
     if (!breakpoints_.empty() && breakpoints_.contains(s.r[15]) && !resuming) {
       at_breakpoint_ = true;
       break;
     }
     const Location location = locate(s.r[15], resuming);
     if (location.page == nullptr) continue;
-    resumed_at = 1;
+    passed_breakpoint_ = kNoBreakpoint;
     const uint64_t now = cycles();
     // Entering an exception may have hit a watchpoint: stop after the handler's first instruction.
     const bool single = location.alone || observer_ != nullptr || watch_hit_;
@@ -256,13 +256,14 @@ void CortexM::run(uint64_t budget) {
     const uint32_t address = s.r[15];
     raised_ = {};
     interpret(*location.page);
-    if (cycles() == now) continue;  // it was only decoded
-    if (observer_ != nullptr) observer_->executed(address, next_instruction());
-    if (watch_hit_) {
-      at_breakpoint_ = true;
-      break;
+    if (cycles() == now) {  // it was only decoded, or has to wait for another core
+      if (resuming) passed_breakpoint_ = address;
+      continue;
     }
+    if (observer_ != nullptr) observer_->executed(address, next_instruction());
+    if (watch_hit_) break;
   }
+  if (watch_hit_) at_breakpoint_ = true;  // also if something else ended the run before the handler's first instruction
   slice_end_ = cycles();
   left_ = 0;
 }
@@ -663,6 +664,7 @@ void CortexM::state(StateIo& io) {
   if (!io.restoring()) return;
   left_ = 0;
   at_breakpoint_ = false;
+  passed_breakpoint_ = kNoBreakpoint;
   watch_hit_.reset();
   watched_.clear();
   active_count_ = 0;

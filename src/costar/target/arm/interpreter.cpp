@@ -157,7 +157,7 @@ CortexM::Raised CortexM::check_fetch(uint32_t address, uint32_t& first, uint32_t
     bank_[mpu_secure].mem_fault_status |= mmfsr::kFetch;
     return create(kMemManage, mpu_secure);
   }
-  if (bus_.direct_read(address, 2) == nullptr) {
+  if (bus_.fetch(address, 2) == nullptr) {
     bus_fault_status_ |= bfsr::kFetch;
     return create(kBusFault, secure_);
   }
@@ -186,7 +186,7 @@ CortexM::Location CortexM::locate(uint32_t pc, bool alone) {
   if (raised) return raise(raised), Location{nullptr, false};
 
   const uint32_t page_address = page_of(pc);
-  const uint8_t* host = bus_.direct_read(page_address, 1);
+  const uint8_t* host = bus_.fetch(page_address, 1);
   const bool uniform = first <= page_address && last >= page_address + (Bus::kPageSize - 1);
   if (uniform && !alone) {
     known = {page_address, &code_page(page_address, host)};
@@ -199,7 +199,7 @@ CortexM::Location CortexM::locate(uint32_t pc, bool alone) {
   if (is_wide(halfword)) {
     raised = check_fetch(pc + 2, first, last);
     if (raised) return raise(raised), Location{nullptr, false};
-    second = read_halfword(bus_.direct_read(pc + 2, 2));
+    second = read_halfword(bus_.fetch(pc + 2, 2));
   }
   alone_->address = page_address;
   alone_->host = host;
@@ -221,7 +221,7 @@ bool CortexM::decode_at(CodePage& page) {
     const uint32_t next = page.address + CodePage::kSize;
     const bool secure = isa_.security && attribute(next, true, secure_).secure;
     const bool mpu_off = (bank_[secure].mpu_control & 1) == 0;
-    const uint8_t* next_host = bus_.direct_read(next, 2);
+    const uint8_t* next_host = bus_.fetch(next, 2);
     const bool allowed = next_host != nullptr && secure == secure_ &&
                          protect(next, false, true, true, secure, mpu_off).allowed &&
                          protect(next, false, true, false, secure, mpu_off).allowed;
@@ -263,6 +263,7 @@ CortexM::CodePage& CortexM::code_page(uint32_t address, const uint8_t* host) {
   }
   reset_page(*page);
   attach(*page, host);
+  bus_.holds_code(address);
   if (bus_.direct_write(address, 1) == nullptr) return *page;
   if (tier_) {
     tier_->hold(host);
@@ -297,7 +298,7 @@ void CortexM::memory_changed(uint32_t address, uint32_t size) {
   for (uint32_t base = page_of(address);; base += Bus::kPageSize) {
     const uint32_t from = std::max(address, base) - base;
     const uint32_t to = std::min(address + size - 1, base + Bus::kPageSize - 1) - base;
-    const uint8_t* host = bus_.direct_read(base, 1);
+    const uint8_t* host = bus_.fetch(base, 1);
     if (from == 0 && to == Bus::kPageSize - 1) {  // perhaps other memory is there now
       views_stale_ = true;
       const auto page = pages_.find(base);
@@ -440,7 +441,9 @@ struct Interpreter {
   Flow wait_for_event() {
     return slow([](CortexM& to) { return to.wait_for_event(); });
   }
-  Flow send_event() { return core.send_event(); }
+  Flow send_event() {
+    return slow([](CortexM& to) { return to.send_event(); });
+  }
   Flow read_special(uint32_t number, uint32_t& value) {
     uint32_t read = 0;
     const Flow flow = slow([&](CortexM& to) { return to.read_special(number, read); });
@@ -778,7 +781,7 @@ translate::Outcome CortexM::load_block_for_tier(translate::Context& context, uin
     if (const uint8_t* const direct = core.direct_for_tier(address + 4 * n, 4, Insn::kAligned, false)) {
       std::memcpy(&values[n], direct, 4);
     } else {
-      done = core.load_slow(address + 4 * n, 4, Insn::kAligned, values[n]);
+      done = core.load_slow(address + 4 * n, 4, Insn::kAligned | followed_by(count - 1 - n), values[n]);
     }
   }
   return core.outcome(done, left);
@@ -794,7 +797,7 @@ translate::Outcome CortexM::store_block_for_tier(translate::Context& context, ui
     if (uint8_t* const direct = core.direct_for_tier(address + 4 * n, 4, Insn::kAligned, true)) {
       std::memcpy(direct, &values[n], 4);
     } else {
-      done = core.store_slow(address + 4 * n, 4, Insn::kAligned, values[n]);
+      done = core.store_slow(address + 4 * n, 4, Insn::kAligned | followed_by(count - 1 - n), values[n]);
     }
   }
   return core.outcome(done, left);

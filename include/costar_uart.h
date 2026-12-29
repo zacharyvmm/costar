@@ -13,7 +13,9 @@
 #define COSTAR_UART_FRAMING 0x02u /* the stop bit was low */
 #define COSTAR_UART_NOISE   0x04u /* the samples of a bit differed */
 #define COSTAR_UART_OVERRUN 0x08u /* the receiver lost the byte: it had no room */
-/* The line was held low for longer than a byte.  The frame is one byte, 0. */
+/* The line was held low for longer than a byte.  The frame is one byte, 0, and is
+ * sent once for each break: when it is over, or known to be longer than any
+ * receiver asks for. */
 #define COSTAR_UART_BREAK   0x10u
 #define COSTAR_UART_FLAGS   0x1Fu
 /* With a break: how many bits long it was (0: not said). */

@@ -91,20 +91,24 @@ bool Nvmc::may(uint32_t mode, const char* what) {
   return false;
 }
 
-void Nvmc::begin(Time duration) { busy_until_ = std::max(busy_until_, chip_.now()) + duration; }
+// It lasts at least until all cores see what it did.
+void Nvmc::begin(Time duration, Time seen) {
+  busy_until_ = std::max(std::max(busy_until_, chip_.now()) + duration, seen);
+}
 
 void Nvmc::erase(uint32_t address, uint32_t size, Time duration) {
   const bool exists = address == kUicr || (address < size_ && size <= size_ - address);
   if (!exists) return warn_once(ERASEPAGE | 1, std::format("erases 0x{:08x}, which is not flash", address));
+  Time seen = 0;
   for (uint32_t page = address; page < address + size; page += kPage) {
     if (write_protected(page)) {
       warn_once(ACL_PERM | 1, std::format("the page at 0x{:08x} is protected by ACL: not erased", page));
       continue;
     }
     static const std::vector<uint8_t> kErased(kPage, 0xFF);
-    chip_.program(page, kErased);
+    seen = std::max(seen, chip_.program(page, kErased).value_or(0));
   }
-  begin(duration);
+  begin(duration, seen);
 }
 
 void Nvmc::program(uint32_t address, uint32_t value, unsigned width) {
@@ -116,8 +120,8 @@ void Nvmc::program(uint32_t address, uint32_t value, unsigned width) {
   std::array<uint8_t, 4> bytes{};
   if (!chip_.dma_read(address, bytes)) return;
   for (unsigned i = 0; i < 4; ++i) bytes[i] &= static_cast<uint8_t>(value >> 8 * i);  // bits only go from 1 to 0
-  chip_.program(address, bytes);
-  begin(kWriteWord);
+  const std::optional<Time> seen = chip_.program(address, bytes);
+  begin(kWriteWord, seen.value_or(0));
 }
 
 void FlashArray::write(uint32_t offset, uint32_t value, unsigned width) {

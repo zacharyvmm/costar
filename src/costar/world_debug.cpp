@@ -32,7 +32,10 @@ WorldDebugTarget::WorldDebugTarget(World& world, uint32_t machine, Options optio
   begin();
 }
 
-WorldDebugTarget::~WorldDebugTarget() { cpu_.watch(nullptr); }
+WorldDebugTarget::~WorldDebugTarget() {
+  cpu_.watch(nullptr);
+  if (cpu_.system() != nullptr) cpu_.system()->keep_together(false);
+}
 
 // ── The machine's System ──────────────────────────────────────────────
 
@@ -96,7 +99,7 @@ System::Stop WorldDebugTarget::advance(Time horizon, uint64_t pause) {
   pause_system(System::kNoPause);
   if (reached_ < limit) {
     if (!cpu_.at_breakpoint()) return System::Stop::Stopped;
-    return system().core().at_breakpoint() ? System::Stop::Breakpoint : System::Stop::Paused;
+    return system().at_breakpoint() ? System::Stop::Breakpoint : System::Stop::Paused;
   }
   // The world has nothing more for a machine that sleeps, but its time passes too.
   if (limit != kNever) cpu_.advance_to(limit);

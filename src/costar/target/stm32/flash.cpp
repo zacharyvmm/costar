@@ -156,8 +156,8 @@ void Flash::start_erase() {
     erase(*sector);
   }
   const std::vector<uint8_t> erased(size, 0xFF);
-  if (size > 0) chip_.program(first, erased);
-  begin(duration);
+  const std::optional<Time> seen = size > 0 ? chip_.program(first, erased) : std::nullopt;
+  begin(duration, seen.value_or(0));
 }
 
 // Typical times of the datasheets for each parallelism (PSIZE).
@@ -197,14 +197,14 @@ void Flash::program(uint32_t address, uint32_t value, unsigned width) {
   const std::span<uint8_t> cells(old.data(), width);
   if (!chip_.dma_read(address, cells)) return fail(kOperationError);
   for (unsigned i = 0; i < width; ++i) cells[i] &= static_cast<uint8_t>(value >> 8 * i);
-  chip_.program(address, cells);
-  begin(program_time_);
+  const std::optional<Time> seen = chip_.program(address, cells);
+  begin(program_time_, seen.value_or(0));
 }
 
 // An operation takes `duration`, after the one that is running (a chip makes
-// a store wait for that).
-void Flash::begin(Time duration) {
-  busy_until_ = std::max(busy_until_, chip_.now()) + duration;
+// a store wait for that), and lasts at least until all cores see what it did.
+void Flash::begin(Time duration, Time seen) {
+  busy_until_ = std::max(std::max(busy_until_, chip_.now()) + duration, seen);
   chip_.schedule(*this, busy_until_);
 }
 

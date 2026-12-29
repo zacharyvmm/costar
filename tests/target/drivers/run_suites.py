@@ -1,12 +1,14 @@
-"""Run other people's firmware for STM32F4 and nRF52 boards on costar: Zephyr's driver
-tests, or the examples of ST's STM32CubeF4, all unmodified.
+"""Run other people's firmware for STM32F4, nRF52 and RP2040 boards on costar: Zephyr's
+driver tests, or the examples of ST's STM32CubeF4 or of Raspberry Pi, all unmodified.
 
     run_suites.py zephyr ZEPHYR   RUN_BOARD WORK [NAME...] [options]
     run_suites.py cube   CUBE_F4  RUN_BOARD WORK [NAME...] [options]
+    run_suites.py pico   EXAMPLES RUN_BOARD WORK [NAME...] [options]
 
 ZEPHYR is a Zephyr tree whose west modules are installed; the compiler is the
 one ZEPHYR_TOOLCHAIN_VARIANT names.  CUBE_F4 is a clone of STM32CubeF4 with its
-submodules; the compiler is arm-none-eabi-gcc.  RUN_BOARD is the built
+submodules; the compiler is arm-none-eabi-gcc.  EXAMPLES is a clone of
+pico-examples; PICO_SDK_PATH says where the SDK is.  RUN_BOARD is the built
 costar_run_board, WORK a directory for the builds, which are kept.  NAME is part
 of a suite's name.  --only build and --only run do one half of the work.
 
@@ -58,11 +60,12 @@ class ZephyrTest:
         test = suite["test"]
         source = args.source / test[1:] if test.startswith("/") else args.source / "tests/drivers" / test
         options = [f"-DBOARD={suite['board']}", *args.cmake]
+        overlays = [suite["test_overlay"]] if "test_overlay" in suite else []
         if "overlay" in suite:
             (work / "costar.overlay").write_text(suite["overlay"])
-            options.append(f"-DEXTRA_DTC_OVERLAY_FILE={work / 'costar.overlay'}")
-        if "test_overlay" in suite:
-            options.append(f"-DEXTRA_DTC_OVERLAY_FILE={suite['test_overlay']}")
+            overlays.append(str(work / "costar.overlay"))
+        if overlays:
+            options.append(f"-DEXTRA_DTC_OVERLAY_FILE={';'.join(overlays)}")
         if "overlay_file" in suite:
             options.append(f"-DDTC_OVERLAY_FILE={suite['overlay_file']}")
         if "config_file" in suite:
@@ -174,6 +177,40 @@ class CubeExample:
         return options + run
 
 
+class PicoExample:
+    """One of Raspberry Pi's examples.  All share one build directory."""
+    board = "rpi_pico"
+
+    def __init__(self, suite, args):
+        self.suite, self.args = suite, args
+        self.target = suite.get("target", pathlib.Path(suite["example"]).name)
+        self.name = f"{self.target}@{self.board}"
+        self.work = args.work / self.target
+        self.built = args.work / "build"
+        self.elf = self.elf_of(suite["example"], self.target)
+        self.peer = pathlib.Path(suite["peer"]).name if "peer" in suite else None
+
+    def elf_of(self, example, target):
+        return self.built / example / f"{target}.elf"
+
+    @staticmethod
+    def configure(args):
+        if not (args.work / "build/build.ninja").exists():
+            args.work.mkdir(parents=True, exist_ok=True)
+            check(["cmake", "-GNinja", "-S", args.source, "-B", args.work / "build", "-DPICO_BOARD=pico",
+                   "-DPICO_NO_PICOTOOL=1", f"-DFREERTOS_KERNEL_PATH={BOARDS.parent / 'third_party/FreeRTOS-Kernel'}",
+                   *args.cmake], args.work / "configure.log")
+
+    def build(self):
+        targets = [self.target, *([self.peer] if self.peer else [])]
+        check([*shlex.split(self.args.wrapper), "ninja", f"-j{self.args.threads}", "-C", self.built, *targets],
+              self.work / "build.log")
+
+    def options(self):
+        peer = ["--peer", self.elf_of(self.suite["peer"], self.peer)] if self.peer else []
+        return ["--until", self.suite["until"], "--ms", "20000", *peer, *self.suite.get("run", [])]
+
+
 def run_on_costar(test, args):
     command = [args.run_board, BOARDS / f"{test.board}.toml", test.elf, "--trace", *test.options()]
     log = test.work / "costar.log"
@@ -249,7 +286,7 @@ def run(test, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("kind", choices=["zephyr", "cube"])
+    parser.add_argument("kind", choices=["zephyr", "cube", "pico"])
     parser.add_argument("source", type=pathlib.Path)
     parser.add_argument("run_board", type=pathlib.Path)
     parser.add_argument("work", type=pathlib.Path)
@@ -268,7 +305,10 @@ def main():
         return 77
     args.source, args.run_board, args.work = args.source.resolve(), args.run_board.resolve(), args.work.resolve()
 
-    kind = ZephyrTest if args.kind == "zephyr" else CubeExample
+    if args.kind == "pico" and args.only != "run":
+        PicoExample.configure(args)
+        args.jobs = 1  # ninja works for one of them at a time
+    kind = {"zephyr": ZephyrTest, "cube": CubeExample, "pico": PicoExample}[args.kind]
     tests = [kind(suite, args) for suite in tomllib.loads((HERE / f"{args.kind}.toml").read_text())["suite"]]
     tests = [test for test in tests if not args.names or any(name in test.name for name in args.names)]
     failed = 0

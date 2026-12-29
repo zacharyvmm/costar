@@ -174,7 +174,7 @@ TEST_CASE("arm: watched memory that was in use before is noticed, and forgotten 
 TEST_CASE("arm: each word of a store multiple has its watchpoints, a debugger's and a handler's") {
   struct Handler final : StopHandler {
     explicit Handler(System& in) : system(in) {}
-    bool goes_on() override {
+    bool goes_on(size_t) override {
       ++stops;
       for (const Core::Touch& access : system.core().watched()) addresses.push_back(access.address);
       return !system.debugger_stops();

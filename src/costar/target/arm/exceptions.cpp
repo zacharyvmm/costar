@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "costar/target/arm/cortex_m.hpp"
+#include "costar/target/semihosting_memory.hpp"
 
 namespace costar::target::arm {
 
@@ -27,6 +28,7 @@ constexpr uint32_t kReturnSecureException = 1 << 0, kReturnProcessStack = 1 << 2
 
 constexpr uint32_t kIntegritySignature = 0xFEFA'125A;  // bit 0: there is no FP frame
 constexpr uint32_t kFunctionReturn = 0xFEFF'FFFF;
+constexpr uint32_t kFpFrame = 0x88;  // the size of the floating-point registers in a frame
 constexpr int kLowestPriority = 256;  // of Thread mode
 
 }  // namespace
@@ -272,6 +274,7 @@ void CortexM::pend(const Raised& raised) {
 }
 
 bool CortexM::raise(const Raised& raised) {
+  if (raised.number == kHeld) return hold();
   raised_ = raised;
   if (!raised.lockup) {
     pend(raised);
@@ -337,6 +340,7 @@ Flow CortexM::supervisor_call() {
 
 Flow CortexM::breakpoint_instruction(uint32_t number) {
   if (number == 0xAB) {
+    if (!claim_for_semihosting(bus_, s.r[0], s.r[1])) return hold(), Flow::Fault;
     semihosting_call();
     return Flow::Next;
   }
@@ -369,7 +373,32 @@ Flow CortexM::wait_for_event() {
 
 Flow CortexM::send_event() {
   event_ = true;
+  chip_.signal_event();
   return Flow::Next;
+}
+
+void CortexM::receive_event() {
+  event_ = true;
+  priority_changed();
+}
+
+// ── Other cores ───────────────────────────────────────────────────────
+
+// Leave the current instruction for the next run(), as if it hadn't begun.
+bool CortexM::hold() {
+  request_stop();
+  ++left_;  // a fault takes a cycle, this takes none
+  raised_ = {};
+  return false;
+}
+
+// Exceptions can't be held halfway: ask for all the memory that entering one
+// at `sp`, or returning from it, can reach.
+bool CortexM::claim_frame(uint32_t sp, bool returning) {
+  const uint32_t registers = 0x20 + (isa_.v8 ? 0x28 : 0) + (isa_.fp == Isa::None ? 0 : kFpFrame);
+  const uint32_t vectors = 4 * (kFirstIrq + config_.irq_lines);
+  return bus_.claim(returning ? sp : sp - registers - 4, registers + 4, true) &&
+         bus_.claim(bank_[0].vtor, vectors, false) && (!isa_.security || bus_.claim(bank_[1].vtor, vectors, false));
 }
 
 // ── Stacks ────────────────────────────────────────────────────────────
@@ -419,6 +448,7 @@ CortexM::Raised CortexM::read_vector(unsigned number, bool secure, uint32_t& vec
 
 // ExceptionEntry()
 void CortexM::take_exception() {
+  if (!claim_frame(s.r[13], false)) return request_stop();
   const unsigned number = next_;
   const bool secure = next_secure_;
   Raised raised = push_frame(s.r[15]);
@@ -801,6 +831,9 @@ Flow CortexM::branch_exchange(uint32_t target) {
   if (isa_.security && (target | 1) == kFunctionReturn) return function_return();
   const uint32_t prefix = isa_.v8 ? 0xFF00'0000 : 0xF000'0000;
   if (handler_mode() && target >= prefix) {
+    const bool process = (target & kReturnThread) != 0 && (target & kReturnProcessStack) != 0;
+    const bool secure = isa_.security && (target & kReturnSecure) != 0;
+    if (!claim_frame(read_sp(secure, process), true)) return hold(), Flow::Fault;
     exception_return(target);
     return Flow::SyncBranch;
   }
@@ -825,6 +858,7 @@ Flow CortexM::branch_non_secure(uint32_t target, bool link, uint32_t next) {
   }
   if (link && to_secure) s.r[14] = next | 1;
   if (link && !to_secure) {
+    if (!bus_.claim(s.r[13] - 8, 8, true)) return hold(), Flow::Fault;
     const StackName stack{true, process_stack_active(), handler_mode()};
     const uint32_t frame = s.r[13] - 8;
     const Limit limit = stack_limit(true, stack.process);
@@ -854,6 +888,7 @@ Flow CortexM::branch_non_secure(uint32_t target, bool link, uint32_t next) {
 
 // FunctionReturn(): Non-secure code returns to its Secure caller.
 Flow CortexM::function_return() {
+  if (!bus_.claim(read_sp(true, !handler_mode() && bank_[1].process_stack != 0), 8, true)) return hold(), Flow::Fault;
   park_sp();
   const bool process = !handler_mode() && bank_[1].process_stack != 0;
   const StackName stack{true, process, handler_mode()};
@@ -973,6 +1008,7 @@ void CortexM::prepare_lazy_fp(uint32_t address, bool apply_limit) {
 bool CortexM::save_lazy_fp() {
   const bool secure = fp_secure_;
   Bank& bank = bank_[secure];
+  if (!claim(bank.fpcar, kFpFrame, true)) return hold();
   const uint32_t shared = bank_[isa_.security].fpccr;
   const bool is_privileged = (bank.fpccr & kUser) == 0;
   const bool all_registers = secure && (shared & kTreatAsSecure) != 0;
@@ -1027,6 +1063,7 @@ Flow CortexM::lazy_store_fp(uint32_t address) {
     raised = create(kUsageFault, true);
   }
   if (!raised && (bank_[1].fpccr & kLazy) == 0) {
+    if (!claim(address, kFpFrame, true)) return hold(), Flow::Fault;
     const bool all_registers = (bank_[1].fpccr & kTreatAsSecure) != 0;
     const auto save = [&](uint32_t offset, uint32_t value) {
       if (!raised) raised = access(Access::Normal, true, address + offset, 4, privileged(), true, value);
@@ -1062,6 +1099,7 @@ Flow CortexM::lazy_load_fp(uint32_t address) {
       bank_[1].usage_fault_status |= ufsr::kUnaligned;
       raised = create(kUsageFault, true);
     }
+    if (!raised && !claim(address, kFpFrame, false)) return hold(), Flow::Fault;
     const bool all_registers = (bank_[1].fpccr & kTreatAsSecure) != 0;
     uint32_t values[33];
     const auto load = [&](unsigned to, uint32_t offset) {

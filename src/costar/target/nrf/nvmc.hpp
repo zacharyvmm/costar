@@ -39,7 +39,7 @@ class Nvmc final : public Model {
   bool write_protected(uint32_t address) const;
   bool may(uint32_t mode, const char* what);
   void erase(uint32_t address, uint32_t size, Time duration);
-  void begin(Time duration);
+  void begin(Time duration, Time seen = 0);
 
   const uint32_t size_;
   const bool partial_;

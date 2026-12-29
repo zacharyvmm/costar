@@ -28,6 +28,17 @@ class PinsOutside {
     put(outside_.pull_up, is(Level::PulledHigh));
     put(outside_.pull_down, is(Level::PulledLow));
   }
+  // The same where jumpers make one wire of several pins: `joined` adds to a mask the
+  // pins that are on a wire with one of them.
+  template <class Joined>
+  PinsOutside through(Joined joined) const {
+    PinsOutside all;
+    const uint32_t low = joined(outside_.driven & ~outside_.high);
+    all.outside_ = {.driven = low | joined(outside_.driven & outside_.high), .high = 0,
+                    .pull_up = joined(outside_.pull_up), .pull_down = joined(outside_.pull_down)};
+    all.outside_.high = all.outside_.driven & ~low;
+    return all;
+  }
   // The pins' levels.  A port that drives a pin against an outside driver sees its
   // own level there (a wire reports the contention).
   uint32_t levels(const PinDrive& own) const {

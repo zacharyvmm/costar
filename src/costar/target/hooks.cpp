@@ -94,6 +94,7 @@ class Hooks::Watched final : public Peripheral {
     watched_.write(offset, value, width);
   }
   std::optional<uint32_t> peek(uint32_t offset, unsigned width) const override { return watched_.peek(offset, width); }
+  bool is_private(uint32_t offset) const override { return watched_.is_private(offset); }
   void reset() override {}
   void state(StateIo&) override {}
 
@@ -193,12 +194,13 @@ std::shared_ptr<const Hooks::Compiled> Hooks::compile(const Hook& hook) const {
     fail("registers can be set at a function or an address");
   }
   for (const Hook::Named& set : hook.set) number_in(set);  // throws
-  if (system_ != nullptr) check_registers(hook, system_->core());
+  if (system_ != nullptr) check_registers(hook, *system_);
   return compiled;
 }
 
 void Hooks::check_interrupt(const std::string& pattern) const {
   using Kind = ElfImage::Symbol::Kind;
+  constexpr uint32_t kRiscvInterrupt = ExceptionObserver::kRiscvInterrupt;
   const bool riscv = board_.core.type.starts_with("rv");
   const auto known = [&](uint32_t number) {
     return matches_pattern(exception_name(board_, number), pattern) || matches_pattern(std::to_string(number & ~kRiscvInterrupt), pattern);
@@ -234,7 +236,11 @@ void Hooks::check_access(const std::string& pattern) const {
 
 // While a trace_ is told about something, the hooks, and the core, are in use.
 struct Hooks::Dispatch {
-  explicit Dispatch(Hooks& in) : hooks(in) { hooks.dispatching_ = true; }
+  Dispatch(Hooks& in, size_t core, Time at) : hooks(in) {
+    hooks.dispatching_ = true;
+    hooks.core_ = core;
+    hooks.at_ = at;
+  }
   ~Dispatch() { hooks.dispatching_ = false; }
   Dispatch(const Dispatch&) = delete;
   Dispatch& operator=(const Dispatch&) = delete;
@@ -244,7 +250,7 @@ struct Hooks::Dispatch {
 void Hooks::change(Change change) {
   if (dispatching_) {
     changes_.push_back(std::move(change));
-    return system_->core().request_stop();
+    return core().request_stop();
   }
   // Those that are still to come at this place are to come after it.
   if (change.added == nullptr) {
@@ -253,11 +259,13 @@ void Hooks::change(Change change) {
   apply(change);
 }
 
-// A debugger may have stopped before some hooks of this place: they are still what they were.
+// A debugger may have stopped a core before some hooks of its place: they are still what they were.
 void Hooks::stands() {
-  const bool more_to_tell =
-      system_ != nullptr && stands_there() && (place_.next == 0 || active_.lower_bound(place_.next) != active_.end());
-  if (!more_to_tell) apply_changes();
+  if (changes_.empty()) return;
+  for (size_t core = 0; core < places_.size(); ++core) {
+    if (has_more_to_tell(core)) return;
+  }
+  apply_changes();
 }
 
 void Hooks::apply_changes() {
@@ -306,10 +314,14 @@ void Hooks::remove_now(const std::string& name) {
   if (system_ != nullptr && !wants_accesses()) watch_peripherals(false);
 }
 
-void Hooks::check_registers(const Hook& hook, const Core& core) {
+void Hooks::check_registers(const Hook& hook, const System& system) {
   for (const Hook::Named& set : hook.set) {
-    if (std::ranges::find(core.registers(), set.name, &Core::Register::name) != core.registers().end()) continue;
-    throw std::invalid_argument("a hook sets register " + set.name + ", which this core doesn't have");
+    bool found = false;
+    for (size_t core = 0; core < system.cores(); ++core) {
+      const std::vector<Core::Register>& registers = system.core(core).registers();
+      found |= std::ranges::find(registers, set.name, &Core::Register::name) != registers.end();
+    }
+    if (!found) throw std::invalid_argument("a hook sets register " + set.name + ", which this core doesn't have");
   }
 }
 
@@ -367,30 +379,36 @@ bool Hooks::wants_accesses() const {
 
 void Hooks::watch_peripherals(bool on) {
   if (std::exchange(watching_, on) == on) return;
-  Bus& bus = system_->bus();
-  if (!on) {
-    for (const std::unique_ptr<Watched>& watched : watched_) bus.replace_peripheral(*watched, watched->watched());
-    watched_.clear();
-    if (elsewhere_) bus.set_elsewhere(&elsewhere_->watched());
-    elsewhere_.reset();
-    return;
+  Bus::Elsewhere* const elsewhere = system_->bus().elsewhere();  // for all cores
+  if (on && elsewhere != nullptr) elsewhere_ = std::make_unique<WatchedElsewhere>(*this, *elsewhere);
+  for (size_t core = 0; core < system_->cores(); ++core) {
+    Bus& bus = system_->bus(core);
+    if (elsewhere_) bus.set_elsewhere(on ? elsewhere_.get() : &elsewhere_->watched());
+    if (on) {
+      for (const auto& [base, peripheral] : bus.peripherals()) {
+        const auto known = std::ranges::find_if(watched_, [&](const auto& w) { return &w->watched() == peripheral; });
+        if (known == watched_.end()) watched_.push_back(std::make_unique<Watched>(system_->chip(), *this, base, *peripheral));
+      }
+    }
+    for (const std::unique_ptr<Watched>& watched : watched_) {
+      on ? bus.replace_peripheral(watched->watched(), *watched) : bus.replace_peripheral(*watched, watched->watched());
+    }
   }
-  for (const auto& [base, peripheral] : bus.peripherals()) {
-    watched_.push_back(std::make_unique<Watched>(system_->chip(), *this, base, *peripheral));
-    bus.replace_peripheral(*peripheral, *watched_.back());
-  }
-  if (bus.elsewhere() != nullptr) {
-    elsewhere_ = std::make_unique<WatchedElsewhere>(*this, *bus.elsewhere());
-    bus.set_elsewhere(elsewhere_.get());
-  }
+  if (on) return;
+  watched_.clear();
+  elsewhere_.reset();
 }
 
 void Hooks::attach(System& system) {
   system_ = &system;
   system.handle_stops(this);
-  system.observe_exceptions(*this, true);
+  places_.resize(system.cores());
+  circles_.resize(system.cores());
+  for (size_t core = 0; core < system.cores(); ++core) {
+    system.observe_exceptions(*observers_.emplace_back(std::make_unique<CoreObserver>(*this, core)), true, core);
+  }
   for (const auto& [id, active] : active_) {
-    check_registers(active.compiled->hook, system.core());
+    check_registers(active.compiled->hook, system);
     install(active, true);
   }
   for (const Return& call : returns_) stop_at(call.address, true);
@@ -403,35 +421,35 @@ void Hooks::detach() {
   watch_peripherals(false);
   for (const auto& [id, active] : active_) install(active, false);
   for (const Return& call : returns_) stop_at(call.address, false);
-  system_->observe_exceptions(*this, false);
+  for (const std::unique_ptr<CoreObserver>& observer : observers_) system_->observe_exceptions(*observer, false, observer->core);
+  observers_.clear();
   system_->handle_stops(nullptr);
   system_ = nullptr;
   returns_.clear();
-  place_ = {};
-  circle_ = {};
+  places_.clear();
+  circles_.clear();
 }
 
 // ── What happens ──────────────────────────────────────────────────────
 
 bool Hooks::acts_next(const Active& active) const {
   const Hook& hook = active.compiled->hook;
-  const Time now = system_->now();
-  if (now < hook.from || now > hook.until) return false;
+  if (at_ < hook.from || at_ > hook.until) return false;
   return active.seen >= hook.after && (hook.times == 0 || active.seen - hook.after < hook.times);
 }
 
 bool Hooks::due(Active& active) {
   const Hook& hook = active.compiled->hook;
-  const Time now = system_->now();
-  if (now < hook.from || now > hook.until) return false;
+  if (at_ < hook.from || at_ > hook.until) return false;
   const bool acts = acts_next(active);
   ++active.seen;
   return acts;
 }
 
 void Hooks::say(const Hook& hook, const char* label, uint32_t value, std::string text) {
-  if (hook.name.empty()) return trace_(system_->now(), label, value, std::move(text));
-  trace_(system_->now(), "hook", value, hook.name + ": " + text);
+  if (system_->cores() > 1 && !system_->in_dma()) text = system_->core_name(core_) + ": " + text;
+  if (hook.name.empty()) return trace_(at_, label, value, std::move(text));
+  trace_(at_, "hook", value, hook.name + ": " + text);
 }
 
 std::string Hooks::where(uint32_t pc) const {
@@ -447,8 +465,7 @@ bool Hooks::Circle::closed_by(std::vector<uint64_t> now) {
 
 std::vector<uint64_t> Hooks::standing() const {
   std::vector<uint64_t> all;
-  const Core& core = system_->core();
-  for (size_t i = 0; i < core.registers().size(); ++i) all.push_back(core.read_register(i));
+  for (size_t i = 0; i < core().registers().size(); ++i) all.push_back(core().read_register(i));
   for (const auto& [id, active] : active_) {
     // Beyond these a count changes nothing.
     const Hook& hook = active.compiled->hook;
@@ -456,50 +473,57 @@ std::vector<uint64_t> Hooks::standing() const {
     all.push_back(id);
     all.push_back(std::min<uint64_t>(active.seen, last));
   }
-  for (const Return& call : returns_) all.insert(all.end(), {call.address, call.stack, call.function, call.hook});
+  for (const Return& call : returns_) {
+    if (call.core == core_) all.insert(all.end(), {call.address, call.stack, call.function, call.hook});
+  }
   return all;
 }
 
-bool Hooks::goes_on() {
-  if (!system_->core().watched().empty()) {
-    const Dispatch dispatch(*this);
-    at_watch(system_->core().watched());
-    return !system_->debugger_stops();
+bool Hooks::goes_on(size_t number) {
+  const Core& core = system_->core(number);
+  if (!core.watched().empty()) {
+    const Dispatch dispatch(*this, number, system_->core_time(number));
+    at_watch(core.watched());
+    return !system_->debugger_stops(number);
   }
-  arrive();
-  return tell_places(false);
+  arrive(number);
+  return tell_places(number, false);
 }
 
-// Not only what was left when it stopped: hooks may have been added since, and the program put elsewhere.
-bool Hooks::resumes() {
-  arrive();
-  return tell_places(true);
+// Not only what was left when it stopped: hooks may have been added since, and the core put elsewhere.
+bool Hooks::resumes(size_t number) {
+  arrive(number);
+  return tell_places(number, true);
 }
 
-void Hooks::arrive() {
+void Hooks::arrive(size_t number) {
+  const uint64_t cycle = system_->executed(number);
   // Not at every stop: where hooks lead out of an interrupt's handler, it can come again at once.
-  if (place_.cycle != system_->cycles()) circle_ = {};
-  if (!stands_there()) place_ = {.cycle = system_->cycles(), .pc = system_->core().pc()};
+  if (places_[number].cycle != cycle) circles_[number] = {};
+  if (!stands_there(number)) places_[number] = {.cycle = cycle, .pc = system_->core(number).pc()};
 }
 
-bool Hooks::tell_places(bool seen) {
+bool Hooks::tell_places(size_t number, bool seen) {
   constexpr uint64_t kMostMoves = 10'000;
-  const Dispatch dispatch(*this);
-  Core& core = system_->core();
+  const Dispatch dispatch(*this, number, system_->core_time(number));
+  const Core& core = system_->core(number);
+  Place& place = places_[number];
+  Circle& circle = circles_[number];
   for (;;) {
-    const uint32_t from = core.pc();
+    const uint32_t from = place.pc;
     const Told told = tell_place(seen);
     if (told == Told::Before) return false;
-    apply_changes();
+    place.next = next_;  // none that there is
+    stands();
     if (told == Told::All) {
-      place_.next = next_;
-      return seen || !system_->debugger_stops();
+      place.next = next_;
+      return seen || !system_->debugger_stops(number);
     }
 
     seen = false;
-    place_ = {.cycle = system_->cycles(), .pc = core.pc()};
-    const bool for_ever = circle_.closed_by(standing());
-    if (!for_ever && circle_.moves < kMostMoves) continue;
+    place = {.cycle = system_->executed(number), .pc = core.pc()};
+    const bool for_ever = circle.closed_by(standing());
+    if (!for_ever && circle.moves < kMostMoves) continue;
     system_->chip().unsupported(std::format("hooks lead from {} to {} and {}", calls_.place(from), calls_.place(core.pc()),
                                             for_ever ? "back, for ever" : std::format("on, {} times in a row", kMostMoves)));
     return true;
@@ -507,16 +531,16 @@ bool Hooks::tell_places(bool seen) {
 }
 
 Hooks::Told Hooks::tell_place(bool seen) {
-  const Core& core = system_->core();
-  const uint32_t pc = core.pc(), stack = reg(calls_.stack_pointer());
-  const bool stops = !seen && system_->debugger_stops();
+  Place& place = places_[core_];
+  const uint32_t pc = core().pc(), stack = reg(calls_.stack_pointer());
+  const bool stops = !seen && system_->debugger_stops(core_);
   // Before a hook changes the registers that tell.
-  const bool has_caller = core.returns_to().has_value();
+  const bool has_caller = core().returns_to().has_value();
 
-  if (place_.next == 0) {
+  if (place.next == 0) {
     for (size_t i = 0; i < returns_.size();) {
       const Return call = returns_[i];
-      if (call.address != pc || call.stack != stack) {
+      if (call.core != core_ || call.address != pc || call.stack != stack) {
         ++i;
         continue;
       }
@@ -527,14 +551,14 @@ Hooks::Told Hooks::tell_place(bool seen) {
       erase_return(i);
       at_return(call);
     }
-    if (core.pc() != pc) return Told::Moved;
+    if (core().pc() != pc) return Told::Moved;
   }
 
-  for (auto it = active_.lower_bound(place_.next); it != active_.end(); ++it) {
+  for (auto it = active_.lower_bound(place.next); it != active_.end(); ++it) {
     auto& [id, active] = *it;
     const Compiled& compiled = *active.compiled;
     const Hook& hook = compiled.hook;
-    place_.next = id + 1;
+    place.next = id + 1;
     const ElfImage::Symbol* function = nullptr;
     if (hook.on == Hook::On::Call) {
       const auto found = std::ranges::find(compiled.functions, pc, &ElfImage::Symbol::address);
@@ -545,38 +569,41 @@ Hooks::Told Hooks::tell_place(bool seen) {
     }
     const bool changes = hook.result || (!hook.set.empty() && !hook.returned);
     if (stops && changes && acts_next(active)) {
-      place_.next = id;
+      place.next = id;
       return Told::Before;
     }
     if (function != nullptr) {
       if (at_call(id, active, *function, has_caller)) return Told::Moved;
     } else {
       at_address(active);
-      if (core.pc() != pc) return Told::Moved;
+      if (core().pc() != pc) return Told::Moved;
     }
   }
   return Told::All;
 }
 
 void Hooks::set_registers(const Hook& hook) {
-  Core& core = system_->core();
+  const std::vector<Core::Register>& registers = core().registers();
   for (const Hook::Named& set : hook.set) {
-    const auto found = std::ranges::find(core.registers(), set.name, &Core::Register::name);
-    core.write_register(static_cast<size_t>(found - core.registers().begin()), number_in(set));
+    const auto found = std::ranges::find(registers, set.name, &Core::Register::name);
+    if (found == registers.end()) {  // another core has it
+      throw std::runtime_error("a hook sets register " + set.name + ", which this core doesn't have");
+    }
+    core().write_register(static_cast<size_t>(found - registers.begin()), number_in(set));
   }
 }
 
 void Hooks::at_address(Active& active) {
   if (!due(active)) return;
   const Hook& hook = active.compiled->hook;
-  const uint32_t pc = system_->core().pc();
+  const uint32_t pc = core().pc();
   set_registers(hook);
   if (hook.log) say(hook, "address", pc, calls_.place(pc));
 }
 
 bool Hooks::wanted(const Hook& hook, const ElfImage::Symbol& function) const {
   if (hook.arguments.empty()) return true;
-  const std::vector<Calls::Value> arguments = calls_.arguments(*system_, function);
+  const std::vector<Calls::Value> arguments = calls_.arguments(*system_, function, core_);
   for (const Hook::Named& wanted : hook.arguments) {
     const bool by_number = !wanted.name.empty() && std::ranges::all_of(wanted.name, [](unsigned char c) { return std::isdigit(c); });
     size_t number = arguments.size();
@@ -589,7 +616,7 @@ bool Hooks::wanted(const Hook& hook, const ElfImage::Symbol& function) const {
       throw std::runtime_error(std::format("{} has no argument {}: it has {}", function.name, wanted.name,
                                            names.empty() ? "none" : arguments[0].name.empty() ? "no debug information, only 0 to 3" : names));
     }
-    if (!calls_.is(*system_, *argument, wanted.value)) return false;
+    if (!calls_.is(*system_, *argument, wanted.value, core_)) return false;
   }
   return true;
 }
@@ -600,23 +627,24 @@ bool Hooks::at_call(uint64_t id, Active& active, const ElfImage::Symbol& functio
   if (counted) {
     if (!due(active)) return false;
     if (hook.result && !has_caller) throw std::runtime_error("a hook can't return from " + Calls::no_caller(function));
-    if (hook.log) say(hook, "call", function.address, calls_.text(*system_, function, calls_.arguments(*system_, function)));
+    if (hook.log) say(hook, "call", function.address, calls_.text(*system_, function, calls_.arguments(*system_, function, core_), core_));
     set_registers(hook);
-    if (system_->core().pc() != function.address) return true;
+    if (core().pc() != function.address) return true;
   }
 
   if (hook.result) {
-    const std::string problem = calls_.leave(*system_, function, *hook.result);
+    const std::string problem = calls_.leave(*system_, function, *hook.result, core_);
     if (!problem.empty()) throw std::runtime_error("a hook can't return from " + problem);
     return true;
   }
-  const std::optional<uint32_t> back = has_caller ? system_->core().returns_to() : std::nullopt;
+  const std::optional<uint32_t> back = has_caller ? core().returns_to() : std::nullopt;
   if ((hook.log_return || hook.returned) && back) {
-    const Return call{.address = *back, .stack = reg(calls_.stack_pointer()), .function = function.address, .hook = id,
-                      .called_at = system_->now(), .counted = counted};
+    const Return call{.core = static_cast<uint32_t>(core_), .address = *back, .stack = reg(calls_.stack_pointer()),
+                      .function = function.address, .hook = id, .called_at = at_, .counted = counted};
     // One that never returned, by longjmp() or because its thread ended.
     for (size_t i = returns_.size(); i-- > 0;) {
-      if (returns_[i].address == call.address && returns_[i].stack == call.stack && returns_[i].hook == id) erase_return(i);
+      const Return& old = returns_[i];
+      if (old.core == call.core && old.address == call.address && old.stack == call.stack && old.hook == id) erase_return(i);
     }
     returns_.push_back(call);
     stop_at(call.address, true);
@@ -627,8 +655,8 @@ bool Hooks::at_call(uint64_t id, Active& active, const ElfImage::Symbol& functio
 bool Hooks::wanted(const Return& call) const {
   const Hook& hook = active_.at(call.hook).compiled->hook;
   if (!hook.returned) return true;
-  const std::optional<Calls::Value> result = calls_.result(*system_, *calls_.at(call.function));
-  return result && calls_.is(*system_, *result, *hook.returned);
+  const std::optional<Calls::Value> result = calls_.result(*system_, *calls_.at(call.function), core_);
+  return result && calls_.is(*system_, *result, *hook.returned, core_);
 }
 
 void Hooks::at_return(const Return& call) {
@@ -637,17 +665,17 @@ void Hooks::at_return(const Return& call) {
   if (!wanted(call) || (!call.counted && !due(active))) return;
   if (hook.log) {
     const ElfImage::Symbol* function = calls_.at(call.function);
-    const std::optional<Calls::Value> result = calls_.result(*system_, *function);
+    const std::optional<Calls::Value> result = calls_.result(*system_, *function, core_);
     const uint32_t value = result && !result->words.empty() ? result->words[0] : 0;
-    say(hook, "return", value, std::format("{}{} after {} ns", function->name, result ? " = " + calls_.text(*system_, *result) : "()",
-                                           system_->now() - call.called_at));
+    say(hook, "return", value, std::format("{}{} after {} ns", function->name, result ? " = " + calls_.text(*system_, *result, core_) : "()",
+                                           at_ - call.called_at));
   }
   if (hook.returned) set_registers(hook);
 }
 
 // Of a register it takes a word that has them.
 uint32_t Hooks::peek(uint32_t address, unsigned width) const {
-  const Bus& bus = system_->bus();
+  const Bus& bus = system_->bus(core_);
   if (width != 3) {
     if (const std::optional<uint32_t> value = bus.peek(address, width)) return *value;
   }
@@ -662,7 +690,7 @@ uint32_t Hooks::peek(uint32_t address, unsigned width) const {
 
 void Hooks::at_watch(std::span<const Core::Touch> accesses) {
   // The core has gone on to the next instruction.
-  const uint32_t next = system_->core().pc();
+  const uint32_t next = core().pc();
   const std::string place = calls_.at(next - 1) != nullptr ? where(next - 1) : std::format("before 0x{:x}", next);
   for (auto& [id, active] : active_) {
     const Compiled& compiled = *active.compiled;
@@ -684,14 +712,14 @@ void Hooks::at_watch(std::span<const Core::Touch> accesses) {
   }
 }
 
-void Hooks::entered(uint32_t number, uint32_t handler) {
+void Hooks::entered(size_t core, uint32_t number, uint32_t handler) {
   if (dispatching_) return;
-  const Dispatch dispatch(*this);
+  const Dispatch dispatch(*this, core, system_->core_time(core));
   for (auto& [id, active] : active_) {
     const Hook& hook = active.compiled->hook;
     if (hook.on != Hook::On::Interrupt) continue;
     const std::string name = exception_name(board_, number);
-    const uint32_t bare = number & ~kRiscvInterrupt;
+    const uint32_t bare = number & ~ExceptionObserver::kRiscvInterrupt;
     const ElfImage::Symbol* function = calls_.at(handler);
     const bool wanted = any_matches(hook.what, name) || any_matches(hook.what, std::to_string(bare)) ||
                         (function != nullptr && any_matches(hook.what, function->name));
@@ -702,7 +730,8 @@ void Hooks::entered(uint32_t number, uint32_t handler) {
 
 void Hooks::accessed(const Peripheral* peripheral, uint32_t address, uint32_t offset, bool write, uint32_t value) {
   if (dispatching_) return;  // by what is told about another
-  const Dispatch dispatch(*this);
+  // A DMA controller's accesses count as the first core's.
+  const Dispatch dispatch(*this, system_->in_dma() ? 0 : system_->running_core(), system_->now());
   const Svd* svd = board_.svd.get();
   const Svd::Register* known = svd == nullptr ? nullptr : svd->at(address);
   const std::string owner = peripheral != nullptr   ? peripheral->name()
@@ -721,8 +750,9 @@ void Hooks::accessed(const Peripheral* peripheral, uint32_t address, uint32_t of
                         (known != nullptr && (any_matches(hook.what, known->peripheral) || any_matches(hook.what, known->full_name())));
     if (!wanted || !due(active) || !hook.log) continue;
 
-    const uint32_t pc = system_->in_dma() ? 0 : system_->core().pc();
-    Repeated& last = active.last;
+    const uint32_t pc = system_->in_dma() ? 0 : core().pc();
+    active.last.resize(system_->cores());
+    Repeated& last = active.last[core_];
     if (last.times != 0 && last.pc == pc && last.address == address && last.write == write && last.value == value) {
       if (is_round(++last.times)) {
         say(hook, "access", value, std::format("{} {} = 0x{:x} again, {} times so far", write ? "write" : "read", whole, value, last.times));
@@ -743,7 +773,17 @@ void Hooks::accessed(const Peripheral* peripheral, uint32_t address, uint32_t of
 // ── Snapshots ─────────────────────────────────────────────────────────
 
 void Hooks::state(StateIo& io) {
-  io(next_, place_.cycle, place_.pc, place_.next, circle_.before, circle_.moves);
+  io(next_);
+  const size_t cores = io.count(places_.size());
+  places_.resize(cores);
+  circles_.resize(cores);
+  for (Place& place : places_) io(place.cycle, place.pc, place.next);
+  for (Circle& circle : circles_) io(circle.before, circle.moves);
+  const auto travel = [&io](Active& active) {
+    io(active.seen);
+    active.last.resize(io.count(active.last.size()));
+    for (Repeated& last : active.last) io(last.pc, last.address, last.value, last.write, last.times, last.name);
+  };
   const size_t count = io.count(active_.size());
   if (io.restoring()) {
     active_.clear();
@@ -753,8 +793,7 @@ void Hooks::state(StateIo& io) {
       Active active;
       io(id);
       hook.state(io);
-      io(active.seen, active.last.pc, active.last.address, active.last.value, active.last.write, active.last.times,
-         active.last.name);
+      travel(active);
       active.compiled = compile(hook);
       active_.emplace(id, std::move(active));
     }
@@ -764,13 +803,12 @@ void Hooks::state(StateIo& io) {
       Hook hook = active.compiled->hook;
       io(id);
       hook.state(io);
-      io(active.seen, active.last.pc, active.last.address, active.last.value, active.last.write, active.last.times,
-         active.last.name);
+      travel(active);
     }
   }
   const size_t calls = io.count(returns_.size());
   if (io.restoring()) returns_.resize(calls);
-  for (Return& call : returns_) io(call.address, call.stack, call.function, call.hook, call.called_at, call.counted);
+  for (Return& call : returns_) io(call.core, call.address, call.stack, call.function, call.hook, call.called_at, call.counted);
   const size_t changes = io.count(changes_.size());
   if (io.restoring()) changes_.assign(changes, {});
   for (Change& change : changes_) {

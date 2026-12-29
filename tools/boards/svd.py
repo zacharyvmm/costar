@@ -44,6 +44,15 @@ KNOWN = [
      "the SVDs have an earlier core's reset values, and only the endpoints that a chip has"),
     (r"usb_otg_[fh]s", r"GRXSTSP|GI2CCTL|GSNPSID|GHWCFG\d|GLPMCFG|GDFIFOCFG|DTHRCTL|DEACHINT(MSK)?|D[IO]EPEACHMSK1|"
                        r"D[IO]EP(DMA|TSIZ)\d+|DTXFSTS\d+", "of the core, whether or not a chip's SVD lists them"),
+    # Raspberry Pi's RP2040: what the SVD leaves at 0, and the datasheet's text has
+    (r"sysinfo", r"PLATFORM", "1 on FPGAs, 2 on chips"),
+    (r"busctrl", r"BUS_PRIORITY_ACK", "set as soon as the priorities are in effect"),
+    (r"rosc", r"DIV", "0xaa0 and a divider of 16"),
+    (r"vreg", r"CHIP_RESET", "says that the last reset was from power-on"),
+    (r"dma", r"N_CHANNELS", "12"),
+    (r"clocks", r"CLK_PERI_DIV", "reads as 0, and the Pico SDK reads it"),
+    (r"usb", r".*", "has no model: firmware can only leave it off"),
+    (r"pio\d", r"DBG_CFGINFO", "32 instructions, 4 state machines, FIFOs of 4"),
     # Nordic's nRF52840
     (r".*", r"INTEN", "INTENSET and INTENCLR show it; the SVD lists it for a few parts"),
     (r"clock", r"RAM\.POWER(SET|CLR)\[\d\]", "reads as RAM.POWER does"),

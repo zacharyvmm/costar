@@ -9,7 +9,7 @@ namespace costar::target {
 // the rest of its world along.
 class DebugTarget {
  public:
-  explicit DebugTarget(System& system) : system_(&system) {}
+  explicit DebugTarget(System& system) { attach(system); }
   virtual ~DebugTarget() = default;
 
   // The system now: another one after run() or a step back, if its machine was
@@ -52,7 +52,10 @@ class DebugTarget {
     system_->pause_at(System::kNoPause);
     return stop;
   }
-  void attach(System& system) { system_ = &system; }
+  void attach(System& system) {
+    system_ = &system;
+    system.keep_together(true);
+  }
 
  private:
   System* system_ = nullptr;

@@ -41,6 +41,7 @@ namespace costar::target::riscv {
 //   xh3irq         interrupts of Hazard3's controller (0: it is another core)
 //   xh3irq_priority_bits  0 to 4 (4)
 //   mvendorid, marchid, mimpid   identification (0)
+//   mhartid        which hart of its chip this is (0)
 class Hart final : public Core {
  public:
   Hart(Chip& chip, Bus& bus, const CoreSpec& spec, std::string_view default_isa);
@@ -59,6 +60,7 @@ class Hart final : public Core {
   uint32_t pc() const override { return state_.pc; }
   void set_breakpoint(uint32_t address, bool on) override;
   bool at_breakpoint() const override { return at_breakpoint_; }
+  void pass_breakpoint() override { at_breakpoint_ = true; }
   bool set_watchpoint(uint32_t address, uint32_t size, Watch kind, bool on) override;
   std::optional<uint32_t> returns_to() const override;
   std::optional<uint32_t> watch_hit() const override { return watch_hit_; }
@@ -132,8 +134,9 @@ class Hart final : public Core {
   bool executable(uint32_t address);
   CodePage& code_page(uint32_t page, const uint8_t* memory);
   std::optional<uint32_t> forbidden_part(uint32_t address, unsigned width, Access access) const;
-  Next load_slowly(uint32_t address, unsigned width, uint32_t& value);
-  Next store_slowly(uint32_t address, unsigned width, uint32_t value);
+  Next load_slowly(uint32_t address, unsigned width, uint32_t& value, int more = 0);
+  Next store_slowly(uint32_t address, unsigned width, uint32_t value, int more = 0);
+  bool claim(uint32_t address, unsigned width, int more, bool write);
   Next load_for_atomic(uint32_t address, uint32_t& value);
   void cache_data_page(uint32_t address, Access access);
   void check_watchpoints(uint32_t address, unsigned width, Watch kind);
@@ -199,7 +202,7 @@ class Hart final : public Core {
   Bus& bus_;
   const Isa isa_;
   bool misaligned_allowed_, time_csr_, semihosting_enabled_;
-  uint32_t mvendorid_, marchid_, mimpid_;
+  uint32_t mvendorid_, marchid_, mimpid_, mhartid_;
   Timer* timer_ = nullptr;                    // the board's, if it has one
   InterruptController* controller_ = nullptr;
   bool controllers_found_ = false;

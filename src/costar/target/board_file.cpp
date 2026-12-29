@@ -32,8 +32,11 @@ class Loader {
  public:
   BoardSpec load(const fs::path& file) {
     read(file, "");
-    BoardSpec board{.name = name_, .core = core(), .memories = memories(), .aliases = aliases(), .peripherals = peripherals(),
+    const std::vector<CoreSpec> all = cores();
+    BoardSpec board{.name = name_, .core = all.front(), .memories = memories(), .aliases = aliases(), .peripherals = peripherals(),
                     .svd = svd_, .unmodelled = unmodelled_};
+    board.other_cores.assign(all.begin() + 1, all.end());
+    board.quantum = quantum_;
     check_overlaps(board);
     check_aliases(board);
     return board;
@@ -96,6 +99,16 @@ class Loader {
         const auto name = node->value<std::string>();
         if (!name) fail(*node, "name must be a string");
         name_ = *name;
+      } else if (key == "quantum_ns") {
+        const auto quantum = node->value_exact<int64_t>();
+        if (!quantum || *quantum < 1 || *quantum > 1'000'000) fail(*node, "quantum_ns must be a whole number from 1 to 1000000");
+        quantum_ = static_cast<Time>(*quantum);
+      } else if (key == "core" && has_named_cores(*node)) {
+        for (const auto& [name, part] : in_order(*node->as_table())) {
+          auto entry = std::ranges::find(cores_, name, &Entry::name);
+          if (entry == cores_.end()) entry = cores_.insert(cores_.end(), Entry{});
+          merge(*entry, name, *part, std::format("[core.{}]", name));
+        }
       } else if (key == "svd") {
         const auto file = node->value<std::string>();
         if (!file) fail(*node, "svd must be a file's name");
@@ -122,6 +135,13 @@ class Loader {
         fail(*node, std::format("unknown key '{}'", key));
       }
     }
+  }
+
+  // [core.NAME] tables, one for each of several, instead of [core].
+  static bool has_named_cores(const toml::node& node) {
+    const toml::table* table = node.as_table();
+    return table != nullptr && !table->empty() &&
+           std::ranges::all_of(*table, [](const auto& item) { return item.second.is_table(); });
   }
 
   void merge(Entry& entry, const std::string& name, const toml::node& node, const std::string& what) {
@@ -191,6 +211,26 @@ class Loader {
       std::vector<unsigned> all;
       for (const toml::node& item : *node->as_array()) {
         all.push_back(static_cast<unsigned>(number(item, key, std::numeric_limits<unsigned>::max())));
+      }
+      return all;
+    }
+
+    // Names of the board's cores.
+    CoreList cores(std::string_view key, const std::vector<Entry>& known) {
+      const toml::node* node = take(key);
+      if (node == nullptr) return {};
+      CoreList all;
+      const toml::array* list = node->as_array();
+      if (list == nullptr || list->empty()) fail(*node, std::format("{} must be a list of cores", key));
+      for (const toml::node& item : *list) {
+        const auto name = item.value_exact<std::string>();
+        unsigned number = 0;
+        const bool found = name && std::ranges::any_of(known, [&](const Entry& core) {
+          if (core.removed) return false;
+          return core.name == *name || (++number, false);
+        });
+        if (!found) fail(*node, std::format("{}: the board has no such core", key));
+        all.push_back(number);
       }
       return all;
     }
@@ -303,14 +343,30 @@ class Loader {
 
   static constexpr uint64_t kWord = std::numeric_limits<uint32_t>::max();
 
-  CoreSpec core() const {
-    if (core_.where.empty() || core_.removed) throw std::runtime_error(file_ + ": the board needs a [core]");
-    Reader reader(*this, core_, "[core]");
+  std::vector<CoreSpec> cores() const {
+    const bool one = !core_.where.empty() && !core_.removed;
+    std::vector<CoreSpec> all;
+    for (const Entry& entry : cores_) {
+      if (entry.removed) continue;
+      all.push_back(core(entry, "[core." + entry.name + "]"));
+      all.back().name = entry.name;
+    }
+    constexpr size_t kMost = 8;  // Bus::PageUse has a bit for each
+    if (one && !all.empty()) throw std::runtime_error(core_.where + ": a board has one [core], or several named [core.<name>]");
+    if (all.size() > kMost) throw std::runtime_error(std::format("{}: more than {} cores", cores_.back().where, kMost));
+    if (one) all.push_back(core(core_, "[core]"));
+    if (all.empty()) throw std::runtime_error(file_ + ": the board needs a [core]");
+    return all;
+  }
+
+  CoreSpec core(const Entry& entry, const std::string& what) const {
+    Reader reader(*this, entry, what);
     CoreSpec spec{.type = reader.text("type")};
+    spec.held_in_reset = reader.flag("held_in_reset", false);
     spec.hz = reader.number("hz", 10'000'000'000, spec.hz);
     spec.irq_lines = static_cast<unsigned>(reader.number("irq_lines", 4096, spec.irq_lines));
     spec.params = reader.params();
-    if (spec.hz == 0) throw std::runtime_error(core_.where + ": [core]: hz must not be 0");
+    if (spec.hz == 0) throw std::runtime_error(entry.where + ": " + what + ": hz must not be 0");
     return spec;
   }
 
@@ -323,7 +379,8 @@ class Loader {
                      .base = static_cast<uint32_t>(reader.number("base", kWord)),
                      .size = static_cast<uint32_t>(reader.number("size", kWord)),
                      .writable = reader.flag("writable", true),
-                     .persistent = reader.flag("persistent", false)});
+                     .persistent = reader.flag("persistent", false),
+                     .cores = reader.cores("cores", cores_)});
       reader.finish();
       check_range(entry, "memory", all.back().base, all.back().size);
       check_pages(entry, "memory", all.back().base | all.back().size);
@@ -338,7 +395,8 @@ class Loader {
       Reader reader(*this, entry, "[alias." + entry.name + "]");
       all.push_back({.base = static_cast<uint32_t>(reader.number("base", kWord)),
                      .target = static_cast<uint32_t>(reader.number("target", kWord)),
-                     .size = static_cast<uint32_t>(reader.number("size", kWord))});
+                     .size = static_cast<uint32_t>(reader.number("size", kWord)),
+                     .cores = reader.cores("cores", cores_)});
       reader.finish();
       check_range(entry, "alias", all.back().base, all.back().size);
       check_pages(entry, "alias", all.back().base | all.back().target | all.back().size);
@@ -356,6 +414,8 @@ class Loader {
                      .base = static_cast<uint32_t>(reader.number("base", kWord)),
                      .size = static_cast<uint32_t>(reader.number("size", kWord)),
                      .irqs = reader.numbers("irqs"),
+                     .cores = reader.cores("cores", cores_),
+                     .irq_cores = reader.cores("irq_cores", cores_),
                      .registers = reader.registers()});
       all.back().params = reader.params();
       if (all.back().type != "stub" && !all.back().registers.empty()) {
@@ -394,6 +454,10 @@ class Loader {
     }
   }
 
+  static bool share_a_core(const CoreList& a, const CoreList& b) {
+    return a.empty() || b.empty() || std::ranges::find_first_of(a, b) != a.end();
+  }
+
   // Two memories or two peripherals can't answer at the same address.
   void check_overlaps(const BoardSpec& board) const {
     check_overlaps("memory", board.memories, memories_);
@@ -403,11 +467,13 @@ class Loader {
   static void check_overlaps(const char* kind, std::vector<Spec> all, const std::vector<Entry>& entries) {
     std::ranges::stable_sort(all, {}, &Spec::base);
     for (size_t i = 1; i < all.size(); ++i) {
-      const Spec& low = all[i - 1];
       const Spec& high = all[i];
-      if (uint64_t{low.base} + low.size <= high.base) continue;
-      const auto entry = std::ranges::find(entries, high.name, &Entry::name);
-      throw std::runtime_error(std::format("{}: [{}.{}] overlaps {}", entry->where, kind, high.name, low.name));
+      for (size_t below = i; below-- > 0;) {
+        const Spec& low = all[below];
+        if (uint64_t{low.base} + low.size <= high.base || !share_a_core(low.cores, high.cores)) continue;
+        const auto entry = std::ranges::find(entries, high.name, &Entry::name);
+        throw std::runtime_error(std::format("{}: [{}.{}] overlaps {}", entry->where, kind, high.name, low.name));
+      }
     }
   }
 
@@ -417,9 +483,11 @@ class Loader {
   std::map<const toml::node*, std::string> places_;  // only looked up, never iterated
 
   std::string name_;
+  Time quantum_ = 1;
   std::shared_ptr<const Svd> svd_;
   Unmodelled unmodelled_ = Unmodelled::Stop;
   Entry core_;
+  std::vector<Entry> cores_;  // or several, named
   std::vector<Entry> memories_, aliases_, peripherals_;
 };
 

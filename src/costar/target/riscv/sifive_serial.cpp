@@ -8,6 +8,7 @@
 #include "costar_spi.h"
 #include "costar/target/params.hpp"
 #include "costar/target/riscv/peripherals.hpp"
+#include "costar/target/spi_wire.hpp"
 
 namespace costar::target::riscv {
 
@@ -41,7 +42,9 @@ class SifiveSpi final : public WordPeripheral {
     params.finish();
   }
 
-  std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Channel}}; }
+  std::vector<DeviceSpec> devices() const override {
+    return {{.name = name(), .kind = DeviceKind::Channel, .quantum = kSpiQuantum}};
+  }
   void set_clock(uint64_t hz) override { hz_ = hz; }
 
   void reset() override {

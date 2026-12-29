@@ -9,6 +9,8 @@
 #include <variant>
 #include <vector>
 
+#include "costar/time.hpp"
+
 namespace costar {
 
 using Frame = std::vector<uint8_t>;
@@ -54,6 +56,10 @@ struct DeviceSpec {
   // tells what it does to the pins itself with PinDrive.
   uint32_t pins = 0;
   uint32_t first_pin_register = 0;
+  // Channel: a frame on a wire that takes no time reaches a machine that runs ahead at
+  // the next multiple of this, if it is less than World::set_quantum()'s.  For a bus
+  // whose answers can't wait.
+  Time quantum = kNever;
 };
 
 // What is done to a pin, or to a wire between pins.  The numbers are those of a
@@ -93,6 +99,7 @@ struct Device {
   bool watchdog = false;
   uint32_t pins = 0;  // as DeviceSpec's
   uint32_t first_pin_register = 0;
+  Time quantum = kNever;
 };
 
 // The devices of one machine, addressed by handle (firmware) or name (host).

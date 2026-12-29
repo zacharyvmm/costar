@@ -114,9 +114,10 @@ class Print {
   }
   void put(const Wire& wire) {
     const auto& [endpoints, latency, bits_per_second, bits_per_byte, byte_stream, shared_medium, protocol, usb, faults, echo,
-                 seed, radio, medium_busy_until, sender_busy_until, sent_by] = wire;
+                 seed, radio, quantum, medium_busy_until, sender_busy_until, sent_by] = wire;
     all(endpoints, latency, bits_per_second, bits_per_byte, byte_stream, shared_medium, usb, faults, echo, seed, radio);
     (void)protocol;  // for captures
+    (void)quantum;   // its devices have it
     (void)medium_busy_until, (void)sender_busy_until, (void)sent_by;  // state
   }
   void put(const WiredPin& pin) {
@@ -189,28 +190,28 @@ class Print {
   // ── A machine ───────────────────────────────────────────────────────
 
   void put(const DeviceSpec& device) {
-    const auto& [name, kind, irq, size, watchdog, pins, first_pin_register] = device;
-    all(name, kind, irq, size, watchdog, pins, first_pin_register);
+    const auto& [name, kind, irq, size, watchdog, pins, first_pin_register, quantum] = device;
+    all(name, kind, irq, size, watchdog, pins, first_pin_register, quantum);
   }
   void put(const target::CoreSpec& core) {
-    const auto& [type, hz, irq_lines, params] = core;
-    all(type, hz, irq_lines, params);
+    const auto& [type, hz, irq_lines, params, name, held_in_reset] = core;
+    all(type, hz, irq_lines, params, name, held_in_reset);  // hooks say the name
   }
   void put(const target::MemorySpec& memory) {
-    const auto& [name, base, size, writable, persistent] = memory;
-    all(name, base, size, writable, persistent);
+    const auto& [name, base, size, writable, persistent, cores] = memory;
+    all(name, base, size, writable, persistent, cores);
   }
   void put(const target::AliasSpec& alias) {
-    const auto& [base, target, size] = alias;
-    all(base, target, size);
+    const auto& [base, target, size, cores] = alias;
+    all(base, target, size, cores);
   }
   void put(const target::StubRegister& reg) {
     const auto& [name, offset, value, writable, set, clear, after_reads, after, after_write] = reg;
     all(name, offset, value, writable, set, clear, after_reads, after, after_write);
   }
   void put(const target::PeripheralSpec& peripheral) {
-    const auto& [type, name, base, size, irqs, params, registers] = peripheral;
-    all(type, name, base, size, irqs, params, registers);
+    const auto& [type, name, base, size, irqs, params, cores, irq_cores, registers] = peripheral;
+    all(type, name, base, size, irqs, params, cores, irq_cores, registers);
   }
   void put(const target::Svd::Field& field) {
     const auto& [name, bit, width, values] = field;
@@ -226,8 +227,8 @@ class Print {
   }
   void put(const target::Svd& svd) { all(svd.registers(), svd.blocks()); }
   void put(const target::BoardSpec& board) {
-    const auto& [name, core, memories, aliases, peripherals, svd, unmodelled, serial] = board;
-    all(core, memories, aliases, peripherals, svd, unmodelled, serial);
+    const auto& [name, core, other_cores, memories, aliases, peripherals, svd, unmodelled, serial, quantum] = board;
+    all(core, other_cores, memories, aliases, peripherals, svd, unmodelled, serial, quantum);
     (void)name;  // for messages
   }
   void put(const target::ElfImage::Segment& segment) {

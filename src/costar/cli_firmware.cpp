@@ -1,6 +1,7 @@
 #include "costar/cli_firmware.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <format>
 #include <set>
 #include <span>
@@ -99,7 +100,7 @@ uint32_t gdb_machine(const Scenario& scenario, const std::optional<std::string>&
 
 // ── Observers ─────────────────────────────────────────────────────────
 
-class FirmwareObservers::Observer final : target::SystemWatcher, target::InstructionObserver {
+class FirmwareObservers::Observer final : target::SystemWatcher {
  public:
   Observer(const MachineSpec& spec, Machine& machine, bool coverage, std::optional<fs::path> trace,
            const std::optional<ProfileSpec>& profile, target::Timeline* timeline, uint32_t id)
@@ -115,65 +116,79 @@ class FirmwareObservers::Observer final : target::SystemWatcher, target::Instruc
       if (cpu_.firmware().image.symbols.empty()) {
         throw std::runtime_error("--profile: machine '" + name_ + "' has no symbols: name its ELF in symbols = [...]");
       }
-      profile_.emplace(cpu_.firmware(), spec.target->board, name_,
-                       target::Profile::Settings{.from = profile->from, .until = profile->until, .shortest = profile->shortest}, timeline, id);
+      const target::BoardSpec& board = spec.target->board;
+      const target::Profile::Settings settings{.from = profile->from, .until = profile->until, .shortest = profile->shortest};
+      for (size_t core = 0; core <= board.other_cores.size(); ++core) {
+        profiles_.emplace_back(cpu_.firmware(), board, name_, settings, timeline, id, core);
+      }
     }
   }
   // Also after a start() that failed, and where the run ends in the middle.
   ~Observer() {
     cpu_.watch(nullptr);
-    if (cpu_.system() != nullptr) cpu_.system()->core().observe(nullptr);
+    target::System* const system = cpu_.system();
+    for (size_t core = 0; system != nullptr && core < system->cores(); ++core) system->core(core).observe(nullptr);
   }
   Observer(const Observer&) = delete;
   Observer& operator=(const Observer&) = delete;
 
   void start() {
-    if (profile_) machine_.catch_up();  // or a sleep that began before counts whole
+    if (!profiles_.empty()) machine_.catch_up();  // or a sleep that began before counts whole
     cpu_.watch(this);
   }
 
   const std::vector<fs::path>& elfs() const { return cpu_.firmware().elfs; }
   bool covers() const { return covers_; }
   target::Coverage& coverage() { return coverage_; }
-  const target::Profile& profile() const { return *profile_; }
+  const std::deque<target::Profile>& profiles() const { return profiles_; }
 
   void finish() {
     end_trace();
     if (file_) file_->commit();
-    if (!profile_) return;
+    if (profiles_.empty()) return;
     machine_.catch_up();  // it may sleep until after now
-    profile_->detach();
+    for (target::Profile& profile : profiles_) profile.detach();
   }
 
  private:
   void started(target::System& system) override {
-    if (profile_) profile_->attach(system);
+    cores_.clear();
+    for (target::Profile& profile : profiles_) profile.attach(system);
     if (!covers_ && !file_) return;  // the profile alone sees every instruction
-    if (!system.core().observe(this)) {
+    system.keep_together(true);  // so that the trace is in order
+    for (size_t number = 0; number < system.cores(); ++number) {
+      CoreObserver& observer = *cores_.emplace_back(std::make_unique<CoreObserver>(*this));
+      if (!profiles_.empty()) observer.profile = &profiles_[number];
+      if (file_) observer.trace.emplace(text_, system, lines_, number);
+      if (system.core(number).observe(&observer)) continue;
       throw std::runtime_error("machine '" + name_ + "': this core can't be observed (--coverage, --execution-trace)");
     }
-    if (!file_) return;
-    file_->append(std::format("# {} ns: power on\n", system.now()));
-    trace_.emplace(text_, system, lines_);
+    if (file_) file_->append(std::format("# {} ns: power on\n", system.now()));
   }
   void ended(std::unique_ptr<target::System>) override {
-    if (profile_) profile_->detach();
+    for (target::Profile& profile : profiles_) profile.detach();
     end_trace();
   }
 
-  void executed(uint32_t pc, uint32_t next) override {
-    if (covers_) coverage_.executed(pc, next);
-    if (profile_) profile_->executed(pc, next);
-    if (!trace_) return;
-    trace_->executed(pc, next);
-    constexpr std::streamoff kBlock = 64 * 1024;
-    if (text_.tellp() >= kBlock) write_text();
-  }
+  struct CoreObserver final : target::InstructionObserver {
+    explicit CoreObserver(Observer& all) : all(all) {}
+    void executed(uint32_t pc, uint32_t next) override {
+      if (all.covers_) all.coverage_.executed(pc, next);
+      if (profile != nullptr) profile->executed(pc, next);
+      if (!trace) return;
+      trace->executed(pc, next);
+      constexpr std::streamoff kBlock = 64 * 1024;
+      if (all.text_.tellp() >= kBlock) all.write_text();
+    }
+
+    Observer& all;
+    target::Profile* profile = nullptr;
+    std::optional<target::ExecutionTrace> trace;
+  };
 
   void end_trace() {
-    if (!trace_) return;
-    trace_.reset();  // it writes what it held back
-    write_text();
+    for (const std::unique_ptr<CoreObserver>& core : cores_) core->trace.reset();  // it writes what it held back
+    if (file_) write_text();
   }
   void write_text() {
     file_->append(text_.view());
@@ -188,8 +203,8 @@ class FirmwareObservers::Observer final : target::SystemWatcher, target::Instruc
   target::LineTable lines_;
   std::optional<Output> file_;
   std::ostringstream text_;
-  std::optional<target::ExecutionTrace> trace_;
-  std::optional<target::Profile> profile_;
+  std::vector<std::unique_ptr<CoreObserver>> cores_;
+  std::deque<target::Profile> profiles_;  // of each core
 };
 
 FirmwareObservers::FirmwareObservers(const Scenario& scenario, World& world, const Options& options) {
@@ -234,11 +249,13 @@ void FirmwareObservers::write_profiles() {
     if (file.extension() == ".json") continue;
     std::ostringstream text;
     for (const std::unique_ptr<Observer>& observer : observers_) {
-      if (file.extension() == ".folded") {
-        observer->profile().write_folded(text);
-      } else {
-        if (observer != observers_.front()) text << '\n';
-        observer->profile().write_report(text);
+      for (const target::Profile& profile : observer->profiles()) {
+        if (file.extension() == ".folded") {
+          profile.write_folded(text);
+        } else {
+          if (text.tellp() != 0) text << '\n';
+          profile.write_report(text);
+        }
       }
     }
     write_file(file, text.str());

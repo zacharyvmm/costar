@@ -2,7 +2,8 @@
 
 This is about firmware built for the host. For a target binary (an ELF file for
 Arm or RISC-V), `costar run --gdb PORT` waits for the target's own GDB, which can
-also step backwards ([ARCHITECTURE.md](ARCHITECTURE.md) §7 and §15).
+also step backwards ([ARCHITECTURE.md](ARCHITECTURE.md) §7 and §15). The cores of a
+chip with several are GDB's threads there: `info threads`, `thread 2`, `monitor cores`.
 
 An image built for the host is a shared object loaded into the
 `costar` process (or `costar-grpc`, or your own program). So GDB debugs it

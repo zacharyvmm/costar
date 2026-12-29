@@ -167,9 +167,9 @@ void Coverage::write_lcov(std::ostream& out, const ElfImage& firmware, const Lin
 
 void ExecutionTrace::executed(uint32_t pc, uint32_t next) {
   if (run_ && pc != behind_) end_run();
-  if (!run_) run_ = Run{.started = system_.core().cycles() - 1, .first = pc, .last = pc, .times = 1};
+  if (!run_) run_ = Run{.started = system_.core(core_).cycles() - 1, .first = pc, .last = pc, .times = 1};
   run_->last = pc;
-  const uint32_t half = system_.bus().peek(pc, 2).value_or(0);
+  const uint32_t half = system_.bus(core_).peek(pc, 2).value_or(0);
   const std::array code{static_cast<uint8_t>(half), static_cast<uint8_t>(half >> 8)};
   behind_ = pc + shape_of(code, system_.firmware().machine).length;
   if (next != behind_) end_run();
@@ -192,6 +192,7 @@ void ExecutionTrace::finish() {
 }
 
 void ExecutionTrace::write(const Run& run) {
+  if (system_.cores() > 1) out_ << system_.core_name(core_) << ' ';
   out_ << std::format("{} {:08x}-{:08x}", run.started, run.first, run.last);
   if (const ElfImage::Symbol* symbol = system_.firmware().at(run.first)) {
     out_ << std::format(" {}+0x{:x}", symbol->name, run.first - symbol->address);

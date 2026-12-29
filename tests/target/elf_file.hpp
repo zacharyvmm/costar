@@ -15,7 +15,7 @@ namespace costar::target {
 
 // An executable with one segment, and symbols that are all in it.
 inline std::vector<uint8_t> elf_file(uint16_t machine, uint32_t entry, const std::vector<uint8_t>& code,
-                                     const std::vector<ElfImage::Symbol>& symbols) {
+                                     const std::vector<ElfImage::Symbol>& symbols, uint32_t before_entry = 0) {
   std::string names(1, '\0');
   std::vector<uint32_t> table(4, 0);  // the null symbol
   for (const ElfImage::Symbol& symbol : symbols) {
@@ -32,6 +32,7 @@ inline std::vector<uint8_t> elf_file(uint16_t machine, uint32_t entry, const std
     if (size != 0) std::memcpy(&file[at], data, size);
     return static_cast<uint32_t>(at);
   };
+  const uint32_t address = entry - before_entry;
   const auto code_size = static_cast<uint32_t>(code.size());
   const auto symbols_size = static_cast<uint32_t>(table.size() * 4);
   const uint32_t code_at = append(code.data(), code_size);
@@ -41,7 +42,7 @@ inline std::vector<uint8_t> elf_file(uint16_t machine, uint32_t entry, const std
   put(16, 2, 2), put(18, machine, 2), put(24, entry, 4);
   put(28, 0x40, 4), put(42, 32, 2), put(44, 1, 2);
   put(32, 0x80, 4), put(46, 40, 2), put(48, 3, 2);
-  put(0x40, 1, 4), put(0x44, code_at, 4), put(0x48, entry, 4), put(0x4c, entry, 4), put(0x50, code_size, 4);
+  put(0x40, 1, 4), put(0x44, code_at, 4), put(0x48, address, 4), put(0x4c, address, 4), put(0x50, code_size, 4);
   put(0x54, code_size, 4), put(0x58, 5, 4);
   put(0xa8 + 4, 2, 4), put(0xa8 + 16, symbols_at, 4), put(0xa8 + 20, symbols_size, 4), put(0xa8 + 24, 2, 4);
   put(0xd0 + 4, 3, 4), put(0xd0 + 16, names_at, 4), put(0xd0 + 20, static_cast<uint32_t>(names.size()), 4);

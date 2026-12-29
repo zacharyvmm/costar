@@ -16,6 +16,7 @@
 
 #include "costar/target/board_file.hpp"
 #include "costar/target/nrf/model.hpp"
+#include "costar/target/rp2040/model.hpp"
 #include "costar/target/stm32/model.hpp"
 #include "costar/target/system.hpp"
 
@@ -82,6 +83,11 @@ class TestBoard : private Outside {
           if (r.name == wanted) return model->base() + r.offset;
         }
       }
+      if (const auto* model = dynamic_cast<rp2040::Model*>(system_.find(name))) {
+        for (const rp2040::Register& r : model->registers()) {
+          if (r.name == wanted) return part.base + r.offset;
+        }
+      }
     }
     throw std::invalid_argument("no register " + reg);
   }
@@ -105,7 +111,7 @@ class TestBoard : private Outside {
     return 0;
   }
 
-  bool irq(unsigned line) { return core().lines.contains(line); }
+  bool irq(unsigned line, unsigned core = 0) { return dynamic_cast<SleepingCore&>(system_.core(core)).lines.contains(line); }
   unsigned irq_edges(unsigned line) { return core().edges[line]; }
 
   // Switch on the bus clocks of these parts.
@@ -144,6 +150,8 @@ class TestBoard : private Outside {
   void receive(const std::string& device, Frame frame, uint32_t flags = 0) { system_.receive(device, std::move(frame), flags); }
   void input(const std::string& device, uint32_t reg, uint32_t value) { system_.input(device, reg, value); }
   std::vector<Sent>& sent(const std::string& device) { return sent_[device]; }
+  // What each of them says about the line (costar_uart.h).
+  const std::vector<uint32_t>& sent_flags(const std::string& device) { return sent_flags_[device]; }
   // The bytes of every frame sent on a device so far.
   Frame bytes(const std::string& device) {
     Frame all;
@@ -158,6 +166,8 @@ class TestBoard : private Outside {
 
   // Traces since the last call, as "label: text".
   std::vector<std::string> take_traces() { return std::exchange(traces_, {}); }
+  // The outputs that changed since the last call and the traces, each with its time.
+  std::vector<std::string> take_events() { return std::exchange(events_, {}); }
   // How many `warning`s hold this text.
   int warnings(std::string_view text = "") {
     int found = 0;
@@ -179,7 +189,7 @@ class TestBoard : private Outside {
   static const Catalog& types() {
     static const Catalog all = [] {
       Catalog types = catalog();
-      for (const char* core : {"cortex-m4", "rv32", "rv32imac"}) {
+      for (const char* core : {"cortex-m0plus", "cortex-m4", "rv32", "rv32imac"}) {
         types.cores[core] = [](Chip&, Bus&, const CoreSpec&) { return std::make_unique<SleepingCore>(); };
       }
       return types;
@@ -187,27 +197,32 @@ class TestBoard : private Outside {
     return all;
   }
 
-  void send(Time at, std::string_view device, Frame frame) override {
+  void send(Time at, std::string_view device, Frame frame) override { send_flagged(at, device, std::move(frame), 0); }
+  void send_flagged(Time at, std::string_view device, Frame frame, uint32_t flags) override {
     const std::string name(device);
     sent_[name].push_back({at, frame});
+    sent_flags_[name].push_back(flags);
     if (const auto it = answers_.find(name); it != answers_.end()) {
       for (Frame& reply : it->second(frame)) system_.receive(name, std::move(reply));
     }
   }
   uint32_t medium_of(std::string_view) const override { return medium; }
-  void set_output(Time, std::string_view device, uint32_t reg, uint32_t value) override {
+  void set_output(Time at, std::string_view device, uint32_t reg, uint32_t value) override {
+    events_.push_back(std::format("{} {}.{}={}", at, device, reg, value));
     outputs_[{std::string(device), reg}] = value;
   }
-  void trace(Time, std::string_view label, uint32_t, std::string text) override {
+  void trace(Time at, std::string_view label, uint32_t, std::string text) override {
+    events_.push_back(std::format("{} {}: {}", at, label, text));
     traces_.push_back(std::format("{}: {}", label, text));
   }
   void log(Time, std::string_view) override {}
 
   BoardSpec spec_;
   std::map<std::string, std::vector<Sent>> sent_;
+  std::map<std::string, std::vector<uint32_t>> sent_flags_;
   std::map<std::pair<std::string, uint32_t>, uint32_t> outputs_;
   std::map<std::string, std::function<std::vector<Frame>(const Frame&)>> answers_;
-  std::vector<std::string> traces_;
+  std::vector<std::string> traces_, events_;
   System system_;
 };
 

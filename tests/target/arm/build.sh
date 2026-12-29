@@ -42,11 +42,21 @@ freertos() {
     -semihosting-config enable=on,target=native </dev/null >"data/$name.txt" 2>&1
 }
 
-# stm32 NAME: firmware for an STM32F4 board, which QEMU doesn't have
+# stm32 NAME [SOURCE FLAGS...]: firmware for an STM32F4 board, which QEMU doesn't have
 stm32() {
-  "${CROSS}gcc" -mcpu=cortex-m4 -mthumb -Os -s -ffreestanding -fno-common -nostdlib -Wall -Wextra \
+  name=$1 source=${2:-$1}
+  shift; [ $# -eq 0 ] || shift
+  "${CROSS}gcc" "$@" -mcpu=cortex-m4 -mthumb -Os -s -ffreestanding -fno-common -nostdlib -Wall -Wextra \
     -T programs/program.ld -Wl,--defsym,CODE=0x08000000,--defsym,RAM=0x20000000,--build-id=none,-n,--no-warn-rwx-segments \
-    "programs/$1.c" -o "data/$1.elf"
+    "programs/$source.c" -o "data/$name.elf"
+}
+
+# rp2040 NAME [SOURCE]: firmware for an RP2040, which QEMU doesn't have either
+rp2040() {
+  source=${2:-$1}
+  "${CROSS}gcc" -mcpu=cortex-m0plus -mthumb -Os -s -ffreestanding -fno-common -nostdlib -Wall -Wextra --param=min-pagesize=0 \
+    -T programs/rp2040.ld -Wl,--build-id=none,-n,--no-warn-rwx-segments "programs/$source.c" -lgcc -o "data/$1.elf"
+  python3 programs/rp2040_checksum.py "data/$1.elf"
 }
 
 make_one() {
@@ -66,11 +76,15 @@ make_one() {
       program "$1" trustzone mps2-an505 0x10000000 0x38000000 -mcpu=cortex-m33 -mcmse -mfloat-abi=softfp -mfpu=fpv5-sp-d16 ;;
     freertos) freertos "$1" ;;
     stm32_boots) stm32 "$1" ;;
+    rp2040_cores) rp2040 "$1" ;;
+    links-rp2040) rp2040 "$1" links ;;
+    links-stm32) stm32 "$1" links -DSTM32 ;;
     freertos-tickless) freertos "$1" -DconfigUSE_TICKLESS_IDLE=1 ;;
     *) echo "nothing called $1" >&2; exit 2 ;;
   esac
 }
 
 [ $# -gt 0 ] || set -- m0 m3 m4 m7 m33 exceptions-m0 exceptions-m3 exceptions-m4 exceptions-m7 exceptions-m33 trustzone-m33 \
-  freertos freertos-tickless stm32_boots
+  freertos freertos-tickless stm32_boots rp2040_cores \
+  links-rp2040 links-stm32
 for name; do make_one "$name"; done

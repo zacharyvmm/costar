@@ -46,6 +46,10 @@ class ExceptionObserver {
   virtual void returned() {}
   // `cycles` passed asleep.
   virtual void slept(uint64_t cycles) { (void)cycles; }
+  // With several cores: this one is held in reset now; it starts again at its
+  // reset vector, after standing still since.
+  virtual void held() {}
+  virtual void released() {}
 
  protected:
   ~ExceptionObserver() = default;
@@ -80,11 +84,14 @@ class Core {
   // timer wakes it, UINT64_MAX if nothing of its own will.  Awake: 0.
   virtual uint64_t idle_cycles() const = 0;
   // Let `count` <= idle_cycles() cycles pass asleep, its timers running.
+  // On a chip with several cores also awake, when it has to wait for another.
   virtual void skip(uint64_t count) = 0;
 
   // An external interrupt line changed; also callable from inside a bus
   // access, where it takes effect before the next instruction.
   virtual void set_irq(unsigned line, bool level) = 0;
+  // Another core of the chip signalled an event (Arm's SEV).
+  virtual void receive_event() {}
 
   // ── Debugging ───────────────────────────────────────────────────────
   struct Register {
@@ -103,6 +110,10 @@ class Core {
   // true.  The next run() executes that instruction and goes on.
   virtual void set_breakpoint(uint32_t address, bool on) = 0;
   virtual bool at_breakpoint() const = 0;
+  // Where run() returned like that before a snapshot, from which this core is: the
+  // next one goes on as it would have there.  Nothing to do if at_breakpoint() is in
+  // the core's state.
+  virtual void pass_breakpoint() {}
 
   // Stop after an instruction that reads or writes a byte of [address,
   // address + size), with at_breakpoint() true and watch_hit() saying where.

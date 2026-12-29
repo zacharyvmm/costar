@@ -1,4 +1,5 @@
 #include "costar/target/riscv/hart.hpp"
+#include "costar/target/semihosting_memory.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -51,6 +52,7 @@ Hart::Hart(Chip& chip, Bus& bus, const CoreSpec& spec, std::string_view default_
   mvendorid_ = params.number("mvendorid", 0);
   marchid_ = params.number("marchid", 0);
   mimpid_ = params.number("mimpid", 0);
+  mhartid_ = params.number("mhartid", 0);
   const uint32_t own_interrupts = params.number("xh3irq", 0), priority_bits = params.number("xh3irq_priority_bits", 4);
   if (own_interrupts != 0) hazard3_irqs_.emplace(own_interrupts, priority_bits);
   params.finish();
@@ -148,7 +150,7 @@ struct Hart::Env {
   }
 
   template <class T>
-  COSTAR_RISCV_INLINE Next load(uint32_t address, uint32_t& value) {
+  COSTAR_RISCV_INLINE Next load(uint32_t address, uint32_t& value, int more = 0) {
     const Tlb::Entry& entry = hart.data_tlb_->at(address);
     if (entry.read == tag<T>(address)) [[likely]] {
       T direct;
@@ -157,20 +159,20 @@ struct Hart::Env {
       return Next::Sequential;
     }
     uint32_t slow = 0;
-    const Next next = slowly().load_slowly(address, sizeof(T), slow);
+    const Next next = slowly().load_slowly(address, sizeof(T), slow, more);
     value = slow;
     return next;
   }
 
   template <class T>
-  COSTAR_RISCV_INLINE Next store(uint32_t address, uint32_t value) {
+  COSTAR_RISCV_INLINE Next store(uint32_t address, uint32_t value, int more = 0) {
     const Tlb::Entry& entry = hart.data_tlb_->at(address);
     if (entry.write == tag<T>(address)) [[likely]] {
       const T direct = static_cast<T>(value);
       std::memcpy(entry.memory + offset_of(address), &direct, sizeof direct);
       return Next::Sequential;
     }
-    return slowly().store_slowly(address, sizeof(T), value);
+    return slowly().store_slowly(address, sizeof(T), value, more);
   }
 
   template <class F>
@@ -198,6 +200,10 @@ struct Hart::Env {
   Next csr(const Insn& insn, uint32_t operand, CsrOp op, bool writes) {
     return slowly().access_csr(insn, operand, op, writes);
   }
+  void reserved(uint32_t address) { hart.bus_.reserve(address, 4); }
+  bool claim_reservation() { return slowly().bus_.claim_reservation(); }
+  bool reservation_lost() const { return hart.bus_.reservation_lost(); }
+  bool held() const { return hart.bus_.held() != Bus::Held::No; }
   Next mret() { return slowly().return_from_trap(); }
   Next wfi() { return slowly().wait_for_interrupt(); }
   Next ecall() {
@@ -316,7 +322,7 @@ leave:
   } else if (next == Next::Leave) {
     state_.pc = pc + length;
   }
-  observe(state_.pc);
+  if (bus_.held() == Bus::Held::No) observe(state_.pc);
   return;
 
 fetch_failed:
@@ -335,7 +341,7 @@ finish:
 
 bool Hart::executable(uint32_t address) {
   constexpr uint32_t kParcel = 2;
-  const bool there = bus_.direct_read(address, kParcel) != nullptr;
+  const bool there = bus_.fetch(address, kParcel) != nullptr;
   if (there && pmp_.allows(address, kParcel, kExecute, privilege_)) return true;
   raise(Cause::FetchFault, address);
   return false;
@@ -345,7 +351,7 @@ bool Hart::executable(uint32_t address) {
 // executed, with the exception raised.
 const Insn* Hart::find_code(uint32_t pc) {
   const uint32_t page = page_of(pc);
-  const uint8_t* memory = bus_.direct_read(page, Bus::kPageSize);
+  const uint8_t* memory = bus_.fetch(page, Bus::kPageSize);
   const std::optional<uint8_t> permissions = pmp_.uniform_permissions(page, Bus::kPageSize, privilege_);
   const bool whole_page = memory != nullptr && permissions && (*permissions & kExecute) != 0;
   if (!whole_page) return decode_alone(pc);
@@ -358,6 +364,7 @@ const Insn* Hart::find_code(uint32_t pc) {
 
 CodePage& Hart::code_page(uint32_t page, const uint8_t* memory) {
   if (!code_.holds(memory)) {  // stores to it must be noticed from now on
+    bus_.holds_code(page);
     for (Tlb& tlb : tlbs_) {
       for (Tlb::Entry& entry : tlb.entries) {
         if (entry.memory == memory) entry.write = Tlb::kNothing;
@@ -372,7 +379,7 @@ CodePage& Hart::code_page(uint32_t page, const uint8_t* memory) {
 }
 
 const Insn* Hart::decode_here(uint32_t pc) {
-  const uint8_t* memory = bus_.direct_read(page_of(pc), Bus::kPageSize);
+  const uint8_t* memory = bus_.fetch(page_of(pc), Bus::kPageSize);
   if (memory == nullptr) return decode_alone(pc);
   const uint32_t offset = offset_of(pc);
   uint32_t bits = halfword_at(memory + offset);
@@ -391,10 +398,10 @@ const Insn* Hart::decode_here(uint32_t pc) {
 // part, if at all.  It is decoded again each time.
 const Insn* Hart::decode_alone(uint32_t pc) {
   if (!executable(pc)) return nullptr;
-  uint32_t bits = halfword_at(bus_.direct_read(pc, 2));
+  uint32_t bits = halfword_at(bus_.fetch(pc, 2));
   if (instruction_length(bits) == 4) {
     if (!executable(pc + 2)) return nullptr;
-    bits |= uint32_t{halfword_at(bus_.direct_read(pc + 2, 2))} << 16;
+    bits |= uint32_t{halfword_at(bus_.fetch(pc + 2, 2))} << 16;
   }
   alone_[0] = decode(bits, isa_);
   if (breakpoints_.contains(pc)) {
@@ -451,7 +458,14 @@ std::optional<uint32_t> Hart::forbidden_part(uint32_t address, unsigned width, A
   return std::nullopt;
 }
 
-Next Hart::load_slowly(uint32_t address, unsigned width, uint32_t& value) {
+// Whether an instruction may make all of its accesses, or has to be held: this
+// one, and `more` words after it, or before it if that is negative.
+bool Hart::claim(uint32_t address, unsigned width, int more, bool write) {
+  const auto words = static_cast<uint32_t>(more < 0 ? -more : more);
+  return bus_.claim(more < 0 ? address - 4 * words : address, width + 4 * words, write);
+}
+
+Next Hart::load_slowly(uint32_t address, unsigned width, uint32_t& value, int more) {
   if (address % width != 0 && !misaligned_allowed_) return raise(Cause::LoadMisaligned, address);
   const uint32_t aligned_page = address & (Tlb::kPageMask | (width - 1));
   const bool at_device = data_tlb_->at(address).device_read == aligned_page;
@@ -459,6 +473,7 @@ Next Hart::load_slowly(uint32_t address, unsigned width, uint32_t& value) {
     const std::optional<uint32_t> forbidden = forbidden_part(address, width, kRead);
     if (forbidden) return raise(Cause::LoadFault, *forbidden);
   }
+  if (more != 0 && !claim(address, width, more, false)) return Next::Trap;
   if (!bus_.read(address, width, value)) return raise(Cause::LoadFault, address);
   check_watchpoints(address, width, Watch::Read);
   if (!at_device) cache_data_page(address, kRead);
@@ -469,13 +484,14 @@ Next Hart::load_for_atomic(uint32_t address, uint32_t& value) {
   constexpr unsigned kWidth = 4;
   const bool allowed = pmp_.allows(address, kWidth, kRead, data_privilege_) &&
                        pmp_.allows(address, kWidth, kWrite, data_privilege_);
+  if (allowed && !bus_.claim(address, kWidth, true)) return Next::Trap;  // before the read
   if (!allowed || !bus_.read(address, kWidth, value)) return raise(Cause::StoreFault, address);
   check_watchpoints(address, kWidth, Watch::Read);
   cache_data_page(address, kRead);
   return Next::Sequential;
 }
 
-Next Hart::store_slowly(uint32_t address, unsigned width, uint32_t value) {
+Next Hart::store_slowly(uint32_t address, unsigned width, uint32_t value, int more) {
   if (address % width != 0 && !misaligned_allowed_) return raise(Cause::StoreMisaligned, address);
   const uint32_t aligned_page = address & (Tlb::kPageMask | (width - 1));
   const bool at_device = data_tlb_->at(address).device_write == aligned_page;
@@ -483,6 +499,7 @@ Next Hart::store_slowly(uint32_t address, unsigned width, uint32_t value) {
     const std::optional<uint32_t> forbidden = forbidden_part(address, width, kWrite);
     if (forbidden) return raise(Cause::StoreFault, *forbidden);
   }
+  if (more != 0 && !claim(address, width, more, true)) return Next::Trap;
   storing_ = true;
   const bool stored = bus_.write(address, width, value);
   storing_ = false;
@@ -498,11 +515,11 @@ void Hart::memory_changed(uint32_t address, uint32_t size) {
   for (uint64_t at = address; at < end;) {
     const uint32_t page = page_of(static_cast<uint32_t>(at));
     const auto part = static_cast<uint32_t>(std::min(end, uint64_t{page} + Bus::kPageSize) - at);
-    const uint8_t* memory = bus_.direct_read(page, Bus::kPageSize);
+    const uint8_t* memory = bus_.fetch(page, Bus::kPageSize);
     code_.remapped(page, memory);
     for (Tlb& tlb : tlbs_) {
       Tlb::Entry& entry = tlb.at(page);
-      if (entry.page == page && entry.memory != memory) entry = {};
+      if (entry.page == page && (entry.memory != memory || bus_.only_shown())) entry = {};
     }
     if (memory != nullptr) code_.written(memory, offset_of(static_cast<uint32_t>(at)), part);
     if (tier_ && tier_->remapped(page, memory)) {
@@ -513,8 +530,9 @@ void Hart::memory_changed(uint32_t address, uint32_t size) {
     at += part;
   }
   // Whether our own stores come through here depends on the caches, so they
-  // must leave the reservation alone.
-  const bool breaks_reservation = !storing_ && state_.reservation < end && address < uint64_t{state_.reservation} + 4;
+  // must leave the reservation alone.  Those of a core that is ahead come too
+  // early: with several, SC.W asks the bus.
+  const bool breaks_reservation = !storing_ && !bus_.shared() && state_.reservation < end && address < uint64_t{state_.reservation} + 4;
   if (breaks_reservation) state_.reservation = State::kNoReservation;
 }
 
@@ -587,10 +605,10 @@ translate::Loaded Hart::load_for_tier(translate::Context& context, uint32_t addr
   Env env{hart, left, pc};
   uint32_t value = 0;
   Next next;
-  switch (how) {
+  switch (how & 0xFFFF) {
     case 1: next = env.load<uint8_t>(address, value); break;
     case 2: next = env.load<uint16_t>(address, value); break;
-    case 4: next = env.load<uint32_t>(address, value); break;
+    case 4: next = env.load<uint32_t>(address, value, static_cast<int16_t>(how >> 16)); break;
     default: next = env.slowly().load_for_atomic(address, value);
   }
   return {value, hart.outcome(next)};
@@ -600,10 +618,10 @@ translate::Outcome Hart::store_for_tier(translate::Context& context, uint32_t ad
                                         uint32_t pc, uint64_t left) {
   Hart& hart = hart_of(context);
   Env env{hart, left, pc};
-  switch (how) {
+  switch (how & 0xFFFF) {
     case 1: return hart.outcome(env.store<uint8_t>(address, value));
     case 2: return hart.outcome(env.store<uint16_t>(address, value));
-    default: return hart.outcome(env.store<uint32_t>(address, value));
+    default: return hart.outcome(env.store<uint32_t>(address, value, static_cast<int16_t>(how >> 16)));
   }
 }
 
@@ -645,6 +663,12 @@ Next Hart::raise(Cause cause, uint32_t value) {
 }
 
 void Hart::take_exception(uint32_t pc) {
+  if (bus_.held() != Bus::Held::No) {  // none: the instruction has to wait for another core
+    --cycles_;
+    state_.pc = pc;
+    if (breakpoints_.contains(pc)) passed_breakpoint_ = pc;
+    return request_stop();
+  }
   ++not_retired_;
   state_.pc = pc;
   const auto cause = static_cast<uint32_t>(exception_.cause);
@@ -718,7 +742,7 @@ std::optional<uint32_t> Hart::returns_to() const {
 // The CLIC's hardware vectoring: jumps to the address at `address`, which is
 // fetched like an instruction.
 void Hart::vector_through(uint32_t address) {
-  const uint8_t* vector = bus_.direct_read(address, 4);
+  const uint8_t* vector = bus_.fetch(address, 4);
   if (vector != nullptr && pmp_.allows(address, 4, kExecute, privilege_)) {
     std::memcpy(&state_.pc, vector, 4);
     state_.pc &= ~1u;
@@ -763,6 +787,7 @@ Next Hart::wait_for_interrupt() {
 Next Hart::environment_break(uint32_t pc) {
   if (semihosting_enabled_ && is_semihosting_call(pc)) {
     constexpr uint8_t kA0 = 10, kA1 = 11;
+    if (!claim_for_semihosting(bus_, state_.x[kA0], state_.x[kA1])) return Next::Trap;
     state_.x[kA0] = semihosting_.call(state_.x[kA0], state_.x[kA1]);
     return Next::Leave;
   }

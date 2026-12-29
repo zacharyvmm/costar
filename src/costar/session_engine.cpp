@@ -297,7 +297,7 @@ void LocalEngine::check_still_there(uint32_t machine) const {
     const Input& before = r.input;
     if (r.dropped || before.target.machine != machine || before.at > world_->now()) continue;
     const bool leaves = before.kind == Input::Kind::ReturnFromCall || before.kind == Input::Kind::Power ||
-                        (before.kind == Input::Kind::WriteCpuRegister && before.symbol == "pc");
+                        (before.kind == Input::Kind::WriteCpuRegister && (before.symbol == "pc" || before.symbol.ends_with(".pc")));
     if (leaves) throw std::invalid_argument("the machine has just been told to go on elsewhere: run to a function first");
   }
 }

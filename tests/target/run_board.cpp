@@ -22,6 +22,8 @@
 //     --peer ELF         a second board like the first runs this; the devices
 //                        in the other options are its if they start with
 //                        "peer:", as in --link usart1=peer:usart1
+//     --hold MS          the first board's reset button is held down for MS, so
+//                        that the second one is ready before it
 //     --watch A          print a register whenever it changes, with how many
 //                        times it had that value: "gpiod.28 = 1 (#2)"
 //     --at MS:A=V        set a register at a time: "100:gpioa.16=1"
@@ -88,6 +90,7 @@ struct Expected {
 struct Options {
   std::string console;
   std::string until, fail, peer;
+  Time hold_ms = 0;
   uint64_t ms = 10'000;
   bool trace = false;
   translate::Mode translate = translate::Mode::Off;
@@ -276,6 +279,7 @@ int run(int argc, char** argv) {
     const std::string value = argv[i];
     if (option == "--console") options.console = value;
     else if (option == "--peer") options.peer = value;
+    else if (option == "--hold") options.hold_ms = std::stoull(value);
     else if (option == "--until") options.until = value;
     else if (option == "--fail") options.fail = value;
     else if (option == "--ms") options.ms = std::stoull(value);
@@ -358,15 +362,21 @@ int run(int argc, char** argv) {
   // virtual time that anything happens in.
   Time settled_at = kNever;  // when --steady is over
   uint64_t settled_changes = 0;
+  Time let_go = options.hold_ms == 0 ? kNever : options.hold_ms * 1'000'000;
+  if (let_go != kNever) system.hold_in_reset(true);
   while (!system.stopped() && system.now() < end) {
     const Time input_due = next_input == options.inputs.end() ? kNever : next_input->at;
     const Time peer_due = peer && !peer->stopped() ? peer->next_event() : kNever;
-    const Time due = std::min({system.next_event(), peer_due, terminal.next_edge(), next_key, input_due, std::max(type_due(), Time{system.now()}), end});
+    const Time due = std::min({system.next_event(), peer_due, terminal.next_edge(), next_key, input_due, let_go, std::max(type_due(), Time{system.now()}), end});
     const Time until = std::max(system.now() + 1'000, due);
     system.run(until);
     // run() also returns where a frame was sent
     while (peer && !peer->stopped() && peer->now() < system.now()) peer->run(system.now());
     terminal.edges(system.now());
+    if (system.now() >= let_go) {
+      system.hold_in_reset(false);
+      let_go = kNever;
+    }
     for (; next_input != options.inputs.end() && next_input->at <= system.now(); ++next_input) {
       input(next_input->to, next_input->value);
     }

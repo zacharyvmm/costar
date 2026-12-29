@@ -167,6 +167,11 @@ class Cpu {
   // at_breakpoint() true until it runs again.
   virtual void set_breakpoint(uint64_t /*address*/, bool /*on*/) { throw_unsupported("breakpoints"); }
   virtual bool at_breakpoint() const { return false; }
+  // If it stands at one: the next run() goes on from there, also in a CPU that was
+  // restored there, which would stop once more.
+  virtual void pass_breakpoint() {}
+  // Which of its cores stands there, or comes next.
+  virtual size_t present_core() const { return 0; }
 
  protected:
   // What it runs, for messages: "an image built for the host".
