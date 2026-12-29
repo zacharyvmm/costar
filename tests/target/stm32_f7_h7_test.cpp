@@ -316,6 +316,50 @@ TEST_CASE("stm32h7 fmc: startup code closes the first bank, but there is no memo
   CHECK(board.unsupported("external memory (BCR1)"));
 }
 
+// ── H7: the AXI interconnect ──────────────────────────────────────────
+
+TEST_CASE("stm32h7 axi: TARG7_FN_MOD keeps its two override bits until a reset") {
+  constexpr uint32_t kTarg7FnMod = 0x5100'8108;
+  for (const char* const name : {"nucleo_h743zi", "nucleo_h753zi"}) {
+    CAPTURE(name);
+    TestBoard board(name);
+    CHECK(board.read(kTarg7FnMod) == 0);
+    board.write(kTarg7FnMod, board.read(kTarg7FnMod) | 1);  // as Hubris and NuttX do
+    CHECK(board.read(kTarg7FnMod) == 1);
+    const auto limited = board.system().save();
+    board.write(kTarg7FnMod, 0xFFFF'FFFF);
+    CHECK(board.read(kTarg7FnMod) == 3);  // the others are reserved
+    board.system().restore(limited);
+    CHECK(board.read(kTarg7FnMod) == 1);
+    board.system().reset();
+    CHECK(board.read(kTarg7FnMod) == 0);
+    CHECK(board.warnings() == 0);
+    CHECK_FALSE(board.unsupported(""));
+  }
+}
+
+TEST_CASE("stm32h7 axi: the registers around TARG7_FN_MOD still stop the machine") {
+  struct Case {
+    uint32_t address;
+    const char* part;
+  };
+  // The block's first and last word, TARG7_FN_MOD2, both neighbours, and TARG1's and INI1's FN_MOD.
+  for (const auto& [address, part] : {Case{0x5100'0000, "axi:"}, Case{0x5100'2108, "axi:"}, Case{0x5100'8024, "axi:"},
+                                      Case{0x5100'8104, "axi:"}, Case{0x5100'810C, "axi_after_targ7:"},
+                                      Case{0x5104'2108, "axi_after_targ7:"}, Case{0x510F'FFFC, "axi_after_targ7:"}}) {
+    for (const char* const name : {"nucleo_h743zi", "nucleo_h753zi"}) {
+      for (const bool writes : {false, true}) {
+        CAPTURE(name);
+        CAPTURE(address);
+        CAPTURE(writes);
+        TestBoard board(name);
+        if (writes) board.write(address, 1); else board.read(address);
+        CHECK(board.unsupported(part));
+      }
+    }
+  }
+}
+
 // ── H7: clocks and flash ──────────────────────────────────────────────
 
 TEST_CASE("stm32h7 rcc: 480 MHz, and what the domains get of it") {

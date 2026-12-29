@@ -72,7 +72,7 @@ struct CortexM::LoopView final : LoopHost {
     return core.config_.has_bitband && (address >> 25 == 0x11 || address >> 25 == 0x21);
   }
   bool allowed(uint32_t address, unsigned size, bool write) const {
-    if (is_bit_band_alias(address)) return false;
+    if (is_bit_band_alias(address) || core.in_disabled_tcm(address)) return false;
     return core.is_allowed(write, address) && core.allowed_near(address, write).last - address >= size - 1;
   }
 };

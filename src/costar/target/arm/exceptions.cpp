@@ -453,7 +453,7 @@ uint8_t* CortexM::direct_frame(const StackName& stack, uint32_t frame, bool writ
 // Vector[]
 CortexM::Raised CortexM::read_vector(unsigned number, bool secure, uint32_t& vector) {
   const uint32_t address = bank_[secure].vtor + 4 * number;
-  if (const uint8_t* const memory = isa_.security ? nullptr : bus_.direct_read(address, 4)) {
+  if (const uint8_t* const memory = isa_.security || in_disabled_tcm(address) ? nullptr : bus_.direct_read(address, 4)) {
     std::memcpy(&vector, memory, 4);
     return {};
   }

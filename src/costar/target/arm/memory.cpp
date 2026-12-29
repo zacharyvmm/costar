@@ -228,6 +228,7 @@ CortexM::Raised CortexM::reach(Access kind, bool write, uint32_t address, unsign
 // The bus, and what the core puts before it: the bit-band aliases, where a
 // word stands for a bit.
 bool CortexM::bus_access(bool write, uint32_t address, unsigned size, uint32_t& value) {
+  if (in_disabled_tcm(address)) return false;
   const uint32_t region = address >> 25;
   const bool bit_band = config_.has_bitband && (region == 0x22000000 >> 25 || region == 0x42000000 >> 25);
   if (!bit_band) return write ? bus_.write(address, size, value) : bus_.read(address, size, value);
@@ -317,6 +318,7 @@ bool CortexM::is_allowed(bool write, uint32_t address) {
 // An access that is_allowed() was made: let the next ones like it go to the
 // host's memory.
 void CortexM::remember(bool write, uint32_t address) {
+  if (in_disabled_tcm(address)) return;  // it failed, and CCR.BFHFNMIGN ignored that
   const uint8_t* host = write ? bus_.direct_write(address & ~(Bus::kPageSize - 1), 1)
                               : bus_.direct_read(address & ~(Bus::kPageSize - 1), 1);
   if (host == nullptr) return;
