@@ -3786,6 +3786,10 @@ Measured with QEMU 10.2.1 on a quiet laptop (Core i7-1065G7):
 models are in `src/costar/target/nrf/`, from the chips' product specifications.
 What §16 says about board files, mistakes, time and the outside holds here too.
 
+- **Bluetooth address.** By default each machine gets its own factory identity.
+  For a test that expects a particular peer, set `device_address = 0xC000AABBCCDD`
+  under `[peripheral.ficr]` on that peer's board. This sets the two `DEVICEADDR`
+  words without changing the chip's other identity registers.
 - **Tasks, events and shortcuts** are common to all of these peripherals, so
   `Model` has them: a model says what a task does, and calls `event()`. An event
   first starts the tasks that its shortcuts and PPI name, at the same instant and in
