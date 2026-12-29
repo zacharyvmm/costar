@@ -342,6 +342,16 @@ class Fdcan final : public Model {
     }
   }
 
+  std::optional<Time> steady_until(uint32_t offset) const override {
+    const uint32_t reg = name_of(offset);
+    if (reg == PSR) {
+      if ((reg_(PSR) & 0x7F07) != 0x707) return std::nullopt;  // reading changes it
+      return on_bus() && chip_.now() < on_bus_at_ ? on_bus_at_ : kNever;
+    }
+    const bool counts = (reg == IR && bits(reg_(TSCC), 0, 2) == 1) || reg == TSCV || reg == ECR;
+    return counts ? std::nullopt : std::optional(kNever);
+  }
+
   uint32_t on_read(uint32_t offset) override {
     const uint32_t result = value(offset);
     if (offset == PSR) reg_(PSR) = (reg_(PSR) & ~0x7800u) | 0x707;  // reading sets LEC to "no change"
@@ -859,6 +869,7 @@ class ClockCalibration final : public Model {
   static constexpr uint32_t kConfig = 0x04;
   static constexpr uint32_t kBypass = bit(6), kReset = bit(31);
 
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   void on_write(uint32_t reg, uint32_t value) override {
     if (reg != kConfig) return;
     if ((value & kReset) != 0) return reset();

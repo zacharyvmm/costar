@@ -118,9 +118,12 @@ class Lptim final : public Model {
   // Counts that are over now, since the clock was set.
   uint64_t counts(Time now) const { return clock_.ticks(now) / prescaler(); }
 
+  // Whether time makes it count, rather than an input.
+  bool counts_clock() const { return running_ && !counts_input() && clock_.hz != 0; }
+
   // Bring the counter, and the flags of what it passed, up to now.
   void sync() {
-    if (!running_ || counts_input() || clock_.hz == 0) return;
+    if (!counts_clock()) return;
     const uint64_t now = counts(chip_.now());
     uint64_t passed = now - ticks_;
     ticks_ = now;
@@ -218,6 +221,18 @@ class Lptim final : public Model {
     return result;
   }
 
+  // The counter changes at every count, the flags at some of them.
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    if (reg == CNT && (reg_(CR) & kResetByRead) != 0) return std::nullopt;
+    if (!counts_clock()) return kNever;
+    const uint64_t passed = counts(chip_.now()) - ticks_, to_event = counts_to_event();
+    if (passed >= to_event) return std::nullopt;  // it has come, but nobody has looked
+    return clock_.at((ticks_ + (reg == CNT ? passed + 1 : to_event)) * prescaler());
+  }
+  uint32_t steady_value(uint32_t reg) const override {
+    return reg == CNT && counts_clock() ? count_ + static_cast<uint32_t>(counts(chip_.now()) - ticks_) : value(reg);
+  }
+
   uint32_t value(uint32_t reg) const override {
     if (reg == CNT) return count_;
     if (reg == ICR) return 0;
@@ -307,7 +322,7 @@ class Lptim final : public Model {
     show_output();
     Time next = std::min(loaded_at_[0], loaded_at_[1]);
     const uint32_t wanted = reg_(IER) & ~reg_(ISR) & (kCompare | kReloadMatch);
-    if (running_ && !counts_input() && clock_.hz != 0 && (wanted != 0 || once_)) {
+    if (counts_clock() && (wanted != 0 || once_)) {
       next = std::min(next, clock_.at((ticks_ + counts_to_event()) * prescaler()));
     }
     chip_.schedule(*this, next);
@@ -317,7 +332,7 @@ class Lptim final : public Model {
 
   void show_output() {
     std::array<uint32_t, 3> output{};
-    if (running_ && !counts_input() && clock_.hz != 0 && compare_ < reload_) {
+    if (counts_clock() && compare_ < reload_) {
       const auto nanoseconds = [&](uint64_t count) {
         return static_cast<uint32_t>(std::min<Time>(ticks_to_ns(count * prescaler(), clock_.hz), UINT32_MAX));
       };

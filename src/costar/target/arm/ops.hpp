@@ -42,8 +42,10 @@
 //     state is written back);
 //   - acts on the Flow returned.
 
+#include <array>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 
 #include "costar/target/arm/decode.hpp"
 #include "costar/target/arm/fp.hpp"
@@ -516,16 +518,17 @@ COSTAR_OP(Umaal) {
 
 // `amount`: bit 1 takes rn's top half, bit 0 rm's.
 COSTAR_OP(SmlaHalf) {
-  const int64_t product = half(reg(c.s, i.rn), (i.amount & 2) != 0) * half(reg(c.s, i.rm), (i.amount & 1) != 0);
-  const int64_t result = product + static_cast<int32_t>(reg(c.s, i.ra));
-  overflow_to_q(c.s, result);
+  const auto product =
+      static_cast<int32_t>(half(reg(c.s, i.rn), (i.amount & 2) != 0) * half(reg(c.s, i.rm), (i.amount & 1) != 0));
+  int32_t result;
+  c.s.q |= uint32_t{__builtin_add_overflow(product, static_cast<int32_t>(reg(c.s, i.ra)), &result)};
   c.s.r[i.rd] = static_cast<uint32_t>(result);
   return Flow::Next;
 }
 COSTAR_OP(SmlaWide) {
   const int64_t product = int64_t{static_cast<int32_t>(reg(c.s, i.rn))} * half(reg(c.s, i.rm), (i.amount & 1) != 0);
-  const int64_t result = (product >> 16) + static_cast<int32_t>(reg(c.s, i.ra));
-  overflow_to_q(c.s, result);
+  int32_t result;
+  c.s.q |= uint32_t{__builtin_add_overflow(static_cast<int32_t>(product >> 16), static_cast<int32_t>(reg(c.s, i.ra)), &result)};
   c.s.r[i.rd] = static_cast<uint32_t>(result);
   return Flow::Next;
 }
@@ -706,13 +709,29 @@ COSTAR_ALWAYS_INLINE void each_register(const Function& f) {
     each_register<list & (list - 1)>(f);
   }
 }
+// In a register list.  std::popcount() calls a function where the host may not
+// have an instruction for it.
+inline constexpr auto kOnes = [] {
+  std::array<uint8_t, 256> ones{};
+  for (uint32_t byte = 0; byte < 256; ++byte) ones[byte] = static_cast<uint8_t>(std::popcount(byte));
+  return ones;
+}();
+constexpr uint32_t count_registers(uint32_t list) { return uint32_t{kOnes[list & 0xFF]} + kOnes[list >> 8 & 0xFF]; }
+
 COSTAR_OP(Ldm) {
-  const Block block = block_of(c.s, i, static_cast<uint32_t>(std::popcount(i.imm)));
+  const uint32_t words = count_registers(i.imm);
+  const Block block = block_of(c.s, i, words);
   if (i.has(Insn::kWriteback) && !within_limit(c, i.rn, block.updated)) return Flow::Fault;
   uint32_t values[16];
   unsigned count = 0;
   if constexpr (KnowsBlock<Cpu>) {
     if (!c.template load_block<std::popcount(Cpu::kBlock)>(block.start, values)) return Flow::Fault;
+  } else if (const uint8_t* const memory = c.block_to_load(block.start, words)) {
+    for (; count < words; ++count) {
+      uint32_t word;  // memcpy() into an array whose end the compiler knows may be a call that checks it
+      std::memcpy(&word, memory + 4 * count, 4);
+      values[count] = word;
+    }
   } else {
     uint32_t address = block.start;
     auto left = static_cast<uint32_t>(std::popcount(i.imm));
@@ -735,13 +754,18 @@ COSTAR_OP(Ldm) {
   return flow;
 }
 COSTAR_OP(Stm) {
-  const Block block = block_of(c.s, i, static_cast<uint32_t>(std::popcount(i.imm)));
+  const uint32_t words = count_registers(i.imm);
+  const Block block = block_of(c.s, i, words);
   if (i.has(Insn::kWriteback) && !within_limit(c, i.rn, block.updated)) return Flow::Fault;
   if constexpr (KnowsBlock<Cpu>) {
     uint32_t values[16];
     unsigned count = 0;
     each_register<Cpu::kBlock>([&](unsigned n) __attribute__((always_inline)) { values[count++] = c.s.r[n]; });
     if (!c.template store_block<std::popcount(Cpu::kBlock)>(block.start, values)) return Flow::Fault;
+  } else if (uint8_t* memory = c.block_to_store(block.start, words)) {
+    for (uint32_t list = i.imm; list != 0; list &= list - 1, memory += 4) {
+      std::memcpy(memory, &c.s.r[std::countr_zero(list)], 4);
+    }
   } else {
     uint32_t address = block.start;
     auto left = static_cast<uint32_t>(std::popcount(i.imm));

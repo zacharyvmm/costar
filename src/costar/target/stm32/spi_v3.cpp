@@ -166,6 +166,8 @@ class SpiV3 final : public SpiBus {
     return data;
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override { return reg == RXDR ? std::nullopt : std::optional(kNever); }
+
   uint32_t on_read(uint32_t reg) override {
     if (reg != RXDR) return value(reg);
     const size_t frames = std::max(1u, access_width() / frame_bytes());

@@ -224,6 +224,7 @@ class System final : private Chip {
     std::string name;
     CoreSpec spec;
     std::shared_ptr<translate::Translation> translation = {};
+    unsigned translations = 0;  // of Translation::made(), that the core has had
     bool stands = false;  // at a breakpoint that a debugger wants, before its instruction
     // The rest only with several cores.
     Clock clock = {};           // not that of the present one: that is in the System
@@ -259,6 +260,10 @@ class System final : private Chip {
   friend class PartChip;
 
   // Chip, for the peripherals and the core.
+  // Of the present core.  Rounded up: the first cycle not before `at`.
+  uint64_t cycles_until(Time at) const override {
+    return cycles_until(Clock{hz_, base_cycles_, base_time_}, core_->cycles(), at);
+  }
   void set_irq(unsigned line, bool level) override;
   void set_irq_of(unsigned core, unsigned line, bool level) override;
   Time dma_waits_until(uint32_t address, uint32_t size, bool write) override {
@@ -273,6 +278,7 @@ class System final : private Chip {
   void signal_event() override;
   void schedule(Peripheral& peripheral, Time at) override;
   Time undisturbed_until() const override;
+  void work_beside(const Waiter& waiter) override;
   bool dma_read(uint32_t address, std::span<uint8_t> to) override { return read_for_dma(0, address, to); }
   bool dma_write(uint32_t address, std::span<const uint8_t> from) override { return write_for_dma(0, address, from); }
   std::optional<Time> program(uint32_t address, std::span<const uint8_t> bytes) override {
@@ -315,10 +321,9 @@ class System final : private Chip {
   void run_deadlines();
   void follow_sleep();
   void find_next_deadline();
+  Part& part_of(const Peripheral& peripheral);
   Time time_at(uint64_t cycles) const { return time_at(Clock{hz_, base_cycles_, base_time_}, cycles); }
   static Time time_at(const Clock& clock, uint64_t cycles);
-  // Rounded up: the first cycle not before `at`.
-  uint64_t cycles_until(Time at) const { return cycles_until(Clock{hz_, base_cycles_, base_time_}, core_->cycles(), at); }
   static uint64_t cycles_until(const Clock& clock, uint64_t cycles, Time at);
   void rebase();
   Peripheral& owner_of(std::string_view device) const;
@@ -369,7 +374,8 @@ class System final : private Chip {
   std::vector<Lane> lanes_;  // the cores, in board order
   std::vector<Part> parts_;  // in board order
   Core* core_ = nullptr;     // the present one: that runs, or ran last
-  std::shared_ptr<translate::Translation> translation_;  // until the present core has it
+  std::shared_ptr<translate::Translation> translation_;  // until the present core has all of it
+  uint64_t until_report_ = 0;  // to it: instructions
 
   struct Watched {
     uint32_t address, size;
@@ -390,6 +396,7 @@ class System final : private Chip {
   uint64_t pause_at_ = kNoPause;  // in cycles()
   Time next_deadline_ = kNever;
   Time horizon_ = 0;  // of the present run
+  size_t last_scheduled_ = 0;  // in parts_: most often it is the next one, too
   bool sent_ = false;
   Time sent_at_ = 0;   // the first time in a run
   bool reset_requested_ = false;

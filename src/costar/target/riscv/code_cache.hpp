@@ -18,7 +18,9 @@ inline constexpr Op kNotDecoded = static_cast<Op>(kInstructionOps);         // d
 inline constexpr Op kEndOfPage = static_cast<Op>(kInstructionOps + 1);      // go to the next page
 inline constexpr Op kBreakpointHere = static_cast<Op>(kInstructionOps + 2);
 inline constexpr Op kTranslatedHere = static_cast<Op>(kInstructionOps + 3);  // enter translated code
-inline constexpr unsigned kInterpreterOps = kInstructionOps + 4;
+// A branch back in a loop that may only wait; which one, Insn::rm says.
+inline constexpr Op kWaitingHere = static_cast<Op>(kInstructionOps + 4);
+inline constexpr unsigned kInterpreterOps = kInstructionOps + 5;
 
 // The decoded instructions of one Bus page, one slot per halfword.
 struct CodePage {
@@ -41,6 +43,8 @@ class CodeCache {
   // The page at `address`, whose bytes are at `memory`.
   CodePage& page(uint32_t address, const uint8_t* memory);
   bool holds(const uint8_t* memory) const { return by_memory_.contains(memory); }
+  // Whether the page at `address` was decoded from other memory.
+  bool is_other_at(uint32_t address, const uint8_t* memory) const;
 
   // [memory + offset, + size), in one page, was written.
   void written(const uint8_t* memory, uint32_t offset, uint32_t size);

@@ -188,6 +188,7 @@ void CortexM::reset(uint32_t) {
   left_ = 0;  // the clock starts again
   slice_end_ = 0;
   tick_due_ = UINT64_MAX;
+  forget_loops();
   ticks_stopped_ = false;
   stopping_ = at_breakpoint_ = false;
   views_stale_ = true;
@@ -254,14 +255,18 @@ void CortexM::run(uint64_t budget) {
   watch_hit_.reset();
   watched_.clear();
   const uint64_t end = budget > UINT64_MAX - cycles() ? UINT64_MAX : cycles() + budget;
+  resume_recording();
 
   while (cycles() < end && !stopping_) {
     if (cycles() >= tick_due_) run_ticks();
     if (sleeping_) break;
     if (can_take_) {
+      stop_recording();
+      waiting_ = nullptr;
       take_exception();
       continue;
     }
+    if (waiting_ != nullptr) go_round(std::min(end, tick_due_));
     const bool resuming = s.r[15] == passed_breakpoint_;
     if (!breakpoints_.empty() && breakpoints_.contains(s.r[15]) && !resuming) {
       at_breakpoint_ = true;
@@ -272,7 +277,8 @@ void CortexM::run(uint64_t budget) {
     passed_breakpoint_ = kNoBreakpoint;
     const uint64_t now = cycles();
     // Entering an exception may have hit a watchpoint: stop after the handler's first instruction.
-    const bool single = location.alone || observer_ != nullptr || watch_hit_;
+    if (recording_ != nullptr) follow(*location.page);
+    const bool single = location.alone || observer_ != nullptr || watch_hit_ || recording_ != nullptr;
     slice_end_ = single ? now + 1 : std::min(end, tick_due_);
     left_ = slice_end_ - now;
     const uint32_t address = s.r[15];
@@ -282,9 +288,11 @@ void CortexM::run(uint64_t budget) {
       if (resuming) passed_breakpoint_ = address;
       continue;
     }
+    if (recording_ != nullptr) followed();
     if (observer_ != nullptr) observer_->executed(address, next_instruction());
     if (watch_hit_) break;
   }
+  pause_recording();
   if (watch_hit_) at_breakpoint_ = true;  // also if something else ended the run before the handler's first instruction
   slice_end_ = cycles();
   left_ = 0;
@@ -329,21 +337,83 @@ void CortexM::context_changed() {
   const Limit limit = stack_limit(secure_, process_stack_active());
   s.sp_limit = limit.applies ? limit.value : 0;
   trapped_offsets_ = (bank_[secure_].ccr & 8) != 0 ? ~0u : 0;
-  view_ = &views_[secure_ << 2 | privileged() << 1 | mpu_bypassed(secure_)];
-  if (view_->valid && !views_stale_) return;
   if (views_stale_) forget_views();
-  for (unsigned n = 0; n < kDirectEntries; ++n) view_->read[n] = view_->write[n] = no_access(n);
-  view_->code.fill({1, nullptr});  // no page has an odd address
-  view_->valid = true;
-  view_->windows_known = false;
-  view_->entries = 0;
+  if (rules_stale_) forget_rules();
+  const unsigned mode = mode_of(secure_, privileged());
+  View* const known = find_view(mode);
+  view_ = known != nullptr ? known : &make_view(mode);
 }
 
 void CortexM::forget_views() {
-  for (View& view : views_) view.valid = false;
+  for (const auto& view : views_) view->valid = false;
+  view_of_mode_ = {};
+  views_stale_ = false;
+  forget_rules();
+}
+
+void CortexM::forget_rules() {
+  ++protection_version_;
+  for (unsigned mode = 0; mode < view_of_mode_.size(); mode += 2) view_of_mode_[mode] = nullptr;  // not bypassed
   for (CodePage* page : straddling_) page->insns[CodePage::kEntries - 1].handler = 0;
   straddling_.clear();
-  views_stale_ = false;
+  rules_stale_ = false;
+}
+
+CortexM::View* CortexM::find_view(unsigned mode) {
+  View*& known = view_of_mode_[mode];
+  if (known != nullptr) return known;
+  const Rules rules = rules_of(mode);
+  const uint64_t digest = digest_of(rules, config_.mpu_regions);
+  for (const auto& view : views_) {
+    if (!view->valid || view->mode != mode || view->digest != digest || view->rules != rules) continue;
+    known = view.get();
+    break;
+  }
+  return known;
+}
+
+CortexM::View& CortexM::make_view(unsigned mode) {
+  const auto unused = std::ranges::find(views_, false, &View::valid);
+  View* view = nullptr;
+  if (unused != views_.end()) {
+    view = unused->get();
+  } else if (views_.size() < kMostViews) {
+    view = views_.emplace_back(std::make_unique<View>()).get();
+  } else {
+    view = views_[next_view_++ % kMostViews].get();
+    std::ranges::replace(view_of_mode_, view, nullptr);
+  }
+  view->mode = mode;
+  view->rules = rules_of(mode);
+  view->digest = digest_of(view->rules, config_.mpu_regions);
+  for (unsigned n = 0; n < kDirectEntries; ++n) view->read[n] = view->write[n] = no_access(n);
+  view->code.fill({1, nullptr});  // no page has an odd address
+  view->allowed = {};
+  view->valid = true;
+  view->windows_known = false;
+  view->entries = 0;
+  return *(view_of_mode_[mode] = view);
+}
+
+// Those of protect(): none if the MPU is bypassed.
+CortexM::Rules CortexM::rules_of(unsigned mode) const {
+  Rules rules;
+  if ((mode & 1) != 0) return rules;
+  const Bank& bank = bank_[mode >> 2];
+  rules.control = bank.mpu_control;
+  std::ranges::copy(bank.mpu_base, rules.base.begin());
+  std::ranges::copy(bank.mpu_attributes, rules.attributes.begin());
+  std::ranges::copy(bank.mair, rules.mair.begin());
+  return rules;
+}
+
+uint64_t CortexM::digest_of(const Rules& rules, unsigned regions) {
+  uint64_t digest = rules.control;
+  for (unsigned n = 0; n < regions; ++n) {
+    digest = (digest ^ (uint64_t{rules.base[n]} << 32 | rules.attributes[n])) * 0x9E37'79B9'7F4A'7C15;
+    digest ^= digest >> 32;
+  }
+  return digest;
 }
 
 void CortexM::forget_direct_accesses() {
@@ -418,16 +488,7 @@ void CortexM::write_control(bool secure, uint32_t value) {
 
 // ── MRS, MSR and CPS ──────────────────────────────────────────────────
 
-namespace {
-
-// What MRS and MSR call the special registers (SYSm).
-enum Special : uint32_t {
-  kMsp = 8, kPsp = 9, kMspLimit = 10, kPspLimit = 11,
-  kPrimask = 16, kBasepri = 17, kBasepriMax = 18, kFaultmask = 19, kControl = 20,
-  kNonSecure = 0x80, kSpNonSecure = 0x98,
-};
-
-}  // namespace
+using namespace special;
 
 Flow CortexM::read_special(uint32_t number, uint32_t& value) {
   value = 0;
@@ -575,6 +636,7 @@ uint64_t CortexM::read_register(size_t index) const {
 }
 
 void CortexM::write_register(size_t index, uint64_t wide_value) {
+  stop_recording();
   const auto value = static_cast<uint32_t>(wide_value);
   if (index < 13 || index == 14) {
     s.r[index] = value;
@@ -622,6 +684,7 @@ void CortexM::write_register(size_t index, uint64_t wide_value) {
 }
 
 void CortexM::set_breakpoint(uint32_t address, bool on) {
+  forget_loops();
   if (on) {
     if (breakpoints_.insert(address).second && tier_) tier_->set_breakpoint(address, true);
   } else if (breakpoints_.erase(address) != 0 && tier_) {
@@ -698,6 +761,7 @@ void CortexM::state(StateIo& io) {
     active_count_ += is_active(number, false) + (isa_.security && is_active(number, true));
   }
   active_priority_ = active_priority();
+  forget_loops();
   forget_direct_accesses();
   pending_changed();
   ticks_changed();

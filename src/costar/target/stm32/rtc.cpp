@@ -254,6 +254,11 @@ uint32_t Rtc::value(uint32_t reg) const {
   }
 }
 
+std::optional<Time> Rtc::steady_until(uint32_t reg) const {
+  if (reg != ISR) return std::nullopt;
+  return clock_.hz != 0 && chip_.now() < ready_at_ ? ready_at_ : kNever;
+}
+
 uint32_t Rtc::on_read(uint32_t reg) {
   if ((held(CR) & kBypassShadow) == 0) {
     if ((reg == TR || reg == SSR) && !read_at_) read_at_ = chip_.now();

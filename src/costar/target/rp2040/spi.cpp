@@ -287,6 +287,9 @@ class Spi final : public Model, private PinListener {
     update();
     return result;
   }
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == DR && !received_.empty() ? std::nullopt : std::optional(kNever);
+  }
   uint32_t value(uint32_t reg) const override {
     switch (reg) {
       case DR: return received_.empty() ? 0 : received_.front();

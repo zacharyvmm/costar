@@ -93,7 +93,8 @@ TEST_CASE("translate: Arm exceptions, faults and protection come at the same ins
 class FlagLoops {
  public:
   // Loops, one a function, of random instructions that set, use and keep
-  // flags, and overwrite the registers they came from.
+  // flags, and overwrite the registers they came from.  Some mask interrupts,
+  // which decides when the next one comes, or access memory exclusively.
   explicit FlagLoops(uint32_t seed) : random_(seed) {
     constexpr uint32_t kBase = Machine::kRam + 0x1000, kIrq = 3;
     for (MemorySpec& memory : machine_.board().memories) memory.size = 64 * 1024;  // snapshots are taken often
@@ -102,7 +103,7 @@ class FlagLoops {
     const uint32_t first = machine_.at(100, loop());
     functions = {first, machine_.at(101, loop()), machine_.at(102, loop()), machine_.at(103, loop())};
     Code start;
-    start.poke(0xE000'E100, 1u << kIrq).set(4, kIrq).set(6, kBase).set(7, Probe::kBase);
+    start.poke(0xE000'E400, 0x80u << 24).poke(0xE000'E100, 1u << kIrq).set(4, kIrq).set(6, kBase).set(7, Probe::kBase);
     for (const uint32_t function : functions) start.set(3, function | 1).raw({0x4798});  // BLX r3
     const unsigned calls = 5 * 4;
     functions.push_back(machine_.at(1, start.back(calls)));
@@ -116,9 +117,22 @@ class FlagLoops {
   uint32_t below(uint32_t end) { return random_() % end; }
   uint32_t low() { return below(4); }  // one of r0 to r3
 
-  uint16_t instruction() {
+  std::vector<uint16_t> instruction() {
+    const uint32_t rd = low(), rn = low();
+    switch (below(24)) {
+      case 0: return {half(0xB662 | below(2) << 4)};                                // CPSIE or CPSID i
+      case 1: return {0xF3EF, half(0x8000 | rd << 8 | (below(2) != 0 ? 17 : 5 + below(2) * 11))};  // MRS
+      case 2: return {half(0xF380 | rn), half(0x8800 | (16 + below(3)))};           // MSR PRIMASK, BASEPRI, BASEPRI_MAX
+      case 3: return {0xE856, half(0x0F00 | rd << 12 | below(4))};                  // LDREX
+      case 4: return {half(0xE850 | rn), half(0x0F00 | rd << 12)};                  // from anywhere
+      case 5: return {0xE846, half(rn << 12 | (rn + 1) % 4 << 8 | below(4))};       // STREX
+      case 6: return {0xF3BF, 0x8F2F};                                              // CLREX
+      default: return {short_instruction()};
+    }
+  }
+  uint16_t short_instruction() {
     const uint32_t rd = low(), rn = low(), rm = low(), amount = below(32);
-    switch (below(14)) {
+    switch (below(13)) {
       case 0: return half(0x1800 | below(2) << 9 | rm << 6 | rn << 3 | rd);         // ADDS, SUBS
       case 1: return half(0x1C00 | below(2) << 9 | below(8) << 6 | rn << 3 | rd);   // with a constant
       case 2: return half(0x3000 | below(2) << 11 | rd << 8 | below(256));
@@ -131,22 +145,22 @@ class FlagLoops {
       case 9: return half(0x6000 | below(2) << 11 | 7 << 3 | rd);                   // a peripheral
       case 10: return half(0x6000 | 3 << 6 | 7 << 3 | 4);                           // which pulses an interrupt
       case 11: return half(0x6800 | rn << 3 | rd);                                  // anywhere: most of it faults
-      case 12: return half(0xC000 | 6 << 8 | below(16));                            // STM r6!
-      default: return half(0xD000 | below(14) << 8);                                // over one instruction, if ...
+      default: return half(0xC000 | 6 << 8 | (1 + below(15)));                      // STM r6!
     }
   }
-  static uint16_t half(uint32_t value) { return static_cast<uint16_t>(value); }
+  static uint16_t half(size_t value) { return static_cast<uint16_t>(value); }
 
   Code loop() {
     Code code;
     code.raw({0xB570, half(0x2500 | (3 + below(20)))});  // PUSH {r4-r6, lr}; MOVS r5
-    const unsigned length = 4 + below(24);
-    for (unsigned n = 0; n < length; ++n) {
-      const uint16_t next = instruction();
-      const bool stores_none = next >> 11 == 0xC0 >> 3 && (next & 0xFF) == 0;
-      code.raw({stores_none ? half(0xBF00) : next});
+    const size_t start = code.halfwords.size();
+    for (unsigned n = 4 + below(24); n > 0; --n) {
+      const std::vector<uint16_t> next = instruction();
+      if (below(8) == 0) code.raw({half(0xD000 | below(14) << 8 | ((next.size() - 1) & 0xFF))});  // over it, if ...
+      code.halfwords.insert(code.halfwords.end(), next.begin(), next.end());
     }
-    code.raw({half(0xBF00), half(0x3D01), half(0xD100 | ((0u - length - 4) & 0xFF))});  // SUBS r5; BNE
+    const size_t length = code.halfwords.size() - start;
+    code.raw({half(0x3D01), half(0xD100 | ((0u - length - 3) & 0xFF))});  // SUBS r5; BNE
     return code.raw({0xBD70});
   }
 

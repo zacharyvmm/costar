@@ -120,6 +120,14 @@ class Ns16550 final : public Peripheral {
 
   std::optional<uint32_t> peek(uint32_t offset, unsigned) const override { return value(offset >> reg_shift_); }
 
+  std::optional<Steady> steady(uint32_t offset, unsigned) const override {
+    const uint32_t reg = offset >> reg_shift_;
+    const bool takes_byte = reg == kData && !divisor_latch() && !receive_.empty();
+    const bool clears = reg == kInterruptId ? interrupt_id() == kTransmitEmpty : reg == kLineStatus && line_errors_ != 0;
+    if (takes_byte || clears) return std::nullopt;
+    return Steady{value(reg)};
+  }
+
   void write(uint32_t offset, uint32_t written, unsigned) override {
     const auto value = static_cast<uint8_t>(written);
     switch (offset >> reg_shift_) {
@@ -376,6 +384,10 @@ class SifiveUart final : public WordPeripheral {
       case kDiv: return divisor_;
       default: return std::nullopt;
     }
+  }
+
+  std::optional<Time> steady_until(uint32_t offset) const override {
+    return offset == kRxdata && !receive_.empty() ? std::nullopt : std::optional(kNever);
   }
 
   uint32_t read_word(uint32_t offset) override {

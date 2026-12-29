@@ -24,6 +24,8 @@ class Exti : public Model, public TriggerSource {
 
  protected:
   using Model::Model;
+  // In every family, only writes and edges change the registers.
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
 };
 
 }  // namespace costar::target::stm32

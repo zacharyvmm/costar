@@ -331,6 +331,10 @@ class FlashL4 final : public Flash {
 
   bool busy() const { return chip_.now() < busy_until_; }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == SR && chip_.now() < busy_until_ ? busy_until_ : kNever;
+  }
+
   uint32_t value(uint32_t reg) const override {
     if (reg == KEYR || reg == OPTKEYR || reg == PDKEYR) return 0;
     if (reg == SR) {

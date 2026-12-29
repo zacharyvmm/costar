@@ -426,8 +426,8 @@ void check_symbols(const ElfImage& elf, const std::string& name, const std::vect
 }
 
 // Where a stripped `elf` says its symbols are, as GDB looks for them.
-std::optional<fs::path> separate_symbols(const fs::path& elf, std::span<const uint8_t> bytes) {
-  const std::optional<DebugLink> link = debug_link(bytes, elf.string());
+std::optional<fs::path> separate_symbols(const fs::path& elf) {
+  const std::optional<DebugLink> link = debug_link(read_file(elf), elf.string());
   if (!link) return std::nullopt;
   for (const fs::path& file : {elf.parent_path() / link->file, elf.parent_path() / ".debug" / link->file}) {
     std::error_code error;
@@ -489,14 +489,15 @@ Firmware load_firmware(const std::vector<ImageFile>& images, const std::vector<S
       fail(name, "says itself where it goes: address is for raw binaries (format = \"binary\", if it is to be there as it is)");
     }
     if (image.family && format != ImageFormat::Uf2) fail(name, "is not a UF2 file, so it has no family");
-    const Bytes bytes = read_file(image.file);
+    // Most of an ELF is debugging information, which nobody needs here.
+    const Bytes bytes = format == ImageFormat::Elf ? Bytes() : read_file(image.file);
     Contents contents;
     switch (format.value_or(ImageFormat::Binary)) {
       case ImageFormat::Elf: {
-        ElfImage elf = parse_elf(bytes, name);
+        ElfImage elf = load_elf(image.file);
         contents = {.segments = std::move(elf.segments), .entry = elf.entry, .machine = elf.machine};
         std::optional<fs::path> separate;
-        if (elf.symbols.empty()) separate = separate_symbols(image.file, bytes);
+        if (elf.symbols.empty()) separate = separate_symbols(image.file);
         const std::string module = image.module.empty() ? image.file.stem().string() : image.module;
         separate ? add_symbols(*separate, module, load_elf(*separate)) : add_symbols(image.file, module, std::move(elf));
         break;

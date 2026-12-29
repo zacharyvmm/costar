@@ -126,6 +126,7 @@ class Dac final : public Model, public TriggerListener {
     for (DmaRequest& line : dma_) line.state(io);
   }
 
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   uint32_t value(uint32_t reg) const override {
     switch (reg) {
       case SWTRIGR: return 0;

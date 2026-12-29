@@ -60,9 +60,12 @@ class Dma final : public Model {
   };
 
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t reg) const override;
   void on_write(uint32_t reg, uint32_t value) override;
   void on_reset() override;
   void on_time() override;
+  void work_ahead(const Ahead& ahead) override;
+  bool works_ahead() const override { return true; }
   void clocks_changed() override;
   void on_state(StateIo& io) override;
 
@@ -83,7 +86,8 @@ class Dma final : public Model {
   uint32_t plain_items(unsigned n, uint32_t most) const;
   // One item, or as many as plain_items() allows; false: a bus error.
   bool move(unsigned n, uint32_t items = 1);
-  uint32_t move_more(unsigned n);
+  uint32_t move_more(unsigned n, Time until);
+  uint32_t items_before(unsigned n, Time until) const;
   uint32_t asked_for(unsigned n) const;
   bool is_sniffed(unsigned n) const;
   void sniff(uint32_t data, unsigned bits);

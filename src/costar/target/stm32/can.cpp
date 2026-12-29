@@ -174,6 +174,10 @@ class Can final : public Model {
 
   static bool is_fifo(uint32_t reg) { return reg >= RI0R && reg < RI0R + 2 * kMailboxSize; }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == MSR && chip_.now() < on_bus_at_ ? on_bus_at_ : kNever;
+  }
+
   uint32_t value(uint32_t reg) const override {
     if (reg == RF0R || reg == RF1R) {
       const Fifo& fifo = fifos_[reg == RF0R ? 0 : 1];

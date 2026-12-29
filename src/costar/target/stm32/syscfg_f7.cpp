@@ -33,6 +33,7 @@ class SyscfgF7 : public Model, public ExtiPorts {
   SyscfgF7(Chip& chip, const PeripheralSpec& spec, Registers registers, uint32_t compensation)
       : Model(chip, spec, with_exti(std::move(registers))), compensation_(compensation) {}
 
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   uint32_t value(uint32_t reg) const override {
     const bool compensated = reg == compensation_ && (reg_(reg) & kCompensation) != 0;
     return reg_(reg) | (compensated ? kCompensationReady : 0);

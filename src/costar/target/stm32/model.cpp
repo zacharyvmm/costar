@@ -199,6 +199,28 @@ uint32_t Model::read(uint32_t offset, unsigned width) {
   return part;
 }
 
+// Without its clock, a part is seen as an access would find it.
+template <class Look>
+void Model::as_accessed(Look look) const {
+  auto& self = const_cast<Model&>(*this);  // which is afterwards as it was
+  const bool pauses = self.begin_access();
+  look();
+  if (!pauses) return;
+  self.accessed_ = false;
+  self.hold_deadlines();
+}
+
+// A read that is warned of, or traced, does something each time.
+std::optional<Steady> Model::steady(uint32_t offset, unsigned width) const {
+  const uint32_t reg = offset & ~3u;
+  if (hz_ == 0 || !has(reg) || trace_registers_) return std::nullopt;
+  std::optional<Steady> steady;
+  as_accessed([&] {
+    if (const std::optional<Time> until = steady_until(reg)) steady = {steady_value(reg) >> 8 * (offset & 3) & lane_mask(width), *until};
+  });
+  return steady;
+}
+
 void Model::write(uint32_t offset, uint32_t value, unsigned width) {
   if (in_window(offset)) {
     if (!window_open(offset)) return;
@@ -225,13 +247,8 @@ void Model::write(uint32_t offset, uint32_t value, unsigned width) {
 
 std::optional<uint32_t> Model::peek(uint32_t offset, unsigned width) const {
   if (!has(offset & ~3u)) return std::nullopt;
-  auto& self = const_cast<Model&>(*this);  // which is afterwards as it was
-  const bool pauses = self.begin_access();
-  const uint32_t whole = value(offset & ~3u);
-  if (pauses) {
-    self.accessed_ = false;
-    self.hold_deadlines();
-  }
+  uint32_t whole = 0;
+  as_accessed([&] { whole = value(offset & ~3u); });
   return whole >> 8 * (offset & 3) & lane_mask(width);
 }
 

@@ -137,6 +137,8 @@ class I2cV2 final : public Model {
 
   uint32_t value(uint32_t reg) const override { return reg == ICR ? 0 : reg_(reg); }
 
+  std::optional<Time> steady_until(uint32_t reg) const override { return reg == RXDR ? std::nullopt : std::optional(kNever); }
+
   uint32_t on_read(uint32_t reg) override {
     const uint32_t result = value(reg);
     if (reg == RXDR && (reg_(ISR) & kReceived) != 0) {

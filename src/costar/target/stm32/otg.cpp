@@ -243,6 +243,11 @@ class Otg final : public Model, private UsbController {
     return reg_(reg);
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    if (reg == GRXSTSP) return std::nullopt;
+    return reg == DSTS ? port_.next_frame(chip_.now()) : kNever;
+  }
+
   uint32_t on_read(uint32_t reg) override {
     const uint32_t result = value(reg);
     if (reg == GRXSTSP) {

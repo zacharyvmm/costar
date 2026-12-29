@@ -89,6 +89,15 @@ uint32_t Model::read(uint32_t offset, unsigned width) {
   return lane(on_read(reg), offset, width);
 }
 
+// A read that is warned of does something, once.
+std::optional<Steady> Model::steady(uint32_t offset, unsigned width) const {
+  const uint32_t reg = offset & kRegisterBits & ~3u;
+  if (!has(reg) || held_) return std::nullopt;
+  const std::optional<Time> until = steady_until(reg);
+  if (!until) return std::nullopt;
+  return Steady{lane(value(reg), offset, width), *until};
+}
+
 void Model::write(uint32_t offset, uint32_t written, unsigned width) {
   const uint32_t reg = offset & kRegisterBits & ~3u;
   const bool usable = has(reg) && !held_;

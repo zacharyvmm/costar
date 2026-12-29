@@ -60,6 +60,67 @@ TEST_CASE("nrf rtc: compare events at whole ticks of 32768 Hz") {
   CHECK(board.read("rtc1.COUNTER") == doctest::Approx(32768).epsilon(0.0001));
 }
 
+TEST_CASE("nrf rtc: events are asked for and given up while it counts") {
+  NrfBoard board;
+  constexpr uint32_t kCompare0 = 1u << 16, kCompare1 = 1u << 17, kTick = 1;
+  board.task("clock.TASKS_LFCLKSTART");
+  board.run_ms(1);
+  board.task("rtc1.TASKS_START");
+  board.write("rtc1.CC[0]", 100);
+  board.write("rtc1.CC[1]", 200);
+  board.run_ms(1);
+  board.write("rtc1.INTENSET", kCompare0);
+  board.write("rtc1.EVTENSET", kCompare1);
+  board.run_ms(3);  // 131 ticks
+  CHECK(board.happened("rtc1.EVENTS_COMPARE[0]"));
+  CHECK_FALSE(board.happened("rtc1.EVENTS_COMPARE[1]"));
+  board.write("rtc1.EVTENCLR", kCompare1);
+  board.run_ms(3);
+  CHECK_FALSE(board.happened("rtc1.EVENTS_COMPARE[1]"));
+  board.write("rtc1.CC[1]", 300);  // before anybody asks
+  board.write("rtc1.INTENSET", kCompare1);
+  board.run_ms(3);
+  CHECK(board.happened("rtc1.EVENTS_COMPARE[1]"));
+  board.write("rtc1.INTENSET", kTick);
+  board.run_us(31);
+  CHECK(board.happened("rtc1.EVENTS_TICK"));
+  board.write("rtc1.INTENCLR", kTick);
+  board.write("rtc1.EVENTS_TICK", 0);
+  board.run_ms(1);
+  CHECK_FALSE(board.happened("rtc1.EVENTS_TICK"));
+
+  // The same after going back to when it was asked for.
+  board.write("rtc1.CC[0]", 500);
+  board.write("rtc1.EVENTS_COMPARE[0]", 0);
+  const std::vector<uint8_t> before = board.system().save();
+  board.write("rtc1.INTENCLR", kCompare0);
+  board.system().restore(before);
+  board.write("rtc1.INTENCLR", kCompare0);
+  board.run_ms(10);
+  CHECK(board.read("rtc1.COUNTER") > 500);
+  CHECK_FALSE(board.happened("rtc1.EVENTS_COMPARE[0]"));
+}
+
+TEST_CASE("nrf rtc: COUNTER says exactly how long it stays") {
+  NrfBoard board;
+  board.task("clock.TASKS_LFCLKSTART");
+  board.run_ms(1);
+  board.write("rtc1.PRESCALER", 2);
+  board.task("rtc1.TASKS_START");
+  Peripheral& rtc = *board.system().find("rtc1");
+  constexpr uint32_t kCounter = 0x504;
+  for (uint32_t count = 0; count < 20; ++count) {
+    const std::optional<Steady> found = rtc.steady(kCounter, 4);
+    REQUIRE(found);
+    CHECK(found->value == count);
+    REQUIRE(found->until > board.now());
+    REQUIRE(found->until <= board.now() + 92'000);  // three ticks
+    board.system().run(found->until - 100);
+    CHECK(board.read("rtc1.COUNTER") == count);
+    board.system().run(found->until + 100);
+  }
+}
+
 // ── TIMER and PPI ─────────────────────────────────────────────────────
 
 TEST_CASE("nrf timer: compares, shortcuts and captures") {

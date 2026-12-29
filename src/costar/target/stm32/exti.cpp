@@ -36,6 +36,7 @@ class SyscfgF4 final : public Model, public ExtiPorts {
  private:
   void on_write(uint32_t reg, uint32_t value) override;
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   void on_reset() override { show_at_0(0); }
   void show_at_0(uint32_t mode);
 };

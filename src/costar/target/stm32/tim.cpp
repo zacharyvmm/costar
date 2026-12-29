@@ -218,14 +218,33 @@ void Timer::on_state(StateIo& io) {
 
 // ── Registers ─────────────────────────────────────────────────────────
 
+uint32_t Timer::shown_count(uint32_t count) const {
+  if ((reg_(CR1) & kUpdateInCount) == 0) return count;
+  return (count & ~bit(31)) | (reg_(SR) & kUpdate) << 31;
+}
+
 uint32_t Timer::value(uint32_t reg) const {
   // As of the last event; on_read() brings the counter up to date first.
-  if (reg == CNT) {
-    if ((reg_(CR1) & kUpdateInCount) == 0) return count_;
-    return (count_ & ~bit(31)) | (reg_(SR) & kUpdate) << 31;
-  }
+  if (reg == CNT) return shown_count(count_);
   if (reg == EGR || reg == dmar_) return 0;
   return reg_(reg);
+}
+
+// The registers change at the counter's next event; the counter, at every count.
+std::optional<Time> Timer::steady_until(uint32_t reg) const {
+  const bool captured = reg >= CCR1 && reg <= CCR4 && capture_source((reg - CCR1) / 4) != 0;
+  if (reg == dmar_ || captured) return std::nullopt;
+  if (!counts_clock()) return kNever;
+  const uint64_t counts = counts_since_sync(), to_event = counts_to(kAllEvents);
+  if (counts >= to_event) return std::nullopt;  // it has come, but nobody has looked
+  const uint64_t next = reg == CNT ? counts + 1 : to_event;
+  return clock_.at(static_cast<uint64_t>(ticks_ + static_cast<int64_t>(next * (uint64_t{prescaler_} + 1))));
+}
+
+uint32_t Timer::steady_value(uint32_t reg) const {
+  if (reg != CNT || !counts_clock()) return value(reg);
+  const auto counts = static_cast<uint32_t>(counts_since_sync());
+  return shown_count(down() ? count_ - counts : count_ + counts);
 }
 
 uint32_t Timer::on_read(uint32_t reg) {
@@ -453,14 +472,18 @@ bool Timer::counts_clock() const {
   return mode == 0 || mode == kReset || mode == kStart || mode == kResetStart || (mode == kGated && gate_);
 }
 
+uint64_t Timer::counts_since_sync() const {
+  const auto now = static_cast<int64_t>(clock_.ticks(chip_.now()));
+  return now <= ticks_ ? 0 : static_cast<uint64_t>(now - ticks_) / (uint64_t{prescaler_} + 1);
+}
+
 // Do everything that the time since the last call has caused.
 void Timer::sync() {
   if (syncing_ || !counts_clock()) return;
   syncing_ = true;
   while (counts_clock()) {
     const uint64_t ticks_per_count = uint64_t{prescaler_} + 1;
-    const auto now_ticks = static_cast<int64_t>(clock_.ticks(chip_.now()));
-    const uint64_t counts = now_ticks <= ticks_ ? 0 : static_cast<uint64_t>(now_ticks - ticks_) / ticks_per_count;
+    const uint64_t counts = counts_since_sync();
     if (counts == 0) break;
     // Nobody saw the periods in between, so only the last ones need their
     // events.  (Whole pairs, for channels that toggle, and whole repetitions.)
@@ -790,6 +813,10 @@ bool Timer::listens(const TriggerSource& source, Trigger what, unsigned) const {
 
 // The gate is open while the trigger is high; everything else happens as it rises.
 void Timer::triggered(const TriggerSource&, Trigger, unsigned, Edges edges) {
+  // Timers may trigger each other, which comes to an end if one of them needs no more.
+  constexpr unsigned kMostNested = 8;
+  if (nested_ == kMostNested) return unsupported("timers that trigger each other in a ring without end (SMCR.TS)");
+  ++nested_;
   sync();
   const bool rises = (edges & kRisingEdge) != 0;
   if (slave_mode() == kGated) {
@@ -800,6 +827,7 @@ void Timer::triggered(const TriggerSource&, Trigger, unsigned, Edges edges) {
   }
   show_outputs();
   reschedule();
+  --nested_;
 }
 
 // A rising edge of the selected trigger.

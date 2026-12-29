@@ -25,6 +25,14 @@ std::optional<uint32_t> WordPeripheral::peek(uint32_t offset, unsigned width) co
   return width == 4 ? shifted : shifted & ((1u << 8 * width) - 1);
 }
 
+std::optional<Steady> WordPeripheral::steady(uint32_t offset, unsigned width) const {
+  if (width != 4) return std::nullopt;
+  const std::optional<uint32_t> word = value(offset);
+  const std::optional<Time> until = word ? steady_until(offset) : std::nullopt;
+  if (!until) return std::nullopt;
+  return Steady{*word, *until};
+}
+
 constexpr uint64_t kNsPerSecond = 1'000'000'000;
 
 uint64_t ticks_at(Time at, uint64_t hz) { return static_cast<uint64_t>(u128{at} * hz / kNsPerSecond); }

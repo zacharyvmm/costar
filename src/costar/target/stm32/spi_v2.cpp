@@ -125,6 +125,11 @@ class SpiV2 final : public SpiBus {
     return data;
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    const bool clears = reg == SR && ((reg_(SR) | status_read_) & (kOverrun | kModeFault)) != 0;
+    return reg == DR || clears ? std::nullopt : std::optional(kNever);
+  }
+
   uint32_t on_read(uint32_t reg) override {
     if (reg == DR) return read_data();
     const uint32_t result = value(reg);

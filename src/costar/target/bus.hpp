@@ -105,11 +105,15 @@ class Bus {
   bool load(uint32_t address, std::span<const uint8_t> from);
   // Without side effects, for debuggers: peripherals by peek().
   std::optional<uint32_t> peek(uint32_t address, unsigned width) const;
+  // Peripheral::steady() of the one that answers there, until another core's turn.
+  std::optional<Steady> steady(uint32_t address, unsigned width) const;
 
   // Host address of [address, address + size) in one page of memory, to fetch
   // code from: also where data accesses aren't direct because of another core.
   const uint8_t* fetch(uint32_t address, uint32_t size) const { return direct(address, size, &Page::bytes); }
   bool is_memory(uint32_t address, size_t size) const;
+  // The offset in `peripheral` if it is the one that answers at `address`.
+  std::optional<uint32_t> offset_in(const Peripheral& peripheral, uint32_t address) const;
   // The same for memory that stores can change, and whether an address is in some.
   const uint8_t* stored(uint32_t address, uint32_t size) const { return direct(address, size, &Page::stores); }
   bool stores_reach(uint32_t address) const { return stored(address, 1) != nullptr; }
@@ -122,11 +126,11 @@ class Bus {
   // ── Several cores (all of it does nothing on a chip with one) ───────
   // Be the view of core `lane`.  Memories come after this.
   void share(Sharing& sharing, unsigned lane);
+  bool shared() const { return sharing_ != nullptr; }
   // Whether everything that other cores did before the next instruction has
   // been executed.  If not, or if another core uses the memory it reaches, an
   // access is held: it fails, held() says why, and the core has to execute the
   // instruction again in its next run(), as if it had never started.
-  bool shared() const { return sharing_ != nullptr; }
   enum class Held : uint8_t {
     No,
     Turn,   // until the other cores have come as far

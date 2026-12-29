@@ -133,6 +133,30 @@ bool CortexM::system_access(bool write, uint32_t address, unsigned size, bool is
   return true;
 }
 
+// What system_access() would load from a register that loops wait for.
+std::optional<SteadyRegister> CortexM::steady_system(uint32_t address, unsigned size) const {
+  if (size != 4 || !privileged()) return std::nullopt;
+  const uint32_t page = address >> 12, offset = address & 0xFFC;
+  if (page == kDwt && offset == 4 && isa_.mainline) {
+    if (!cycle_counter_running()) return SteadyRegister{cycle_counter_, UINT64_MAX};
+    return SteadyRegister{cycle_counter_ + static_cast<uint32_t>(cycles()), UINT64_MAX, 1};
+  }
+  if (page != kScs || (offset != kSystControl && offset != kSystCurrent)) return std::nullopt;
+
+  if (ticks_stopped_) return std::nullopt;  // for as long as the chip likes
+  Bank bank = bank_[secure_];
+  sync_tick(bank);
+  const uint64_t zero = next_zero(bank), divider = tick_divider(bank);
+  const uint64_t until_zero = zero == UINT64_MAX ? UINT64_MAX : zero * divider - cycles();
+  if (offset == kSystControl) {
+    if (bank.tick_counted != 0) return std::nullopt;  // reading clears COUNTFLAG
+    return SteadyRegister{bank.tick_control, until_zero};
+  }
+  if (zero == UINT64_MAX) return SteadyRegister{bank.tick_value, UINT64_MAX};
+  if (divider != 1 || bank.tick_value != until_zero) return std::nullopt;  // at 0, about to start again
+  return SteadyRegister{bank.tick_value, until_zero + 1, ~0u};
+}
+
 uint32_t CortexM::implemented_priority(uint32_t value) const { return value & (0xFF00u >> config_.priority_bits) & 0xFF; }
 
 // ── System Control Space ──────────────────────────────────────────────
@@ -328,7 +352,8 @@ void CortexM::write_system(uint32_t offset, bool secure, uint32_t value) {
       if (!isa_.mainline) return;
       const uint32_t caches = (config_.icache_kb != 0) << 17 | (config_.dcache_kb != 0) << 16;
       const uint32_t writable = isa_.v8 ? 0x41A : config_.has_caches ? 0x1B | caches : 0x21B;
-      bank.ccr = (bank.ccr & ~writable) | (value & writable);
+      const uint32_t before = std::exchange(bank.ccr, (bank.ccr & ~writable) | (value & writable));
+      if (((before ^ bank.ccr) & 1u << 16) != 0) cache_policy_changed();  // DC
       if (faults_visible) shared.ccr = (shared.ccr & ~0x100u) | (value & 0x100);
       context_changed();
       return;
@@ -460,7 +485,9 @@ void CortexM::write_m7_control(uint32_t offset, uint32_t value) {
     case kItcmcr: return must_stay("ITCMCR", tcm_control(config_.itcm_kb));
     case kDtcmcr: return must_stay("DTCMCR", tcm_control(config_.dtcm_kb));
     case kAhbpcr: return must_stay("AHBPCR", peripheral_port_control_);
-    case kCacr: cache_control_ = value & 7; return;
+    case kCacr:
+      if (std::exchange(cache_control_, value & 7) != (value & 7)) cache_policy_changed();
+      return;
     case kAhbscr: bus_slave_control_ = value & 0xFFFF; return;
     default: return;
   }
@@ -580,17 +607,21 @@ void CortexM::write_mpu(uint32_t offset, bool secure, uint32_t value) {
     chip_.unsupported(std::format("MPU region {}: the core has {}", region, config_.mpu_regions));
     return false;
   };
-  views_stale_ = true;  // take effect before the next instruction
-  cut();
+  // It takes effect before the next instruction.
+  const auto set = [&](uint32_t& rule, uint32_t to) {
+    if (std::exchange(rule, to) == to) return;
+    rules_stale_ = true;
+    cut();
+  };
   switch (offset - kMpu) {
     case 0x00: return;
-    case 0x04: bank.mpu_control = value & 7; return;
+    case 0x04: set(bank.mpu_control, value & 7); return;
     case 0x08:
       if (check_region(value & 0xFF)) bank.mpu_region = value & 0xFF;
       return;
     case 0x30:
     case 0x34:
-      if (isa_.v8) bank.mair[(offset - kMpu - 0x30) / 4] = value;
+      if (isa_.v8) set(bank.mair[(offset - kMpu - 0x30) / 4], value);
       return;
     default: break;
   }
@@ -599,7 +630,7 @@ void CortexM::write_mpu(uint32_t offset, bool secure, uint32_t value) {
   if (isa_.v8) {
     const unsigned region = alias != 0 ? (bank.mpu_region & ~3u) + alias : bank.mpu_region;
     if (!check_region(region)) return;
-    ((offset & 4) == 0 ? bank.mpu_attributes : bank.mpu_base)[region] = value;
+    set(((offset & 4) == 0 ? bank.mpu_attributes : bank.mpu_base)[region], value);
     return;
   }
   if (alias != 0 && !isa_.mainline) return;
@@ -608,7 +639,7 @@ void CortexM::write_mpu(uint32_t offset, bool secure, uint32_t value) {
       if (!check_region(value & 15)) return;
       bank.mpu_region = value & 15;
     }
-    bank.mpu_base[bank.mpu_region] = value & ~31u;
+    set(bank.mpu_base[bank.mpu_region], value & ~31u);
     return;
   }
   const uint32_t size = value >> 1 & 31, access = value >> 24 & 7;
@@ -617,7 +648,7 @@ void CortexM::write_mpu(uint32_t offset, bool secure, uint32_t value) {
     chip_.unsupported(std::format("MPU_RASR 0x{:08x} is unpredictable", value));
     return;
   }
-  bank.mpu_attributes[bank.mpu_region] = value & 0x173F'FF3F;
+  set(bank.mpu_attributes[bank.mpu_region], value & 0x173F'FF3F);
 }
 
 uint32_t CortexM::read_sau(uint32_t offset) const {

@@ -204,7 +204,7 @@ void Dma::on_time() {
         items_ = 0;
       }
       ++items_;
-      if (move(n)) items_ += move_more(n);
+      if (move(n)) items_ += move_more(n, chip_.undisturbed_until());
       if (channels_[n].count == 0 && running(n)) ending_ = n;
     }
   }
@@ -249,18 +249,8 @@ uint32_t Dma::plain_items(unsigned n, uint32_t most) const {
 
 // Items of the next cycles, with the same result as at their own times, while
 // nobody can see that they have moved already and nothing else wants the bus.
-uint32_t Dma::move_more(unsigned n) {
-  Channel& channel = channels_[n];
-  if (bits(channel.control, 15, 6) != kUnpaced || !running(n)) return 0;
-  Time until = chip_.undisturbed_until();
-  if (until <= bus_free()) return 0;
-  const Time now = chip_.now();
-  for (unsigned other = 0; other < kChannels; ++other) {
-    if (other != n) until = std::min(until, ready_at(other, now));
-  }
-  if (until <= bus_free()) return 0;
-  const uint64_t fit = until == kNever ? channel.count : bus_.ticks(until - 1) + 1 - items_;
-  const auto limit = static_cast<uint32_t>(std::min<uint64_t>(channel.count, fit));
+uint32_t Dma::move_more(unsigned n, Time until) {
+  const uint32_t limit = items_before(n, until);
   uint32_t moved = 0;
   while (moved < limit) {
     const uint32_t items = plain_items(n, limit - moved);
@@ -268,6 +258,61 @@ uint32_t Dma::move_more(unsigned n) {
     moved += items;
   }
   return moved;
+}
+
+// How many items channel n moves in a row before `until`.
+uint32_t Dma::items_before(unsigned n, Time until) const {
+  const Channel& channel = channels_[n];
+  if (bits(channel.control, 15, 6) != kUnpaced || !running(n) || until <= bus_free()) return 0;
+  const Time now = chip_.now();
+  for (unsigned other = 0; other < kChannels; ++other) {
+    if (other != n) until = std::min(until, ready_at(other, now));
+  }
+  if (until <= bus_free()) return 0;
+  const uint64_t fit = until == kNever ? channel.count : bus_.ticks(until - 1) + 1 - items_;
+  return static_cast<uint32_t>(std::min<uint64_t>(channel.count, fit));
+}
+
+// A core that polls whether a copy is over (BUSY, its interrupt or the last word)
+// learns nothing from the items before that.
+void Dma::work_ahead(const Ahead& ahead) {
+  const auto tells = [](uint32_t offset) {
+    const uint32_t reg = offset & 0xFFC;
+    const bool is_control = reg < kChannels * kChannelSize && kWords[reg / 16 % 4][reg / 4 % 4] == kControl;
+    const bool is_interrupt = reg >= INTR && reg <= INTS1;
+    return !is_control && !is_interrupt;
+  };
+  if (ending_ != kNone || bus_free() < chip_.now() || std::ranges::any_of(ahead.registers, tells)) return;
+  const Turn turn = next_turn();
+  if (turn.channel == kNone || plain_items(turn.channel, 1) == 0) return;
+  const Channel& channel = channels_[turn.channel];
+  const uint32_t size = size_of(channel.control);
+  const auto is_used = [&](uint32_t items, uint32_t address, uint32_t moves, bool rings) {
+    const uint32_t ring = rings ? bits(channel.control, 6, 4) : 0, first = address & ~(size - 1);
+    if (moves == 0) return ahead.uses(first, size);
+    return ring == 0 ? ahead.uses(first, items * size) : ahead.uses(first >> ring << ring, std::max(size, 1u << ring));
+  };
+  const bool ring_is_written = (channel.control & kRingWrite) != 0;
+  const auto shows = [&](uint32_t items) {
+    return is_used(items, channel.read, channel.control & kIncrementRead, !ring_is_written) ||
+           is_used(items, channel.write, channel.control & kIncrementWrite, ring_is_written);
+  };
+  constexpr uint32_t kMost = 1 << 16;  // at a time, so that the addresses don't go round
+  uint32_t items = std::min(items_before(turn.channel, ahead.until), kMost);
+  while (items != 0 && shows(items)) items /= 2;  // the core may wait for the last ones
+  if (items == 0) return;
+
+  moving_ = true;
+  const Time last = bus_.at(items_ + items - 1);
+  const uint32_t moved = move_more(turn.channel, time_add(last, 1));
+  if (moved != 0) {
+    next_high_ = turn.next_high;
+    last_low_ = turn.last_low;
+    items_ += moved;
+    if (channel.count == 0) ending_ = turn.channel;
+  }
+  moving_ = false;
+  plan();
 }
 
 bool Dma::move(unsigned n, uint32_t items) {
@@ -405,6 +450,15 @@ uint32_t Dma::asked_for(unsigned n) const {
   const unsigned line = bits(channel.control, 15, 6);
   if (line < kTimer0 || line == kUnpaced || !channel.busy) return channel.credit;
   return static_cast<uint32_t>(std::min<uint64_t>(ticks_now(line - kTimer0) - channel.ticks, kMostCredit));
+}
+
+// Everything else changes when an item moves, which has a deadline.
+std::optional<Time> Dma::steady_until(uint32_t reg) const {
+  const bool is_credit = reg >= DEBUG && reg % kChannelSize == 0;
+  if (!is_credit) return kNever;
+  const unsigned n = (reg - DEBUG) / kChannelSize, line = bits(channels_[n].control, 15, 6);
+  const bool grows = channels_[n].busy && line >= kTimer0 && line != kUnpaced;
+  return grows ? std::nullopt : std::optional(kNever);
 }
 
 uint32_t Dma::value(uint32_t reg) const {

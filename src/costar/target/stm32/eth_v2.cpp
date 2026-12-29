@@ -195,6 +195,12 @@ class EthV2 final : public Model {
     }
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    const bool polled = reg == DMAMR || reg == DMACSR || reg == DMADSR || reg == MACMDIOAR || reg == MACMDIODR || reg == MACISR ||
+                        reg == MTLTQOMR;
+    return polled ? std::optional(kNever) : std::nullopt;
+  }
+
   uint32_t on_read(uint32_t reg) override {
     const uint32_t result = value(reg);
     const bool counter = reg >= MMCTSCGPR && reg <= MMCRUPGR;

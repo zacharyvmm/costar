@@ -35,9 +35,10 @@ uint64_t CortexM::next_zero(const Bank& bank) const {
 }
 
 // Make `tick_value` the count now.  True: it got to 0 since last time.
-bool CortexM::sync_tick(bool secure) {
+bool CortexM::sync_tick(bool secure) { return sync_tick(bank_[secure]); }
+
+bool CortexM::sync_tick(Bank& bank) const {
   if (ticks_stopped_) return false;
-  Bank& bank = bank_[secure];
   const uint64_t now = tick_now(bank);
   const uint64_t elapsed = now - bank.tick_anchor;
   bank.tick_anchor = now;

@@ -19,6 +19,7 @@ class Resets final : public Model {
   void on_reset() override {}
   void on_write(uint32_t reg, uint32_t value) override;
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
 };
 
 // PSM (datasheet 2.13), the power-on state machine.  Firmware can only turn the
@@ -35,6 +36,7 @@ class Psm final : public Model {
   void connect() override;
   void on_write(uint32_t reg, uint32_t value) override;
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
 
   ClockSource* rosc_ = nullptr;
   ClockSource* xosc_ = nullptr;
@@ -59,6 +61,7 @@ class Watchdog final : public Model {
   void on_time() override;
   void on_write(uint32_t reg, uint32_t value) override;
   uint32_t value(uint32_t reg) const override;
+  std::optional<Time> steady_until(uint32_t reg) const override;
   bool is_retained(uint32_t reg) const override;
   void on_state(StateIo& io) override { io(count_, counting_.start, counting_.hz); }
 

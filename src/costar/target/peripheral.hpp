@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,6 +16,7 @@
 namespace costar::target {
 
 class Peripheral;
+class Waiter;
 
 // The chip around a peripheral or core: everything a model may do to the
 // rest of the system.  Models never touch host pointers, wall-clock time or
@@ -23,6 +25,9 @@ class Chip {
  public:
   // The time of the instruction (or event) being handled.
   virtual Time now() const = 0;
+  // The core's cycles from now to the first whose time is `at` or later; 0:
+  // this chip can't tell.
+  virtual uint64_t cycles_until(Time at) const { return (void)at, 0; }
 
   // Drive an interrupt line of the core's interrupt controller.  Lines are
   // levels: a peripheral keeps its line high while its condition holds, and
@@ -51,6 +56,9 @@ class Chip {
   // it is: no core executes, no other deadline comes.  now() at the least.  What it
   // does at several instants before that it may do at once.
   virtual Time undisturbed_until() const { return now(); }
+  // The present core goes round a loop that waits: a peripheral may do what is due
+  // later already now, if the core can't tell (Peripheral::work_ahead).
+  virtual void work_beside(const Waiter& waiter) { (void)waiter; }
   // Replace bytes of memory, also where stores can't (flash): for a flash
   // controller, which first decides what is programmed or erased.  Nothing if
   // there is no memory there, else when the cores see it: now(), or a little
@@ -115,6 +123,33 @@ class Chip {
   ~Chip() = default;
 };
 
+// What a register reads as until a time, if nothing happens before.
+struct Steady {
+  uint32_t value;
+  Time until = kNever;
+};
+
+// A core in a loop that waits (loops.hpp), for Chip::work_beside().
+class Waiter {
+ public:
+  // For how long that is certain, unless something it looks at changes.
+  virtual uint64_t cycles() const = 0;
+  // Whether it uses this memory of the host's, code included.
+  virtual bool uses(const uint8_t* memory, size_t size) const = 0;
+  // The addresses at which it reads devices.
+  virtual std::vector<uint32_t> registers() const = 0;
+
+ protected:
+  ~Waiter() = default;
+};
+
+// How far a peripheral may work ahead of a core that waits.
+struct Ahead {
+  Time until;                       // what is due before
+  std::vector<uint32_t> registers;  // offsets in the peripheral, which the core goes on reading
+  std::function<bool(uint32_t address, uint32_t size)> uses;  // whether it uses memory there, too
+};
+
 // A register-level model of one peripheral, seen by the core as a range of
 // addresses.  Interrupts, DMA, time and the outside go through its Chip.
 class Peripheral {
@@ -136,6 +171,14 @@ class Peripheral {
     return std::nullopt;
   }
 
+  // What read() returns now and at any later time before `until`, if by then
+  // nothing is written, nothing arrives and no deadline comes; and not reading
+  // is as good as reading.  Then loops that wait for a change are skipped (see
+  // loops.hpp).  nullopt: can't tell, or reading it now would change something.
+  virtual std::optional<Steady> steady(uint32_t offset, unsigned width) const {
+    (void)offset, (void)width;
+    return std::nullopt;
+  }
   // With several cores: whether each core has what is at `offset` for itself, so
   // that accesses to it concern no other core and need no turn (System,
   // quantum).  They must then leave time, interrupts and the outside alone.
@@ -156,6 +199,11 @@ class Peripheral {
   virtual bool joins_medium() const { return false; }
   // The deadline set by Chip::schedule() has come (and is now cleared).
   virtual void on_time() {}
+  // Before that: the peripheral may do now what it would do at its deadline and at
+  // later ones before `ahead.until`, as far as `ahead` allows, and set the next one.
+  // It has to end up as if it had done each thing at its time.
+  virtual void work_ahead(const Ahead& ahead) { (void)ahead; }
+  virtual bool works_ahead() const { return false; }
   // The peripheral's input clock is now `hz` (0: gated off).
   virtual void set_clock(uint64_t hz) { (void)hz; }
   // The core went to sleep as deep as the chip allows, or woke from that: for the

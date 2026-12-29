@@ -16,6 +16,8 @@ class Pwr : public Model {
 
  protected:
   using Model::Model;
+  // Flags follow writes, wake-ups and RCC in every family; none counts.
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
 
   // `field` asks for standby in the next deep sleep: a warning, where the chip only sleeps then.
   void ask_for_standby(uint32_t reg, const char* field);

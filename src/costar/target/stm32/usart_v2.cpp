@@ -162,6 +162,8 @@ class UsartV2 final : public Model {
     }
   }
 
+  std::optional<Time> steady_until(uint32_t reg) const override { return reg == RDR ? std::nullopt : std::optional(kNever); }
+
   uint32_t on_read(uint32_t reg) override {
     const uint32_t result = value(reg);
     if (reg == RDR && !received_.empty()) {

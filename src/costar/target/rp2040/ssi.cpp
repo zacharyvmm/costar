@@ -322,6 +322,10 @@ class Ssi final : public Model, private PinListener {
     update();
     return result;
   }
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    const bool only_status = reg == TXFLR || reg == RXFLR || reg == SR || reg == ISR || reg == RISR;
+    return only_status ? std::optional(kNever) : std::nullopt;
+  }
   uint32_t value(uint32_t reg) const override {
     switch (reg) {
       case TXFLR: return static_cast<uint32_t>(to_send_.size());

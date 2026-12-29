@@ -38,6 +38,8 @@ class Rng final : public Model {
   void on_reset() override { started_ = false; }
   void on_state(StateIo& io) override { io(outside_seed_, state_, started_); }
 
+  std::optional<Time> steady_until(uint32_t reg) const override { return reg == DR ? std::nullopt : std::optional(kNever); }
+
   uint32_t on_read(uint32_t reg) override {
     const uint32_t result = reg_(reg);
     if (reg == DR && (reg_(SR) & kReady) != 0) {

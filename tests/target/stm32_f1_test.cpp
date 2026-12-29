@@ -300,6 +300,39 @@ TEST_CASE("stm32f1 rtc: settings need CNF and access to the backup domain") {
   CHECK(board.read("rtc.CNTL") == 0x5678);
 }
 
+TEST_CASE("stm32f1 rtc: its status is said to stay until settings are taken, or the next second") {
+  TestBoard board = f103();
+  start_rtc(board, 32'768);
+  board.set("rtc.CRL", 1u << 4);
+  board.write("rtc.ALRL", 0x1234);
+  board.clear("rtc.CRL", 1u << 4);
+  const auto status = [&] { return board.system().find("rtc")->steady(4, 4).value(); };
+  const Time now = board.system().now();
+  CHECK((status().value & 1u << 5) == 0);          // RTOFF
+  CHECK(status().until > now);
+  CHECK(status().until <= now + 4 * 30'518);       // 3 ticks
+  board.wait("rtc.CRL", 1u << 5, 1u << 5);
+  CHECK(status().until > now + 900'000'000);
+}
+
+TEST_CASE("stm32f1 bkp: the calibration leaves out some of the RTC's ticks, and its alarm may be years away") {
+  TestBoard board = f103();
+  start_rtc(board, 1);
+  board.write("bkp.RTCCR", 127);  // of every 2^20
+  const auto count = [&] { return board.read("rtc.CNTH") << 16 | board.read("rtc.CNTL"); };
+  const uint32_t before = count();
+  board.run_ms(32'000);
+  const uint32_t passed = count() - before;
+  CHECK(passed >= (1u << 20) - 128);
+  CHECK(passed <= (1u << 20) - 126);
+  // An alarm comes with its count all the same.
+  set_alarm(board, count() + 32'768);
+  board.run_ms(990);
+  CHECK((board.read("rtc.CRL") & 2) == 0);
+  board.run_ms(20);
+  CHECK((board.read("rtc.CRL") & 2) != 0);
+}
+
 TEST_CASE("stm32f1 bkp: the registers and the clock survive a reset") {
   TestBoard board = f103();
   start_rtc(board, 32'768);

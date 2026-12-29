@@ -90,6 +90,16 @@ class Timer final : public Model {
     if (reg == TIMELR) latched_high_ = static_cast<uint32_t>(count() >> 32);
     return value(reg);
   }
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    const uint64_t now = count(), high = now >> 32;
+    const auto until = [&](uint64_t next) { return counting_.at(next - count_); };
+    switch (reg) {
+      case TIMELR: return latched_high_ == high ? std::optional(until(now + 1)) : std::nullopt;
+      case TIMERAWL: return until(now + 1);
+      case TIMERAWH: return until((high + 1) << 32);
+      default: return kNever;
+    }
+  }
   uint32_t value(uint32_t reg) const override {
     switch (reg) {
       case TIMEHW:

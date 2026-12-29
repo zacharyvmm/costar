@@ -142,12 +142,16 @@ class IoBank final : public Model {
   void on_write(uint32_t reg, uint32_t value) override;
   uint32_t value(uint32_t reg) const override;
   void on_state(StateIo& io) override;
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return pwm_pins() != 0 || newly_polled(reg) != 0 ? std::nullopt : std::optional(kNever);
+  }
   void restored() override;
 
   uint32_t interrupts() const { return 8 * pins_; }  // INTR0's offset
   uint32_t target_register(unsigned target, unsigned kind, unsigned word) const {
     return interrupts() + 4 * words_ * (1 + 3 * target + kind) + 4 * word;
   }
+  uint32_t newly_polled(uint32_t reg) const;  // pins whose edges are to be told once it is read
   void decode();
   Outputs outputs(Time at) const;
   uint32_t levels(Time at) const;  // of the pads

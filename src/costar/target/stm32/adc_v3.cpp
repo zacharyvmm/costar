@@ -143,6 +143,7 @@ class AdcCommonV3 final : public Model {
     if (small) return {{CCR, "CCR"}};
     return {{CSR, "CSR"}, {CCR, "CCR"}, {CDR, "CDR"}};
   }
+  std::optional<Time> steady_until(uint32_t) const override { return kNever; }
   uint32_t value(uint32_t reg) const override {
     if (reg != CSR) return reg_(reg);
     uint32_t all = 0;
@@ -433,9 +434,14 @@ class AdcV3 final : public Model, public TriggerListener, public DmaUser, public
 
   // ── Registers ───────────────────────────────────────────────────────
 
+  bool is_injected_result(uint32_t reg) const { return !layout_.small && reg >= JDR1 && reg <= JDR1 + 12; }
+  std::optional<Time> steady_until(uint32_t reg) const override {
+    return reg == DR || is_injected_result(reg) ? std::nullopt : std::optional(kNever);  // reading them acts
+  }
+
   uint32_t on_read(uint32_t reg) override {
     const uint32_t result = reg_(reg);
-    const bool injected = !layout_.small && reg >= JDR1 && reg <= JDR1 + 12;
+    const bool injected = is_injected_result(reg);
     if (reg == DR) result_read();
     if (injected) reg_(ISR) &= ~kInjectedDone;
     if (reg == DR || injected) update();

@@ -155,6 +155,12 @@ class FlashH7 final : public Flash {
     io(option_keys_, programmed_with_ones_);
   }
 
+  std::optional<Time> steady_until(uint32_t which) const override {
+    const uint32_t reg = shared(which);
+    const Time done = reg % kBank2 == SR ? banks_[reg / kBank2].busy_until : 0;
+    return chip_.now() < done ? done : kNever;
+  }
+
   uint32_t value(uint32_t which) const override {
     const uint32_t reg = shared(which);
     switch (reg % kBank2) {
