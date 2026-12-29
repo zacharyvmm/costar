@@ -283,8 +283,8 @@ TEST_CASE("nrf: what isn't modelled stops the machine, and registers that don't 
   NrfBoard board;
   board.read(0x4000'8FF0);
   CHECK(board.warnings("no register") == 1);
-  board.write(0x4002'7500, 1);  // USBD.ENABLE
-  CHECK(board.unsupported("doesn't model USB"));
+  board.write(0x4000'5500, 1);
+  CHECK(board.unsupported("doesn't model NFC"));
 }
 
 // ── Cryptography ──────────────────────────────────────────────────────

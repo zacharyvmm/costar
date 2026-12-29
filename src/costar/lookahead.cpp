@@ -36,7 +36,8 @@ struct Ways {
 // once, from the machine on it that is nearest the target: from any other the
 // path would be longer.
 std::vector<Influence> influences_on(uint32_t target, size_t machines, const std::vector<Wire>& wires,
-                                     const std::vector<std::pair<uint32_t, uint32_t>>& touches) {
+                                     const std::vector<std::pair<uint32_t, uint32_t>>& touches,
+                                     const std::vector<Path>& paths) {
   std::vector<std::vector<size_t>> wires_on(machines);
   for (size_t w = 0; w < wires.size(); ++w) {
     for (const Endpoint& endpoint : wires[w].endpoints) wires_on.at(endpoint.machine).push_back(w);
@@ -64,17 +65,25 @@ std::vector<Influence> influences_on(uint32_t target, size_t machines, const std
     for (const auto& [from, to] : touches) {
       if (to == machine) reach(from, after);
     }
+    for (const Path& path : paths) {
+      if (path.to == machine) reach(path.from, time_add(after, path.delay));
+    }
   }
 
   // The target's own frames come back through whoever answers them, or on a
-  // wire from it to itself.
+  // wire from it to itself, as one on which senders hear themselves is.  So does
+  // what it does to its pins.
   Ways answer;
   for (const size_t w : wires_on[target]) {
     const Time transit = wires[w].shortest_transit();
-    if (std::ranges::count(wires[w].endpoints, target, &Endpoint::machine) > 1) answer.add(transit);
+    if (wires[w].echo || std::ranges::count(wires[w].endpoints, target, &Endpoint::machine) > 1) answer.add(transit);
     for (const Endpoint& answering : wires[w].endpoints) {
       if (answering.machine != target) answer.add_through(transit, ways[answering.machine]);
     }
+  }
+  for (const Path& path : paths) {
+    if (path.from != target) continue;
+    path.to == target ? static_cast<void>(answer.add(path.delay)) : answer.add_through(path.delay, ways[path.to]);
   }
   ways[target] = answer;
 

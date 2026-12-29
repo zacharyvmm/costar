@@ -5,7 +5,8 @@
 // the line.  Bytes that arrive in one frame are received one after the other at
 // the receiver's own bit rate, the first at once.  With hardware flow control,
 // RTS holds the sender back while the receiver has no room or is off; CTS is
-// always asserted.  Breaks and line errors never come: frames carry only bytes.
+// always asserted.  What the line says about a byte (costar_uart.h) is in
+// ERRORSRC, but noise, which this receiver doesn't report.
 //
 // Parameters:
 //   loopback   TX is wired to RX
@@ -15,6 +16,7 @@
 #include <format>
 
 #include "costar/target/nrf/types.hpp"
+#include "costar_uart.h"
 
 namespace costar::target::nrf {
 
@@ -29,7 +31,7 @@ enum : uint32_t {
   TXD_AMOUNT = 0x54C, CONFIG = 0x56C,
 };
 constexpr uint32_t kUart = 4, kUarte = 8;  // ENABLE
-constexpr uint32_t kOverrun = bit(0);      // ERRORSRC
+constexpr uint32_t kOverrun = bit(0), kParityError = bit(1), kFraming = bit(2), kBreak = bit(3);  // ERRORSRC
 constexpr uint32_t kFlowControl = bit(0);  // CONFIG
 constexpr size_t kFifo = 6;                // bytes received but not yet read or stored
 constexpr unsigned kStopFrames = 4;        // a stopped receiver still takes this many
@@ -56,7 +58,8 @@ class Uart final : public Model {
 
   std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Channel}}; }
 
-  void receive(std::string_view, Frame frame) override { arrive(frame); }
+  void receive(std::string_view, Frame frame) override { arrive(frame, 0); }
+  void receive_flagged(std::string_view, Frame frame, uint32_t flags) override { arrive(frame, flags); }
 
  private:
   // A buffer that EasyDMA fills or empties.
@@ -206,7 +209,7 @@ class Uart final : public Model {
     const Time end = sent_at_;
     sent_at_ = kNever;
     shifting_ = false;
-    if (loopback_ && reg_(PSEL_TXD) != kNotConnected) arrive({&shift_, 1});
+    if (loopback_ && reg_(PSEL_TXD) != kNotConnected) arrive({&shift_, 1}, 0);
     event(TXDRDY);
     if (stopping_) return transmitter_stopped();
     if (!shifting_) next_byte(end);  // back to back
@@ -214,9 +217,9 @@ class Uart final : public Model {
 
   // ── Receiving ───────────────────────────────────────────────────────
 
-  void arrive(std::span<const uint8_t> bytes) {
+  void arrive(std::span<const uint8_t> bytes, uint32_t flags) {
     if (line_.empty()) next_receive_ = std::max(next_receive_, chip_.now());
-    line_.insert(line_.end(), bytes.begin(), bytes.end());
+    for (const uint8_t byte : bytes) line_.push_back(byte | flags << 8);
     take_from_line();
   }
 
@@ -284,21 +287,27 @@ class Uart final : public Model {
         held_back_ = true;
         break;
       }
-      const uint8_t data = line_.front();
+      const uint32_t arrived = line_.front();
       line_.pop_front();
       next_receive_ += frame_time();
-      receive_byte(data);
+      receive_byte(static_cast<uint8_t>(arrived), arrived >> 8);
     }
     if (held_back_) next_receive_ = 0;
     schedule_next();
   }
 
-  void receive_byte(uint8_t data) {
+  void receive_byte(uint8_t data, uint32_t line) {
     if (!receiving_) return warn_once(RXD | 1, "a byte arrives while the receiver is off: it is lost");
-    if (fifo_.size() == kFifo) {
-      reg_(ERRORSRC) |= kOverrun;
-      return event(ERROR);
+    const bool parity = bits(reg_(CONFIG), 1, 3) != 0;
+    const bool is_break = (line & COSTAR_UART_BREAK) != 0;
+    const bool overrun = fifo_.size() == kFifo || (line & COSTAR_UART_OVERRUN) != 0;
+    const uint32_t errors = (overrun ? kOverrun : 0) | ((line & COSTAR_UART_PARITY) != 0 && parity ? kParityError : 0) |
+                            ((line & COSTAR_UART_FRAMING) != 0 || is_break ? kFraming : 0) | (is_break ? kBreak : 0);
+    if (errors != 0) {
+      reg_(ERRORSRC) |= errors;
+      event(ERROR);
     }
+    if (overrun) return;
     fifo_.push_back(data);
     if (dma()) {
       event(RXDRDY);
@@ -353,7 +362,7 @@ class Uart final : public Model {
   Buffer transmit_, receive_;
   Time sent_at_ = kNever;
 
-  std::deque<uint8_t> line_;  // arrived, not yet received
+  std::deque<uint32_t> line_;  // arrived, not yet received: a byte, and above it its flags
   std::deque<uint8_t> fifo_;
   uint8_t last_read_ = 0;
   bool receiving_ = false;

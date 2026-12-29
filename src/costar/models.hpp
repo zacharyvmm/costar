@@ -28,6 +28,8 @@ class Model {
  public:
   virtual ~Model() = default;
   virtual void receive(const Frame& frame, World& world) = 0;
+  // The same, with what its line says about the frame (see Arrived).
+  virtual void receive_flagged(const Frame& frame, uint32_t /*flags*/, World& world) { receive(frame, world); }
   // Machines besides the endpoint's whose devices it reads or writes.
   virtual std::vector<uint32_t> touches() const { return {}; }
   // Machines whose registers it changes with World::change_register(), which

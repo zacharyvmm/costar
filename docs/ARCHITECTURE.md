@@ -565,10 +565,12 @@ together with its `costar` shield. That's added code, not a patch.
 - `costar,flash` puts a memory behind the flash API.
 - `costar,gpio` puts a registers device behind the GPIO API: register 0 holds
   the input levels (from the host or a plant), register 1 the outputs, and
-  host changes raise edge-triggered pin interrupts.
+  host changes raise edge-triggered pin interrupts. On a `[[gpio]]` wire (§6),
+  register 2 has the pins that it drives, which it writes before any output.
 - `costar,can` puts a channel behind the CAN API, classic and FD. A CAN frame
   is a channel frame that starts with its big-endian ID, so frame-matched
-  wire faults pick frames by ID.
+  wire faults pick frames by ID. On a `[[can]]` bus it reports the controller's
+  state and error counters, bus-off and recovery, as other CAN drivers do.
 - `costar,i2c` puts a channel behind the I2C controller API: each
   `i2c_transfer()` is one request frame (`include/costar_i2c.h`), and the
   calling thread blocks on a semaphore until the reply's IRQ, or the bus's
@@ -702,11 +704,21 @@ Nothing in Zephyr or in twister is patched. Upstream suites pass:
   a larger one is a bus. A wire has:
   - a latency;
   - an optional speed in bits per second (frames then take time to send);
-  - `shared_medium` for buses such as CAN, which carry one frame at a time
-    (otherwise only each sender's frames are serialised);
-  - fault windows that drop, corrupt or delay frames sent during them,
-    optionally only frames that start with given bytes (a CAN ID, say). A
-    delayed frame can arrive after later ones.
+  - `shared_medium` for a bus that carries one frame at a time (otherwise only
+    each sender's frames are serialised);
+  - endpoints that differ: a scenario that lists one twice is refused, here and on
+    every bus and medium below;
+  - faults that drop, corrupt, delay or duplicate frames, or flip bits in them:
+    all those sent in a time window, only those that start with given bytes (a
+    CAN ID, say), or each with a `probability`. A delayed frame can arrive after
+    later ones. On a UART's wire (`byte_stream`), `noise`, `framing`, `parity`,
+    `break` and `overrun` reach the receiver as such: STM32's USART, Nordic's
+    UART and UARTE and the 16550 set the bits of their status registers, and
+    Zephyr's driver reports them through `uart_err_check()`.
+
+  What chance picks is a hash of the wire's `seed`, its endpoints, the sender and
+  how many frames that has sent. So a run is repeatable, and traffic elsewhere
+  changes nothing. `[[sweep]]` over `wire.1.seed` tries others.
 
   To a machine that runs ahead (§8), a wire with no latency and no
   transmission time delivers at the next multiple of the **quantum** (1 µs;
@@ -734,6 +746,71 @@ Nothing in Zephyr or in twister is patched. Upstream suites pass:
   (§8) time to do so. Loss is a hash of the medium's seed, the sender's count of
   transmissions and the two ends, so a run is repeatable, and a change to one pair
   of radios leaves the luck of the others as it was.
+- **GPIO wires** (`src/costar/gpio_wires.*`, a scenario's `[[gpio]]`) connect pins:
+  of STM32, Nordic and SiFive ports, of images' GPIO devices, and single registers
+  such as a part's output. The level is what the drivers say, and low if they
+  disagree, which is a `contention` record; if nobody drives, the pull resistors
+  decide, on the wire and in the chips, and again low wins. An `open_drain` pin only
+  pulls low, and so does one whose chip is configured that way. A wire can `invert`,
+  take a `delay`, and `bounce` as contacts do. It can be the reset pin of machines
+  (`resets`): while it is low they are held in reset, and then they start as from
+  their button.
+  - One rule decides, `stronger()` in `devices.hpp`, and nothing is counted twice. A
+    port tells the wire what it does to its pins (`PinDrive`), and is told what
+    all the *others* do to them, with its strength: 0 or 1 is a driver, 2 nothing,
+    3 and 4 a resistor to low and high (`Level`). It puts the two together
+    (`PinsOutside` in `target/pins.hpp`). So all ports on a wire read the same level,
+    but for one that drives against another driver, which reads its own.
+  - The pull of a pin that only listens (`to`) counts too, unless the wire inverts:
+    then something stands between the two.
+  - Edges arrive at their exact time, also between machines that run ahead, if the
+    wire has a delay; without one (or with one of 0) each arrives a quantum after it
+    was made, so edges that are close together stay in order and as far apart.
+  - A register that was never written drives nothing, so a first 0 counts: it pulls
+    the wire low. Without power nothing drives. Then a part's registers drive as
+    before, and firmware's when it writes them again.
+  - What a pin hears is a `set` record of its port, as from any other input. A
+    wire with a `name` records its own levels too (`pin`).
+- **LIN buses** (`src/costar/lin.*`, `[[lin]]`) join UARTs with a node of costar's:
+  a passive machine with the bus's name. It commands on a schedule, answers headers
+  with the responses it was given, and checks everybody's frames: `lin` records have
+  the identifier, the data, and what was wrong. A byte that its receiver finds
+  something wrong with (`framing` and the other faults of a UART's wire) spoils the
+  frame, whatever its value. Senders hear themselves, as on the one line. The node's
+  channel `send` takes an identifier and sends its header, and data that it answers
+  this header with; `respond` takes an identifier and data, for its next answers.
+- **CAN buses** (`src/costar/can_bus.*`, `[[can]]`) carry the same frames as a wire,
+  bit by bit in what matters: controllers that start together arbitrate, a frame
+  takes its stuffed length, and somebody has to acknowledge it. Errors are
+  signalled and counted by ISO 11898's rules, to error passive, bus-off and back,
+  also while others keep the bus busy. A frame is an error to a controller with
+  another bit rate, and one that switches rates to a controller with another data
+  rate.
+  A controller takes part if it asks to ([`costar_can.h`](../include/costar_can.h)),
+  as bxCAN and Zephyr's `costar,can` do; any other channel acknowledges, and its
+  frames are sent until they get through. The bus's words to a controller are `can`
+  records (`can1 error ack passive tec=128 rec=0`). `corrupt` and `flip` faults are
+  errors on the bus, or only what `nodes` see; `drop` is a frame that nobody, or
+  none of `nodes`, hears.
+- **USB cables** (`src/costar/usb_*`, `[[usb]]`) go from a chip's device controller to
+  costar's host, a passive machine with the cable's name. The host does what a
+  computer does: it waits, resets the device, reads its descriptors, and configures
+  it, with frames at full speed. Packets have their times, and a lost one is sent
+  again; a device that has it already acknowledges it, and does nothing else. A
+  request that makes a device start an endpoint's toggle again does so in the host,
+  also when the test makes it. Its devices are what a test needs of the drivers:
+  - `tty`, the serial port of a CDC ACM device: a channel of bytes, like a UART's,
+    that a `[[bridge]]` can put on a pty or TCP;
+  - `hid`, the reports of a mouse or keyboard, and those sent to it;
+  - `disk`, the blocks of mass storage, by SCSI commands;
+  - `transfers`, control, bulk and interrupt transfers of the test's own;
+  - `port`, registers to pull the cable, suspend the bus, and set the serial port's
+    lines and rate ([`usb_host.hpp`](../src/costar/usb_host.hpp) lists them).
+
+  Each transfer is in the trace as a `usb` record, and so is what happens to the
+  port. Packets are not, unless the device is on a passive machine: a
+  `PythonPart` (§10) can then play it. The host has no isochronous transfers, hubs or
+  alternate settings, and there is no low or high speed.
 - **Plants** (`src/costar/plant.hpp`) model the physical world. The world steps
   each plant periodically, and the plant reads actuators and writes sensors
   through the machines' devices (`Machine::set_register`, `Machine::deliver`).
@@ -861,6 +938,11 @@ The trace records, per machine:
 | Label | Meaning |
 |---|---|
 | `tx` / `rx` | a frame sent or received (`<device> <hex>`) |
+| `line` | before `rx` or `tx`: what is wrong with a UART's bytes, or a break (`<device> framing`) |
+| `pin` / `contention` | a named GPIO wire's level (`<name>=1`), and drivers that disagree |
+| `can` | what a CAN bus and a controller tell each other |
+| `lin` | a frame on a LIN bus, or what was wrong with it |
+| `usb` | a USB transfer (`<address> bulk <endpoint> <status> <data>`), or an event of the port |
 | `drop` | a frame lost: to a fault, to or from a machine that is off, or queued when it was switched off |
 | `reg` | a firmware register write (`<device>[<reg>]=<value>`) |
 | `set` | a register changed by the host or a plant |
@@ -941,7 +1023,40 @@ bits_per_second = 115200              # optional, with bits_per_byte,
 byte_stream = true                    # byte_stream and shared_medium
 protocol = "uart"                     # optional, for captures: ethernet, can, uart, i2c, spi, other
 faults = [{ kind = "drop", from_ms = 5, until_ms = 15 },
-          { kind = "delay", delay_ms = 5, match_hex = "52 03" }]  # drop | corrupt | delay
+          { kind = "delay", delay_ms = 5, match_hex = "52 03" },
+          { kind = "flip", bits = 1, probability = 0.01 }]   # also corrupt, duplicate, and on a
+                                      #   byte stream noise, framing, parity, break, overrun
+seed = 1                              # of what is random
+
+[[gpio]]                              # pins that are connected (§6)
+name = "irq"                          # optional: its changes are `pin` records
+from = "sensor.gpiob.5"               # what drives it; "machine.device[2]" is a register
+to = ["hub.gpio0.11", "hub.gpio0.12"] #   and what listens; or `pins`, which do both:
+                                      #   pins = ["a.gpiob.6", { pin = "b.gpio0.4", open_drain = true }]
+resets = ["radio"]                    # optional: machines whose reset pin is on it
+pull = "up"                           # optional: up, down
+invert = false                        # optional, with from and to
+delay_us = 1                          # optional
+bounce = { time_ms = 2, edges = 5, seed = 1 }   # optional: contacts
+
+[[can]]                               # a CAN bus with arbitration and errors (§6)
+name = "body"                         # optional
+endpoints = ["ecu.can1", "gateway.can0", "tester.can"]
+bits_per_second = 500000
+data_bits_per_second = 2000000        # optional: CAN FD
+faults = [{ kind = "corrupt", probability = 0.01, nodes = ["ecu.can1"] }]   # drop | corrupt |
+                                      #   flip | duplicate; nodes: only for these
+[[lin]]                               # a LIN bus, with costar's node on it (§6)
+name = "lin1"                         # the node's machine: lin1.send, lin1.respond
+endpoints = ["ecu.usart3"]
+bits_per_second = 19200               # optional; also checksum = "classic" | "enhanced"
+frames = [{ id = 0x10, response_hex = "01 02" }, { id = 0x11, length = 4, every_ms = 10 }]
+
+[[usb]]                               # a USB cable to costar's host (§6)
+name = "pc"                           # the host's machine: pc.tty, pc.hid, pc.disk, ...
+device = "sensor.usb_otg_fs"
+attached = true                       # optional
+faults = [{ kind = "drop", probability = 0.001 }]   # drop | corrupt
 
 [[radio]]                             # the air between radios (§6)
 endpoints = ["sensor.radio", "watch.radio"]
@@ -1002,7 +1117,8 @@ trace_labels = ["got_*", "tx"]        #   omitted); also trace_exclude_labels
 [[expect.event]]                      # a trace record that must appear
 machine = "responder"                 # optional: any machine
 label = "got_ping"
-value = 3                             # optional: the record's value (a frame's size for rx/tx), or text = "..."
+value = 3                             # optional: the record's value (a frame's size for rx/tx), or text = "...",
+                                      #   or contains = "...", a part of the text
 before_ms = 22                        # optional window: after_*, before_* (inclusive)
 
 [[expect.call]]                       # a function that must be called (§15, Hooks)
@@ -1352,7 +1468,7 @@ what `test --artifacts` leaves of a scenario that failed.
   process; seek and clones replay it instead (§8). Real-time runs with bridges
   can't be saved either, since the other end isn't in the file.
 - The file is for the costar that wrote it, on the same kind of computer: it has the
-  version of its format (4) and of costar, the byte order and word size, and a
+  version of its format (5) and of costar, the byte order and word size, and a
   checksum. Another's is an error.
 - It is for a run that would have come to the same point and goes on the same way.
   `fingerprint.*` says what that depends on, and the file has a digest of each part:
@@ -1583,8 +1699,11 @@ That is the first of:
   steps, host actions);
 - for each machine whose frames can reach it, over any number of wires: when
   that machine can next act, plus the shortest time a path from there takes
-  (latencies, and the transmission of the shortest frame);
-- for a path that takes no time: the next multiple of the quantum (§6).
+  (latencies, and the transmission of the shortest frame). Its own come back, too:
+  as answers, or directly where a wire has an echo, as a LIN bus does;
+- for a path that takes no time: the next multiple of the quantum (§6);
+- for the nodes of a CAN bus: the bus's next turn, such as the end of an
+  arbitration. Other machines may be past that already, so a turn runs none of them.
 
 Everything the machine does carries the time of the instruction that did it.
 A frame it sent is routed when the world gets to that time. Trace records are
@@ -1672,6 +1791,9 @@ src/costar/                         the engine (namespace costar)
               system's format (ELF, Mach-O, PE) for them, with object_file.hpp
   devices.*   Channel, Registers, Memory
   wires.*     links and buses: latency, speed, shared medium, faults
+  chance.hpp  what random faults draw from
+  gpio_wires.*, can_bus.*, lin.*   pins that are connected, CAN buses, LIN buses
+  usb_*.*     a USB cable's packets (usb_packets.hpp), and the host at its end (usb_host.*)
   radio.*     the air between radios: transmissions, collisions, loss
   models.*    device models: parts on a bus that answer (I2C registers and
               EEPROM, SPI NOR flash)
@@ -1925,10 +2047,17 @@ API for scripts and tests:
   `expect_steady()`, `measure()` for a `Waveform`, and `drive()`, `release()` and
   `pulse()` for a button. `pwm(device, channel)` has the period and duty cycle that
   the firmware set. All of it comes from the trace, so it is exact.
+  `wait_input_edge()` is for what a `[[gpio]]` wire, a part or the test does to a pin.
 - **Buses:** `i2c()` and `spi()` watch a controller: `wait()` for a transaction, or
   `expect()` a sequence of them. `can()` sends and receives frames from a passive
-  machine. `costar.isotp` is ISO 15765-2 (block sizes, separation times, CAN FD,
+  machine; of any controller on a `[[can]]` bus, `wait_state("bus-off")` and `errors()`
+  tell how it fares. `deliver()` and `send()` take what is wrong with a UART's bytes
+  (`line="framing"`). `costar.isotp` is ISO 15765-2 (block sizes, separation times, CAN FD,
   extended addressing) and `costar.uds` a client for ISO 14229 services.
+- **USB:** `usb("pc")` is the host of a `[[usb]]` (`costar.usb`): `wait_configured()`,
+  `plug()`, `suspend()`, `console()` for the serial port, `wait_report()`,
+  `read_blocks()` and `write_blocks()`, `control()`, `read()` and `write()` for transfers
+  of the test's own, and `wait_transfer()` for anybody's.
 - **Parts in Python** (`costar.parts`): `attach("board.i2c", I2cBus({0x48:
   RegisterPart(...)}))`, `SpiBus`, `IsoTpPart` for an ECU, or a `PythonPart` that sees
   the frames. The session stops when a frame arrives, and the part's answer is an
@@ -2808,7 +2937,7 @@ knows in the SVD files, with the reason for each.
 | An address where there is nothing | A bus fault, from the core |
 | A mode the model doesn't have | `unsupported`: the machine stops and says what was asked for |
 | A circular DMA stream that its request never leaves alone, as when `PAR` isn't the register that ends it | `unsupported`: on the chip it would copy for ever |
-| A part the model doesn't have (`stm32-not-modelled`: USB OTG, FMC, LTDC, DCMI, SAI, ...) | The first access stops the machine |
+| A part the model doesn't have (`stm32-not-modelled`: FMC, LTDC, DCMI, SAI, ...) | The first access stops the machine |
 
 ### The outside
 
@@ -2818,7 +2947,8 @@ models, plants and inputs work as they do for Zephyr's costar drivers (§5).
 | Part | Device |
 |---|---|
 | USART | Channel; one frame per byte, sent when its start bit goes out. Bytes that arrive in one frame are received at the bit rate. |
-| CAN | Channel; the frames of the Zephyr driver |
+| CAN | Channel; the frames of the Zephyr driver. On a `[[can]]` bus, bxCAN's error counters, error codes, bus-off and arbitration losses are the bus's. |
+| USB OTG FS and HS | Channel; a cable's end for `[[usb]]`. Device mode at full speed, without the HS core's DMA. |
 | I2C, SPI | Channel; the requests of `costar_i2c.h` and `costar_spi.h`. The I2C controller sends each byte as a request that holds the bus (`COSTAR_I2C_MSG_HOLD`), and stretches the clock until it is answered. A SPI answer must arrive before the data frame ends, so with a fast clock give the wire a small latency (`latency_ns = 10`). |
 | Ethernet | Channel; frames without FCS. `<name>-phy` register 0 pulls the cable out. |
 | GPIO | Registers: 0 the inputs, 1 the outputs, 16 to 31 one pin each (2: released) |
@@ -2841,8 +2971,8 @@ registers give it.
   a `warning` and sleeps.
 - Code runs on while the flash it runs from is erased, where a chip stalls. `BSY`
   and the interrupts have the right times.
-- CAN bus errors and arbitration between controllers that start at the same
-  instant; Ethernet half duplex and pause frames; dual and triple ADC modes; I2S,
+- CAN errors and arbitration on a plain `[[wire]]`: they need a `[[can]]` bus.
+  Host mode of USB OTG, and high speed; Ethernet half duplex and pause frames; dual and triple ADC modes; I2S,
   smartcard, IrDA and synchronous serial modes.
 
 ### Real drivers
@@ -2907,6 +3037,17 @@ other 13 suites it passes 4:
 | `disk_access` | 2 of 3 | no end: `SDIO_STA` isn't implemented |
 
 These are Renode's models as they come.
+
+**USB.** [`test_usb_firmware.py`](../python/tests/test_usb_firmware.py) plugs boards with
+other people's firmware into costar's host. `COSTAR_USB_FIRMWARE` is a directory
+with the ELF files; a test whose file isn't there is skipped. They are:
+
+| Files | Built from |
+|---|---|
+| `cdc-disco`, `mouse-disco`, `console-disco`, `testusb-disco` | Zephyr's `samples/subsys/usb/{cdc_acm,hid-mouse,console,testusb}` for `stm32f4_disco`; the same with `-nrf` for `nrf52840dk/nrf52840` |
+| `mass-f429`, `mass-nrf` | `mass`, with `EXTRA_DTC_OVERLAY_FILE=ramdisk.overlay` |
+| `cdc-dwc2` | `cdc_acm` for `nucleo_f429zi` with `DTC_OVERLAY_FILE=nucleo_f413zh_dwc2.overlay`: Zephyr's driver for Synopsys' core. A second overlay has to give the F429's 4 endpoints (`num-in-eps`, `num-out-eps`, `ghwcfg2 = <0x229ecd20>`, `ghwcfg4 = <0x0ff08030>`) and the FIFO sizes that the binding wants (`g-rx-fifo-size = <128>`, `g-np-tx-fifo-size = <64>`, `g-tx-fifo-size = <16 64 32>`) |
+| `tu-cdc_msc-0`, `tu-hid_composite-0`, `tu-webusb_serial-0` | TinyUSB's examples for `stm32f407disco`; `tu-cdc_msc-1` is on OTG HS (`RHPORT_DEVICE=1`) |
 
 ## 17. Machines that QEMU emulates
 
@@ -3133,12 +3274,13 @@ What §16 says about board files, mistakes, time and the outside holds here too.
 | SPI, SPIM, SPIS; TWI, TWIM, TWIS | A channel for each bus, `spi<n>` and `i2c<n>`. A chip select is a GPIO pin, which the board file names (`cs`). |
 | RADIO | Channel `radio` (§6) |
 | GPIO | Registers: 0 the inputs, 1 the outputs, 16 to 47 one pin each |
+| USBD | Channel; a cable's end for `[[usb]]` (§6). Full speed, with EasyDMA one transfer at a time as on the chip. Set Address is answered by itself. VBUS shows in the POWER peripheral. |
 | SAADC, COMP | Registers: an input each, in millivolts |
 | PWM | Registers: period, pulse and polarity of each output |
 | TEMP | Register 0: a quarter of a degree each |
 | QSPI | None: its flash chip is part of it |
 
-USB, NFC, I2S, PDM, QDEC, MWU and the CryptoCell aren't modelled: the first access stops the
+NFC, I2S, PDM, QDEC, MWU and the CryptoCell aren't modelled: the first access stops the
 machine. The debugger's `APPROTECT` has no effect. The low frequency clock is exact
 whatever its source, so nothing drifts between two boards.
 

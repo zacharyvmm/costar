@@ -85,3 +85,9 @@ TEST_CASE("a path that takes a moment is kept beside one that takes no time") {
 TEST_CASE("a machine wired to itself hears itself") {
   CHECK(delays(0, 1, {wire(0, 0, 4)}) == std::map<uint32_t, Time>{{0, 4}});
 }
+
+TEST_CASE("a machine hears itself on a wire with an echo, before anyone can answer") {
+  std::vector<Wire> wires{wire(0, 1, 4)};
+  wires[0].echo = true;
+  CHECK(delays(0, 2, wires) == std::map<uint32_t, Time>{{0, 4}, {1, 4}});
+}

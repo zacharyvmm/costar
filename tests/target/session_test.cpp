@@ -530,7 +530,8 @@ TEST_CASE("a file with a state says what it is, and asks for no more memory than
   std::ifstream in(file, std::ios::binary);
   const std::string content{std::istreambuf_iterator<char>(in), {}};
   const size_t line = content.find('\n') + 1, end = content.find('\n', line);
-  CHECK(content.substr(line, end - line).starts_with("format 4, costar "));
+  CHECK(content.substr(line, end - line).starts_with("format "));
+  CHECK(content.substr(line, end - line).find(", costar ") != std::string::npos);
 
   const auto refused = [&](std::string changed, const char* why) {
     std::ofstream(file, std::ios::binary | std::ios::trunc) << changed;

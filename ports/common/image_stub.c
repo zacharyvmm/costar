@@ -57,8 +57,22 @@ void costar_thread_describe(costar_thread thread, const char *name, size_t stack
 
 int costar_dev(const char *name) { return host->dev(machine, name); }
 int costar_dev_irq(int dev) { return host->dev_irq(machine, dev); }
-int costar_chan_send(int dev, const void *frame, size_t length) { return host->chan_send(machine, dev, frame, length); }
-int costar_chan_recv(int dev, void *frame, size_t capacity) { return host->chan_recv(machine, dev, frame, capacity); }
+int costar_chan_send_flagged(int dev, const void *frame, size_t length, uint32_t flags)
+{
+    return host->chan_send(machine, dev, frame, length, flags);
+}
+int costar_chan_recv_flagged(int dev, void *frame, size_t capacity, uint32_t *flags)
+{
+    return host->chan_recv(machine, dev, frame, capacity, flags);
+}
+uint32_t costar_chan_medium(int dev) { return host->chan_medium(machine, dev); }
+int costar_chan_send(int dev, const void *frame, size_t length) { return costar_chan_send_flagged(dev, frame, length, 0); }
+int costar_chan_recv(int dev, void *frame, size_t capacity)
+{
+    uint32_t flags;
+
+    return costar_chan_recv_flagged(dev, frame, capacity, &flags);
+}
 uint32_t costar_reg_read(int dev, uint32_t reg) { return host->reg_read(machine, dev, reg); }
 void costar_reg_write(int dev, uint32_t reg, uint32_t value) { host->reg_write(machine, dev, reg, value); }
 size_t costar_mem_size(int dev) { return host->mem_size(machine, dev); }

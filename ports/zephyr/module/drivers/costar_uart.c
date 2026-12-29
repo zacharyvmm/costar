@@ -6,6 +6,9 @@
  * level-triggered, as on real UARTs: it fires when a frame arrives or TX is
  * enabled (the transmitter is always ready), and keeps firing after each
  * callback while enabled RX data or TX readiness remains.
+ *
+ * What the line says about received bytes (costar_uart.h) is uart_err_check()'s,
+ * from the moment they are the next to read.
  */
 #define DT_DRV_COMPAT costar_uart
 
@@ -17,6 +20,7 @@
 #include <zephyr/logging/log.h>
 
 #include "costar.h"
+#include "costar_uart.h"
 
 LOG_MODULE_REGISTER(costar_uart, CONFIG_UART_LOG_LEVEL);
 
@@ -34,6 +38,7 @@ struct costar_uart_data {
 	uint8_t rx[65536]; /* the largest frame a host link carries */
 	int rx_length;
 	int rx_position;
+	uint32_t line_errors; /* COSTAR_UART_*, until uart_err_check() */
 #ifdef CONFIG_UART_INTERRUPT_DRIVEN
 	uart_irq_callback_user_data_t callback;
 	void *callback_data;
@@ -48,7 +53,13 @@ static bool rx_available(struct costar_uart_data *data)
 	if (data->rx_position < data->rx_length) {
 		return true;
 	}
-	int length = costar_chan_recv(data->channel, data->rx, sizeof(data->rx));
+	uint32_t line = 0;
+	int length;
+
+	do {
+		length = costar_chan_recv_flagged(data->channel, data->rx, sizeof(data->rx), &line);
+		data->line_errors |= line & COSTAR_UART_FLAGS;
+	} while (length >= 0 && (line & COSTAR_UART_OVERRUN) != 0); /* those bytes are lost */
 
 	if (length > (int)sizeof(data->rx)) {
 		LOG_WRN("frame of %d bytes truncated", length);
@@ -68,6 +79,19 @@ static int costar_uart_poll_in(const struct device *dev, unsigned char *c)
 	}
 	*c = data->rx[data->rx_position++];
 	return 0;
+}
+
+static int costar_uart_err_check(const struct device *dev)
+{
+	struct costar_uart_data *data = dev->data;
+	const uint32_t line = data->line_errors;
+
+	data->line_errors = 0;
+	return ((line & COSTAR_UART_OVERRUN) != 0 ? UART_ERROR_OVERRUN : 0) |
+	       ((line & COSTAR_UART_PARITY) != 0 ? UART_ERROR_PARITY : 0) |
+	       ((line & COSTAR_UART_FRAMING) != 0 ? UART_ERROR_FRAMING : 0) |
+	       ((line & COSTAR_UART_BREAK) != 0 ? UART_BREAK : 0) |
+	       ((line & COSTAR_UART_NOISE) != 0 ? UART_ERROR_NOISE : 0);
 }
 
 static void costar_uart_poll_out(const struct device *dev, unsigned char c)
@@ -190,6 +214,7 @@ static void costar_uart_isr(const void *arg)
 static DEVICE_API(uart, costar_uart_api) = {
 	.poll_in = costar_uart_poll_in,
 	.poll_out = costar_uart_poll_out,
+	.err_check = costar_uart_err_check,
 #ifdef CONFIG_UART_INTERRUPT_DRIVEN
 	.fifo_fill = costar_uart_fifo_fill,
 	.fifo_read = costar_uart_fifo_read,

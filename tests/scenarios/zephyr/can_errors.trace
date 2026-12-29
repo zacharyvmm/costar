@@ -1,0 +1,93 @@
+0 m0 can can leave
+2000000 m0 log loopback: once called 1 times (1 in an ISR); counted 0 frames (0 FD); 12 chained
+2000000 m0 log stop: aborted -100 and -100; sent after restarting: 0
+2000000 m0 log send BRS without FD: -95; FD remote frame: -95
+2000000 m0 can can join 125000
+2000000 m0 tx can 0000010002b007
+2592000 m0 can can sent active tec=0 rec=0
+2592000 m1 rx can 0000010002b007
+5000000 m1 tx can 0000020003414243
+5568000 m0 rx can 0000020003414243
+5568000 m0 log got 200, 3 bytes, at 5 ms
+5568000 m0 tx can 0000020103424243
+5880000 m0 can can error bit1 active tec=8 rec=0
+6480000 m0 can can error bit1 active tec=16 rec=0
+6952000 m0 can can error bit0 active tec=24 rec=0
+7288000 m0 can can error bit1 active tec=32 rec=0
+7776000 m0 can can error bit1 active tec=40 rec=0
+8208000 m0 can can error bit0 active tec=48 rec=0
+8664000 m0 can can error bit1 active tec=56 rec=0
+9056000 m0 can can error bit0 active tec=64 rec=0
+9456000 m0 can can error bit1 active tec=72 rec=0
+10040000 m0 can can error bit1 active tec=80 rec=0
+10680000 m0 can can error bit1 active tec=88 rec=0
+11128000 m0 can can error bit0 warning tec=96 rec=0
+11472000 m0 can can error bit1 warning tec=104 rec=0
+11864000 m0 can can error bit1 warning tec=112 rec=0
+12544000 m0 can can error bit1 warning tec=120 rec=0
+12952000 m0 can can error bit1 passive tec=128 rec=0
+13424000 m0 can can error bit0 passive tec=136 rec=0
+13984000 m0 can can error bit1 passive tec=144 rec=0
+14552000 m0 can can error bit0 passive tec=152 rec=0
+15136000 m0 can can error bit0 passive tec=160 rec=0
+15736000 m0 can can error bit0 passive tec=168 rec=0
+16424000 m0 can can error bit1 passive tec=176 rec=0
+17112000 m0 can can error bit1 passive tec=184 rec=0
+17800000 m0 can can error bit0 passive tec=192 rec=0
+18304000 m0 can can error bit0 passive tec=200 rec=0
+18672000 m0 can can error bit0 passive tec=208 rec=0
+19192000 m0 can can error bit0 passive tec=216 rec=0
+19720000 m0 can can error bit1 passive tec=224 rec=0
+20080000 m0 can can error bit1 passive tec=232 rec=0
+20448000 m0 can can error bit1 passive tec=240 rec=0
+20960000 m0 can can error bit1 passive tec=248 rec=0
+21600000 m0 can can error bit0 bus-off tec=255 rec=0
+21600000 m0 can can withdraw
+21600000 m0 can can recover
+21688000 m0 can can withdrawn bus-off tec=255 rec=0
+32952000 m0 can can state active tec=0 rec=0
+41000000 m1 tx can 0000020003414243
+41568000 m0 rx can 0000020003414243
+41568000 m0 log got 200, 3 bytes, at 41 ms
+41568000 m0 tx can 0000020103424243
+42160000 m0 can can sent active tec=0 rec=0
+42160000 m1 rx can 0000020103424243
+48000000 m1 power 0
+48000000 m1 drop can
+48000000 m1 drop can
+50000000 m0 rx can 000002000150
+50000000 m0 log got 200, 1 bytes, at 50 ms
+50000000 m0 tx can 000002010151
+50480000 m0 can can error ack active tec=8 rec=0
+51048000 m0 can can error ack active tec=16 rec=0
+51616000 m0 can can error ack active tec=24 rec=0
+52184000 m0 can can error ack active tec=32 rec=0
+52752000 m0 can can error ack active tec=40 rec=0
+53320000 m0 can can error ack active tec=48 rec=0
+53888000 m0 can can error ack active tec=56 rec=0
+54456000 m0 can can error ack active tec=64 rec=0
+55024000 m0 can can error ack active tec=72 rec=0
+55592000 m0 can can error ack active tec=80 rec=0
+56160000 m0 can can error ack active tec=88 rec=0
+56728000 m0 can can error ack warning tec=96 rec=0
+57296000 m0 can can error ack warning tec=104 rec=0
+57864000 m0 can can error ack warning tec=112 rec=0
+58432000 m0 can can error ack warning tec=120 rec=0
+59000000 m0 can can error ack passive tec=128 rec=0
+59632000 m0 can can error ack passive tec=128 rec=0
+60264000 m0 can can error ack passive tec=128 rec=0
+60896000 m0 can can error ack passive tec=128 rec=0
+61528000 m0 can can error ack passive tec=128 rec=0
+62160000 m0 can can error ack passive tec=128 rec=0
+62792000 m0 can can error ack passive tec=128 rec=0
+63424000 m0 can can error ack passive tec=128 rec=0
+64056000 m0 can can error ack passive tec=128 rec=0
+64688000 m0 can can error ack passive tec=128 rec=0
+65320000 m0 can can error ack passive tec=128 rec=0
+65952000 m0 can can error ack passive tec=128 rec=0
+66584000 m0 can can error ack passive tec=128 rec=0
+67216000 m0 can can error ack passive tec=128 rec=0
+67848000 m0 can can error ack passive tec=128 rec=0
+68480000 m0 can can error ack passive tec=128 rec=0
+69112000 m0 can can error ack passive tec=128 rec=0
+69744000 m0 can can error ack passive tec=128 rec=0

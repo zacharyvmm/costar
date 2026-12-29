@@ -6,7 +6,9 @@
 #include <format>
 #include <map>
 
+#include "costar/devices.hpp"
 #include "costar/target/board_file.hpp"
+#include "costar_uart.h"
 #include "riscv_program.hpp"
 
 using namespace costar;
@@ -93,6 +95,26 @@ TEST_CASE("NS16550: the receive trigger, its timeout and overruns") {
   CHECK((bench.read(kUart + 5, 1) & 3) == 1);
 }
 
+TEST_CASE("NS16550: LSR has what was wrong with the byte that is next") {
+  Bench bench;
+  bench.write(kUart + 3, 0x1B, 1);  // even parity
+  bench.write(kUart + 2, 0x01, 1);
+  bench.system.receive("uart0", {1});
+  bench.system.receive("uart0", {2}, COSTAR_UART_FRAMING);
+  bench.system.receive("uart0", {3}, COSTAR_UART_PARITY);
+  bench.system.receive("uart0", {0}, COSTAR_UART_BREAK);
+  bench.run(bench.system.now() + 5 * 50'000);
+  const auto next = [&] {
+    const uint32_t status = bench.read(kUart + 5, 1) & 0x1F;
+    return status << 8 | bench.read(kUart, 1);
+  };
+  CHECK(next() == 0x0101);
+  CHECK(next() == 0x0902);
+  CHECK(next() == 0x0503);
+  CHECK(next() == 0x1900);
+  CHECK((bench.read(kUart + 5, 1) & 0x1F) == 0);
+}
+
 TEST_CASE("what a UART can't do stops the machine") {
   Bench loopback, breaks;
   loopback.write(kUart + 4, 0x10, 1);
@@ -119,6 +141,12 @@ TEST_CASE("SiFive UART: divisor, watermarks and a FIFO of 8") {
   bench.write(kUart0 + 0x0C, 1);
   bench.system.receive("uart0", {0x55});
   CHECK(bench.read(kUart0 + 4) == 0x55);
+  // It tells of nothing that is wrong with a byte, but one that is lost isn't there.
+  bench.system.receive("uart0", {0x56}, COSTAR_UART_OVERRUN);
+  bench.run(bench.system.now() + milliseconds(1));
+  bench.system.receive("uart0", {0x57}, COSTAR_UART_FRAMING);
+  bench.run(bench.system.now() + milliseconds(1));
+  CHECK(bench.read(kUart0 + 4) == 0x57);
   CHECK(bench.read(kUart0 + 4) == 1u << 31);
 }
 
@@ -155,6 +183,25 @@ TEST_CASE("SiFive GPIO: outputs, inputs, pull-ups and edges") {
   CHECK(bench.read(kGpio) == 0);
   bench.system.input("gpio0", 32 + 9, 2);  // let go: the pull-up again
   CHECK(bench.read(kGpio) == 1 << 9);
+}
+
+TEST_CASE("SiFive GPIO: a resistor outside is weaker than a driver, and as good as the pin's own") {
+  Bench bench(hifive1_with_ram());
+  bench.write(kGpio + 0x04, 1 << 9);
+  const auto level = [&](uint32_t outside) {
+    bench.system.input("gpio0", 32 + 9, outside);
+    return bench.read(kGpio) >> 9 & 1;
+  };
+  CHECK(level(static_cast<uint32_t>(Level::PulledHigh)) == 1);
+  CHECK(level(static_cast<uint32_t>(Level::PulledLow)) == 0);
+  bench.write(kGpio + 0x10, 1 << 9);  // pull-up
+  CHECK(level(static_cast<uint32_t>(Level::PulledLow)) == 0);
+  CHECK(level(static_cast<uint32_t>(Level::Floating)) == 1);
+  bench.write(kGpio + 0x0C, 1 << 9);  // driven high, then low
+  bench.write(kGpio + 0x08, 1 << 9);
+  CHECK(level(static_cast<uint32_t>(Level::PulledLow)) == 1);
+  bench.write(kGpio + 0x0C, 0);
+  CHECK(level(static_cast<uint32_t>(Level::PulledHigh)) == 0);
 }
 
 TEST_CASE("SiFive PWM: period and pulse for the outside, and interrupts at the comparators") {

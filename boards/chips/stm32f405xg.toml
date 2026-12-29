@@ -219,9 +219,18 @@ idcode = 0x10076413
 flash_kb = 1024
 
 [peripheral.usb_otg_hs]
-type = "stm32-not-modelled"
+type = "stm32-otg"
 base = 0x40040000
 size = 0x40000
+irqs = [77]
+clock = "ahb1:29"
+endpoints = 6
+fifo_words = 1024
+guid = 0x1100
+high_speed = true
+hwcfg2 = 0x229ED590
+hwcfg3 = 0x03F403E8
+hwcfg4 = 0x17F00030
 
 [peripheral.fmc]
 type = "stm32-not-modelled"

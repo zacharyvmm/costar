@@ -255,6 +255,7 @@ devices = [{ name = "uart", kind = "channel" }]
   rejects("[[input]]\ntarget = \"c\"\npower = \"off\"", "no machine named 'c'");
   rejects("[[input]]\ntarget = \"a\"\npower = \"sleep\"", "power must be off, on or reset");
   rejects("[[expect.event]]\nlabel = \"x\"\nvalue = 1\ntext = \"y\"", "expect.event 1: give only one of value and text");
+  rejects("[[expect.event]]\nlabel = \"x\"\nvalue = 1\ncontains = \"y\"", "expect.event 1: contains goes without value and text");
   rejects("[[expect.no]]\nlabel = \"x\"\nafter_ms = 2\nbefore_ms = 1", "expect.no 1: after is later than before");
   rejects("[[expect.event]]\nmachine = \"c\"\nlabel = \"x\"", "no machine named 'c'");
   rejects("[[expect.event]]\nevent = \"x\"", "unknown key 'event'");
@@ -695,4 +696,47 @@ text = ""
         std::vector<std::string>{"expect.no 1: expected no any machine x at or after 6000000 ns, but got: 6000000 m0 x 9"});
   CHECK(failures({{milliseconds(1), 1, "x", 1}, {0, 0, "log", 0}}) ==
         std::vector<std::string>{"expect.event 2: expected any machine log \"\", but it never happened"});
+}
+
+TEST_CASE("a wire's random faults: probabilities, bits, a seed and what a UART's line does") {
+  const std::string machines = "[[machine]]\nname = \"a\"\ndevices = [{ name = \"uart\", kind = \"channel\" }]\n"
+                               "[[machine]]\nname = \"b\"\ndevices = [{ name = \"uart\", kind = \"channel\" }]\n"
+                               "[[wire]]\nendpoints = [\"a.uart\", \"b.uart\"]\n";
+  const costar::Wire wire = parse_scenario(machines + R"(
+byte_stream = true
+seed = 42
+faults = [
+  { kind = "drop", probability = 0.25, from_ms = 1 },
+  { kind = "flip", probability = 0.5, bits = 2 },
+  { kind = "flip", bit_rate = 1e-3 },
+  { kind = "duplicate", probability = 0.1 },
+  { kind = "framing", probability = 0.2 },
+  { kind = "break", until_ms = 1 },
+]
+)", "faults.toml").wires.at(0);
+  CHECK(wire.seed == 42);
+  REQUIRE(wire.faults.size() == 6);
+  CHECK(wire.faults[0].probability == 0.25);
+  CHECK(wire.faults[1].bits == 2);
+  CHECK(wire.faults[2].bit_rate == 1e-3);
+  CHECK(wire.faults[2].bits == 0);
+  CHECK(wire.faults[3].kind == costar::WireFault::Kind::Duplicate);
+  CHECK(wire.faults[4].line == 2);
+  CHECK(wire.faults[5].line == 16);
+
+  const auto rejected = [&](const std::string& rest, const std::string& why) {
+    CAPTURE(rest);
+    std::string error;
+    try {
+      parse_scenario(machines + rest, "faults.toml");
+    } catch (const std::exception& e) {
+      error = e.what();
+    }
+    CHECK_MESSAGE(error.find(why) != std::string::npos, error);
+  };
+  rejected("faults = [{ kind = \"drop\", probability = 1.5 }]", "must be a probability, from 0 to 1");
+  rejected("faults = [{ kind = \"flip\", bits = 1, bit_rate = 0.1 }]", "give only one of bits and bit_rate");
+  rejected("faults = [{ kind = \"drop\", bits = 1 }]", "only flip faults have bits");
+  rejected("faults = [{ kind = \"noise\" }]", "the wire needs byte_stream = true");
+  rejected("faults = [{ kind = \"lose\" }]", "kind must be drop, corrupt, flip, duplicate, delay");
 }

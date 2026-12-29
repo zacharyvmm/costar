@@ -2,6 +2,7 @@
 and SPI controllers (include/costar_i2c.h, include/costar_spi.h)."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Union
 
@@ -81,6 +82,22 @@ class FrameReader:
         self._cursor = status.trace_length
 
 
+CAN_STATES = ("active", "warning", "passive", "bus-off")
+_CAN_NEWS = re.compile(r"(?P<device>\S+) (?:error (?P<error>.*)|sent|lost arbitration|state|withdrawn) "
+                       rf"(?P<state>{'|'.join(CAN_STATES)}) tec=(?P<tec>\d+) rec=(?P<rec>\d+)")
+
+
+@dataclass(frozen=True)
+class CanState:
+    """What a [[can]] bus told a controller."""
+
+    at: int  # ns
+    state: str  # one of CAN_STATES
+    tec: int  # its transmit error counter
+    rec: int  # its receive error counter
+    error: str = ""  # what went wrong with its frame: "ack", "bit0", "stuff", ...
+
+
 class CanChannel(FrameReader):
     """A CAN controller of the test's (Session.can()): costar.can.CanFrames instead of
     bytes."""
@@ -99,6 +116,37 @@ class CanChannel(FrameReader):
         if record is None:
             self.timed_out("no CAN frame" + (f" {id:#x}" if id is not None else ""), deadline)
         return CanFrame.decode(record.data)
+
+    def wait_state(self, state: str, *, timeout: int = DEFAULT_WAIT) -> "CanState":
+        """Run until this controller on a [[can]] bus is "active", "warning",
+        "passive" or "bus-off", by what the bus told it last: at once if it is."""
+        if state not in CAN_STATES:
+            raise ValueError(f"state must be one of {', '.join(CAN_STATES)}")
+        news = [n for n in map(self._news, self.session.trace()) if n is not None]
+        if news and news[-1].state == state:
+            return news[-1]
+
+        def comes(record: Record) -> bool:
+            told = self._news(record)
+            return told is not None and told.state == state
+
+        stop = pb.TraceMatch(machine=self.machine, label="can")
+        found = self.session._find(len(self.session.trace()), comes, [stop], timeout)
+        if isinstance(found, int):
+            self.timed_out(f"no {state} CAN controller", found)
+        return self._news(found)
+
+    def errors(self) -> List["CanState"]:
+        """What the bus told this controller of its errors so far."""
+        return [n for n in map(self._news, self.session.trace()) if n is not None and n.error]
+
+    def _news(self, record: Record) -> Optional["CanState"]:
+        if record.label != "can" or record.machine != self.machine or not record.text:
+            return None
+        match = _CAN_NEWS.fullmatch(record.text)
+        if match is None or match["device"] != self.device:
+            return None
+        return CanState(record.at, match["state"], int(match["tec"]), int(match["rec"]), match["error"] or "")
 
     def poll(self, *, until: Optional[int]) -> Optional[CanFrame]:
         data = super().poll(until=until)

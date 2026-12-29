@@ -1,0 +1,126 @@
+0 m1 line bus break 13
+0 m1 tx bus 00
+0 m1 tx bus 5550
+729167 m0 line uart break 13
+729167 m0 rx uart 00
+729167 m1 line bus break 13
+729167 m1 rx bus 00
+1250001 m0 rx uart 55
+1250001 m1 rx bus 55
+1770835 m0 rx uart 50
+1770835 m1 rx bus 50
+1770835 m1 tx bus 0102ac
+2291669 m0 rx uart 01
+2291669 m1 rx bus 01
+2812503 m0 rx uart 02
+2812503 m1 rx bus 02
+3333337 m0 rx uart ac
+3333337 m1 rx bus ac
+3333337 m1 lin 0x10 [2] 01 02
+10000000 m1 line bus break 13
+10000000 m1 tx bus 00
+10000000 m1 tx bus 5511
+10729167 m0 line uart break 13
+10729167 m0 rx uart 00
+10729167 m1 line bus break 13
+10729167 m1 rx bus 00
+11250001 m0 rx uart 55
+11250001 m1 rx bus 55
+11770835 m0 rx uart 11
+11770835 m1 rx bus 11
+12500000 m0 tx uart 0102eb
+13020834 m0 rx uart 01
+13020834 m1 rx bus 01
+13541668 m0 rx uart 02
+13541668 m1 rx bus 02
+14062502 m0 rx uart eb
+14062502 m1 rx bus eb
+14062502 m1 lin 0x11 [2] 01 02
+20000000 m1 line bus break 13
+20000000 m1 tx bus 00
+20000000 m1 tx bus 5550
+20729167 m0 line uart break 13
+20729167 m0 rx uart 00
+20729167 m1 line bus break 13
+20729167 m1 rx bus 00
+21250001 m0 rx uart 55
+21250001 m1 rx bus 55
+21770835 m0 rx uart 50
+21770835 m1 rx bus 50
+21770835 m1 tx bus 0102ac
+22291669 m0 rx uart 01
+22291669 m1 rx bus 01
+22812503 m0 rx uart 02
+22812503 m1 rx bus 02
+23333337 m0 rx uart ac
+23333337 m1 rx bus ac
+23333337 m1 lin 0x10 [2] 01 02
+30000000 m1 line bus break 13
+30000000 m1 tx bus 00
+30000000 m1 tx bus 5511
+30729167 m0 line uart break 13
+30729167 m0 rx uart 00
+30729167 m1 line bus break 13
+30729167 m1 rx bus 00
+31250001 m0 rx uart 55
+31250001 m1 rx bus 55
+31770835 m0 rx uart 11
+31770835 m1 rx bus 11
+32500000 m0 tx uart 0102ec
+33020834 m0 rx uart 01
+33020834 m1 rx bus 01
+33541668 m0 rx uart 02
+33541668 m1 rx bus 02
+34062502 m0 rx uart ec
+34062502 m1 rx bus ec
+34062502 m1 lin 0x11 [2] 01 02 wrong checksum ec
+40000000 m1 line bus break 13
+40000000 m1 tx bus 00
+40000000 m1 tx bus 5550
+40729167 m0 line uart break 13
+40729167 m0 rx uart 00
+40729167 m1 line bus break 13
+40729167 m1 rx bus 00
+41250001 m0 rx uart 55
+41250001 m1 rx bus 55
+41770835 m0 rx uart 50
+41770835 m1 rx bus 50
+41770835 m1 tx bus 0102ac
+42291669 m0 rx uart 01
+42291669 m1 rx bus 01
+42812503 m0 rx uart 02
+42812503 m1 rx bus 02
+43333337 m0 rx uart ac
+43333337 m1 rx bus ac
+43333337 m1 lin 0x10 [2] 01 02
+50000000 m1 line bus break 13
+50000000 m1 tx bus 00
+50000000 m1 tx bus 5511
+50729167 m0 line uart break 13
+50729167 m0 rx uart 00
+50729167 m1 line bus break 13
+50729167 m1 rx bus 00
+51250001 m0 rx uart 55
+51250001 m1 rx bus 55
+51770835 m0 rx uart 11
+51770835 m1 rx bus 11
+54375001 m1 lin 0x11 no response
+60000000 m1 line bus break 13
+60000000 m1 tx bus 00
+60000000 m1 tx bus 5550
+60729167 m0 line uart break 13
+60729167 m0 rx uart 00
+60729167 m1 line bus break 13
+60729167 m1 rx bus 00
+61250001 m0 rx uart 55
+61250001 m1 rx bus 55
+61770835 m0 rx uart 50
+61770835 m1 rx bus 50
+61770835 m1 tx bus 0102ac
+62291669 m0 rx uart 01
+62291669 m1 rx bus 01
+62812503 m0 rx uart 02
+62812503 m1 rx bus 02
+63333337 m0 rx uart ac
+63333337 m1 rx bus ac
+63333337 m1 lin 0x10 [2] 01 02

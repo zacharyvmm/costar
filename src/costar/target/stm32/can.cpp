@@ -11,9 +11,10 @@
 // included.  Put controllers on a wire with shared_medium and the bus's
 // bits_per_second, which then delivers a frame when it is complete.
 //
-// Every transmission is acknowledged and there are no bus errors.  Controllers
-// that start at the same instant don't arbitrate: the wire queues their frames.
-// CAN FD frames on the bus are ignored.
+// On a wire every transmission is acknowledged and there are no bus errors, and
+// controllers that start at the same instant don't arbitrate: the wire queues
+// their frames.  CAN FD frames are ignored.  A bus ([[can]]) does all that: see
+// costar_can.h.
 //
 // Board: `irqs` = TX, RX0, RX1, SCE.  Parameters:
 //   filter_banks  28, of which this controller owns those its master leaves it
@@ -25,7 +26,10 @@
 #include <optional>
 #include <vector>
 
+#include "costar.h"
+#include "costar/can_bus.hpp"
 #include "costar/target/stm32/types.hpp"
+#include "costar_can.h"
 
 namespace costar::target::stm32 {
 
@@ -39,15 +43,17 @@ constexpr uint32_t kMailboxSize = 0x10;
 // Of a mailbox, sending or receiving
 enum : uint32_t { kId = 0x0, kLength = 0x4, kLowData = 0x8, kHighData = 0xC };
 // MCR
-constexpr uint32_t kInitRequest = bit(0), kSleepRequest = bit(1), kFifoOrder = bit(2), kLocked = bit(3), kAutoWake = bit(5),
-                   kTimeTriggered = bit(7), kReset = bit(15);
+constexpr uint32_t kInitRequest = bit(0), kSleepRequest = bit(1), kFifoOrder = bit(2), kLocked = bit(3), kOneShot = bit(4),
+                   kAutoWake = bit(5), kAutoRecover = bit(6), kTimeTriggered = bit(7), kReset = bit(15);
 // MSR
-constexpr uint32_t kInInit = bit(0), kAsleep = bit(1), kWakeup = bit(3), kSleepInterrupt = bit(4);
+constexpr uint32_t kInInit = bit(0), kAsleep = bit(1), kErrorInterrupt = bit(2), kWakeup = bit(3), kSleepInterrupt = bit(4);
 // TSR, for mailbox 0; the others' are 8 and 16 bits higher.
-constexpr uint32_t kRequestDone = bit(0), kSent = bit(1), kAbort = bit(7);
+constexpr uint32_t kRequestDone = bit(0), kSent = bit(1), kArbitrationLost = bit(2), kSendError = bit(3), kAbort = bit(7);
 constexpr uint32_t kTsrFlags = 0x000F'0F0F;
 // RFxR
 constexpr uint32_t kPending = 3, kFull = bit(3), kOverrun = bit(4), kRelease = bit(5);
+// ESR
+constexpr uint32_t kErrorWarning = bit(0), kErrorPassive = bit(1), kBusOff = bit(2), kLastError = 7u << 4;
 // BTR
 constexpr uint32_t kLoopback = bit(30), kSilent = bit(31);
 // Mailbox identifier register
@@ -88,48 +94,6 @@ Registers table(const PeripheralSpec& spec) {
   return all;
 }
 
-// The bits a frame takes on the bus, from its first to the end of the
-// intermission after it.
-unsigned bits_on_bus(const CanFrame& frame) {
-  std::vector<bool> sent;
-  const auto put = [&](uint32_t value, unsigned count) {
-    for (unsigned i = count; i-- > 0;) sent.push_back((value >> i & 1) != 0);
-  };
-  const bool extended = (frame.id & kExtended) != 0;
-  const bool remote = (frame.id & kRemote) != 0;
-  put(0, 1);  // start of frame
-  put(bits(frame.id, 21, 11), 11);
-  if (extended) {
-    put(3, 2);  // SRR, IDE
-    put(bits(frame.id, 3, 18), 18);
-    put(remote ? 4 : 0, 3);  // RTR, r1, r0
-  } else {
-    put(remote ? 4 : 0, 3);  // RTR, IDE, r0
-  }
-  put(frame.length, 4);
-  for (unsigned i = 0; !remote && i < std::min(frame.length, 8u); ++i) put(frame.data[i / 4] >> 8 * (i % 4) & 0xFF, 8);
-  uint32_t crc = 0;
-  for (const bool sent_bit : sent) {
-    const bool invert = sent_bit != ((crc & 0x4000) != 0);
-    crc = (crc << 1 & 0x7FFF) ^ (invert ? 0x4599 : 0);
-  }
-  put(crc, 15);
-  // After five equal bits comes an opposite one, which counts for the next five.
-  unsigned stuffed = 0, run = 0;
-  bool last = true;
-  for (const bool sent_bit : sent) {
-    run = sent_bit == last ? run + 1 : 1;
-    last = sent_bit;
-    if (run == 5) {
-      ++stuffed;
-      last = !last;
-      run = 1;
-    }
-  }
-  constexpr unsigned kDelimitersAckEndAndIntermission = 1 + 2 + 7 + 3;
-  return static_cast<unsigned>(sent.size()) + stuffed + kDelimitersAckEndAndIntermission;
-}
-
 class Can final : public Model {
  public:
   Can(Chip& chip, const PeripheralSpec& spec)
@@ -140,6 +104,16 @@ class Can final : public Model {
   }
 
   std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Channel}}; }
+
+  // On a bus that takes part ([[can]]) this only holds the mailboxes and FIFOs:
+  // the bus says what becomes of the frames, and counts the errors.
+  bool joins_medium() const override { return true; }
+
+  void receive_flagged(std::string_view device, Frame bytes, uint32_t flags) override {
+    if (COSTAR_CAN_KIND(flags) == 0) return receive(device, std::move(bytes));
+    if (joined_ && bytes.size() >= COSTAR_CAN_NEWS_SIZE) hear(flags, bytes);
+    update();
+  }
 
   void receive(std::string_view, Frame bytes) override {
     if (bytes.size() < 5) return warn_once(RF0R | 1, "a frame too short for CAN arrives: ignored");
@@ -157,9 +131,11 @@ class Can final : public Model {
       if ((reg_(MCR) & kAutoWake) != 0) {
         reg_(MCR) &= ~kSleepRequest;
         change_mode();
+        take_part();
       }
       return update();  // the frame that wakes it is lost
     }
+    if (joined_) reg_(ESR) &= ~kLastError;
     if (on_bus() && (reg_(BTR) & kLoopback) == 0) accept(frame);
     update();
   }
@@ -176,6 +152,10 @@ class Can final : public Model {
   }
 
   void on_reset() override {
+    if (joined_) chip_.send_flagged(name(), {}, COSTAR_CAN_FLAGS(COSTAR_CAN_RESET, 0));
+    joined_ = false;
+    settings_ = {};
+    offered_ = 0;
     sending_ = kNone;
     done_at_ = kNever;
     on_bus_at_ = 0;
@@ -185,7 +165,7 @@ class Can final : public Model {
   }
 
   void on_state(StateIo& io) override {
-    io(sending_, done_at_, on_bus_at_, requests_, order_);
+    io(sending_, done_at_, on_bus_at_, requests_, order_, joined_, settings_, offered_);
     for (Fifo& fifo : fifos_) io(fifo.frames, fifo.match);
   }
 
@@ -215,7 +195,11 @@ class Can final : public Model {
   }
 
   void on_write(uint32_t reg, uint32_t value) override {
-    if (is_fifo(reg) || reg == ESR) return;
+    if (is_fifo(reg)) return;
+    if (reg == ESR) {
+      reg_(ESR) = (reg_(ESR) & ~kLastError) | (value & kLastError);
+      return;
+    }
     if (reg >= TI0R && reg < RI0R) {
       write_mailbox(reg, value);
     } else {
@@ -225,7 +209,7 @@ class Can final : public Model {
           reg_(MCR) = value & 0x1'00FF;
           change_mode();
           break;
-        case MSR: reg_(MSR) &= ~(value & 0x1C); break;
+        case MSR: reg_(MSR) &= ~(value & (kErrorInterrupt | kWakeup | kSleepInterrupt)); break;
         case TSR: write_transmit_status(value); break;
         case RF0R: case RF1R: write_fifo(reg == RF0R ? 0 : 1, value); break;
         case BTR:
@@ -235,6 +219,7 @@ class Can final : public Model {
         default: reg_(reg) = value;
       }
     }
+    take_part();
     transmit_next(chip_.now());
     update();
   }
@@ -318,12 +303,18 @@ class Can final : public Model {
     for (uint32_t m = 0; m < 3; ++m) {
       if ((value & kRequestDone << 8 * m) != 0) reg_(TSR) &= ~(0xFu << 8 * m);
       const bool waiting = (requests_ & bit(m)) != 0 && sending_ != m;
-      if ((value & kAbort << 8 * m) != 0 && waiting) finish_mailbox(m, false);
+      if ((value & kAbort << 8 * m) == 0 || !waiting) continue;
+      if ((offered_ & bit(m)) != 0) {
+        chip_.send_flagged(name(), {}, COSTAR_CAN_FLAGS(COSTAR_CAN_WITHDRAW, m));
+      } else {
+        finish_mailbox(m, false);
+      }
     }
   }
 
   void finish_mailbox(uint32_t mailbox, bool sent) {
     requests_ &= ~bit(mailbox);
+    offered_ &= ~bit(mailbox);
     std::erase(order_, static_cast<uint8_t>(mailbox));
     reg_(TI0R + mailbox * kMailboxSize) &= ~kRequest;
     reg_(TSR) |= (kRequestDone | (sent ? kSent : 0)) << 8 * mailbox;
@@ -336,7 +327,92 @@ class Can final : public Model {
             .data = {reg_(at + kLowData), reg_(at + kHighData)}};
   }
 
+  // ── On a bus that takes part ────────────────────────────────────────
+
+  bool on_medium() const { return chip_.medium_of(name()) == COSTAR_MEDIUM_CAN; }
+
+  // Join or leave the bus when the registers say so, and offer it the frames
+  // that wait.  Asleep, the controller only listens.
+  void take_part() {
+    if (!on_medium()) return;
+    const bool asleep = (reg_(MSR) & kAsleep) != 0;
+    const bool takes_part = (on_bus() || asleep) && (reg_(BTR) & kLoopback) == 0 && bit_time() != 0;
+    std::array<uint8_t, COSTAR_CAN_JOIN_SIZE> settings{};
+    if (takes_part) {
+      const uint32_t timing = reg_(BTR);
+      const uint64_t quanta = 1 + (bits(timing, 16, 4) + 1) + (bits(timing, 20, 3) + 1);
+      const uint64_t clocks = quanta * (bits(timing, 0, 10) + 1);
+      const auto bit_rate = static_cast<uint32_t>((clock_hz() + clocks / 2) / clocks);
+      for (unsigned i = 0; i < 4; ++i) settings[i] = static_cast<uint8_t>(bit_rate >> 8 * (3 - i));
+      settings[8] = ((timing & kSilent) != 0 || asleep ? COSTAR_CAN_JOIN_SILENT : 0) |
+                    ((reg_(MCR) & kFifoOrder) != 0 ? COSTAR_CAN_JOIN_FIFO : 0);
+    }
+    const bool again = joined_ && settings_ == settings;
+    if (joined_ && !takes_part) {
+      chip_.send_flagged(name(), {}, COSTAR_CAN_FLAGS(COSTAR_CAN_LEAVE, 0));
+      offered_ = 0;
+    } else if (takes_part && !again) {
+      chip_.send_flagged(name(), Frame(settings.begin(), settings.end()), COSTAR_CAN_FLAGS(COSTAR_CAN_JOIN, 0));
+    }
+    joined_ = takes_part;
+    settings_ = settings;
+    if (!joined_ || !on_bus()) return;
+    if ((reg_(BTR) & kSilent) != 0) {
+      if (requests_ != 0) warn_once(TSR | 1, "a frame waits to be sent in silent mode: it never will be");
+      return;
+    }
+    const uint32_t once = (reg_(MCR) & kOneShot) != 0 ? COSTAR_CAN_ONE_SHOT : 0;
+    for (const uint8_t mailbox : order_) {
+      if ((offered_ & bit(mailbox)) != 0) continue;
+      offered_ |= bit(mailbox);
+      chip_.send_flagged(name(), wire_format(mailbox_frame(mailbox)), COSTAR_CAN_FLAGS(COSTAR_CAN_OFFER, mailbox) | once);
+    }
+  }
+
+  void hear(uint32_t flags, const Frame& news) {
+    const uint32_t mailbox = COSTAR_CAN_SLOT(flags);
+    const bool mine = mailbox < 3 && (offered_ & bit(mailbox)) != 0;
+    const bool over = (flags & COSTAR_CAN_OVER) != 0;
+    switch (COSTAR_CAN_KIND(flags)) {
+      case COSTAR_CAN_SENT:
+        if (mine) end_of_attempt(mailbox, kSent, true);
+        break;
+      case COSTAR_CAN_LOST:
+        if (mine) end_of_attempt(mailbox, kArbitrationLost, over);
+        break;
+      case COSTAR_CAN_FAILED:
+        if (mine) end_of_attempt(mailbox, kSendError, over);
+        break;
+      case COSTAR_CAN_WITHDRAWN:
+        if (mine) finish_mailbox(mailbox, false);
+        break;
+      default: break;
+    }
+    take_counters(news, COSTAR_CAN_KIND(flags) == COSTAR_CAN_SENT);
+  }
+
+  void end_of_attempt(uint32_t mailbox, uint32_t result, bool over) {
+    reg_(TSR) = (reg_(TSR) & ~((kSent | kArbitrationLost | kSendError) << 8 * mailbox)) | result << 8 * mailbox;
+    if (over) finish_mailbox(mailbox, result == kSent);
+  }
+
+  void take_counters(const Frame& news, bool sent) {
+    const uint32_t before = reg_(ESR), state = news[0], error = news[1];
+    uint32_t status = (state >= COSTAR_CAN_STATE_WARNING ? kErrorWarning : 0) | (state >= COSTAR_CAN_STATE_PASSIVE ? kErrorPassive : 0) |
+                      (state == COSTAR_CAN_STATE_BUS_OFF ? kBusOff : 0) | uint32_t{news[2]} << 16 | uint32_t{news[3]} << 24;
+    status |= error != 0 ? error << 4 : sent ? 0 : before & kLastError;
+    reg_(ESR) = status;
+    const uint32_t enables = reg_(IER), risen = status & ~before;
+    const bool counts = ((enables & bit(8)) != 0 && (risen & kErrorWarning) != 0) || ((enables & bit(9)) != 0 && (risen & kErrorPassive) != 0) ||
+                        ((enables & bit(10)) != 0 && (risen & kBusOff) != 0) || ((enables & bit(11)) != 0 && error != 0);
+    if (counts) reg_(MSR) |= kErrorInterrupt;
+    if ((risen & kBusOff) != 0 && (reg_(MCR) & kAutoRecover) != 0) {
+      chip_.send_flagged(name(), {}, COSTAR_CAN_FLAGS(COSTAR_CAN_RECOVER, 0));
+    }
+  }
+
   void transmit_next(Time at) {
+    if (joined_ || (on_medium() && (reg_(BTR) & kLoopback) == 0)) return;
     if (sending_ != kNone || requests_ == 0 || !on_bus()) return;
     if (chip_.now() < on_bus_at_) return chip_.schedule(*this, on_bus_at_);
     const bool silent = (reg_(BTR) & kSilent) != 0, loopback = (reg_(BTR) & kLoopback) != 0;
@@ -344,9 +420,10 @@ class Can final : public Model {
     if (bit_time() == 0) return;
     sending_ = next_to_send();
     const CanFrame frame = mailbox_frame(sending_);
-    done_at_ = at + bits_on_bus(frame) * bit_time();
+    const Frame bytes = wire_format(frame);
+    done_at_ = at + can_length(bytes).total() * bit_time();
     chip_.schedule(*this, done_at_);
-    if (!silent) chip_.send(name(), wire_format(frame));
+    if (!silent && !on_medium()) chip_.send(name(), bytes);
   }
 
   static Frame wire_format(const CanFrame& frame) {
@@ -462,7 +539,9 @@ class Can final : public Model {
       set_irq(1 + f, (enabled(base) && !fifos_[f].frames.empty()) || (enabled(base + 1) && (status & kFull) != 0) ||
                          (enabled(base + 2) && (status & kOverrun) != 0));
     }
-    set_irq(3, (enabled(16) && (reg_(MSR) & kWakeup) != 0) || (enabled(17) && (reg_(MSR) & kSleepInterrupt) != 0));
+    set_irq(3, (enabled(15) && (reg_(MSR) & kErrorInterrupt) != 0) ||
+                   (enabled(16) && (reg_(MSR) & kWakeup) != 0) ||
+                   (enabled(17) && (reg_(MSR) & kSleepInterrupt) != 0));
   }
 
   static constexpr uint32_t kNone = ~0u;
@@ -477,6 +556,10 @@ class Can final : public Model {
   uint32_t requests_ = 0;     // mailboxes waiting or being sent
   std::deque<uint8_t> order_;  // in which they were asked for
   std::array<Fifo, 2> fifos_;
+
+  bool joined_ = false;  // a bus that takes part
+  std::array<uint8_t, COSTAR_CAN_JOIN_SIZE> settings_{};
+  uint32_t offered_ = 0;  // mailboxes that it was given
 };
 
 }  // namespace

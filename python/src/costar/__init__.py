@@ -41,6 +41,7 @@ from costar.client import (  # noqa: E402
 )
 from costar.buses import (  # noqa: E402
     CanChannel,
+    CanState,
     FrameReader,
     I2cExpected,
     I2cMonitor,
@@ -57,12 +58,14 @@ from costar.pins import Edge, Pin, PwmChannel, Waveform  # noqa: E402
 from costar.recording import Column  # noqa: E402
 from costar.server import Server, shipped_files  # noqa: E402
 from costar.uds import NegativeResponse, TroubleCode, UdsClient, UdsError  # noqa: E402
+from costar.usb import UsbError, UsbHost, UsbTransfer  # noqa: E402
 from costar.values import Variable  # noqa: E402
 
 __all__ = [
     "Call",
     "CanChannel",
     "CanFrame",
+    "CanState",
     "Client",
     "Column",
     "Console",
@@ -103,6 +106,9 @@ __all__ = [
     "TroubleCode",
     "UdsClient",
     "UdsError",
+    "UsbError",
+    "UsbHost",
+    "UsbTransfer",
     "Variable",
     "WaitTimeout",
     "Waveform",

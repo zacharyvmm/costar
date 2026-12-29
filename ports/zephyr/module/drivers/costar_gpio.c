@@ -9,8 +9,13 @@
  * reads register 0, and a disconnected pin reads 0.  The board raises the
  * device's IRQ when the host changes a register, and the driver then runs
  * the callbacks of input pins whose edge-triggered interrupts match the
- * change.  Level-triggered interrupts, pull resistors and open-drain outputs
- * aren't supported.
+ * change.  Level-triggered interrupts aren't supported.
+ *
+ * On a GPIO wire (a scenario's [[gpio]], which register 5 tells of), a pin can
+ * have a pull resistor, be open drain or open source, and be an input and an
+ * output at once: registers 2 to 4 then say which pins the driver drives and
+ * pulls (costar_gpio.h).  Elsewhere nothing would show that, and configuring
+ * one fails.
  *
  * Edges are found by comparing register 0 with its value when the ISR last
  * ran; the device keeps no history.  A pulse that begins and ends while
@@ -27,11 +32,9 @@
 #include <zephyr/spinlock.h>
 
 #include "costar.h"
+#include "costar_gpio.h"
 
 LOG_MODULE_REGISTER(costar_gpio, CONFIG_GPIO_LOG_LEVEL);
-
-#define REG_INPUTS  0
-#define REG_OUTPUTS 1
 
 struct costar_gpio_config {
 	struct gpio_driver_config common; /* first: Zephyr's GPIO core expects it */
@@ -47,7 +50,12 @@ struct costar_gpio_data {
 	gpio_port_value_t latch;        /* output levels, driven on output pins */
 	gpio_port_pins_t outputs;       /* pins configured as outputs */
 	gpio_port_pins_t inputs;        /* pins configured as inputs */
-	gpio_port_value_t driven;       /* what register 1 last said */
+	gpio_port_pins_t open_drain;    /* outputs that let go when high */
+	gpio_port_pins_t open_source;   /* ... and when low */
+	gpio_port_pins_t pulled_up;
+	gpio_port_pins_t pulled_down;
+	gpio_port_pins_t wired;         /* pins on GPIO wires */
+	uint32_t shown[COSTAR_GPIO_PULL_DOWN + 1]; /* what registers 1 to 4 last said */
 	gpio_port_value_t levels;       /* register 0 when the ISR last looked */
 	gpio_port_pins_t rising;        /* pins whose interrupt is for rising edges */
 	gpio_port_pins_t falling;       /* ... and for falling edges */
@@ -55,14 +63,29 @@ struct costar_gpio_data {
 	sys_slist_t callbacks;
 };
 
-/* Tell the board the output levels, if they changed.  Under the lock. */
+static void show(struct costar_gpio_data *data, uint32_t reg, uint32_t value)
+{
+	if (value != data->shown[reg]) {
+		data->shown[reg] = value;
+		costar_reg_write(data->registers, reg, value);
+	}
+}
+
+/* Tell the board what the pins do, if that changed.  Under the lock. */
 static void drive(struct costar_gpio_data *data)
 {
-	const gpio_port_value_t driven = data->latch & data->outputs;
+	const gpio_port_pins_t released = (data->open_drain & data->latch) |
+					  (data->open_source & ~data->latch);
 
-	if (driven != data->driven) {
-		data->driven = driven;
-		costar_reg_write(data->registers, REG_OUTPUTS, driven);
+	if (data->wired != 0) {
+		show(data, COSTAR_GPIO_PULL_UP, data->pulled_up);
+		show(data, COSTAR_GPIO_PULL_DOWN, data->pulled_down);
+		/* A pin that starts to drive has its level by then. */
+		show(data, COSTAR_GPIO_DRIVEN, data->shown[COSTAR_GPIO_DRIVEN] & data->outputs & ~released);
+	}
+	show(data, COSTAR_GPIO_OUTPUTS, data->latch & data->outputs);
+	if (data->wired != 0) {
+		show(data, COSTAR_GPIO_DRIVEN, data->outputs & ~released);
 	}
 }
 
@@ -71,11 +94,13 @@ static int costar_gpio_pin_configure(const struct device *dev, gpio_pin_t pin, g
 	struct costar_gpio_data *data = dev->data;
 	const gpio_port_pins_t bit = BIT(pin);
 
-	if ((flags & (GPIO_SINGLE_ENDED | GPIO_PULL_UP | GPIO_PULL_DOWN)) != 0) {
-		return -ENOTSUP;
-	}
-	if ((flags & GPIO_INPUT) != 0 && (flags & GPIO_OUTPUT) != 0) {
-		return -ENOTSUP;
+	if ((data->wired & bit) == 0) {
+		if ((flags & (GPIO_SINGLE_ENDED | GPIO_PULL_UP | GPIO_PULL_DOWN)) != 0) {
+			return -ENOTSUP;
+		}
+		if ((flags & GPIO_INPUT) != 0 && (flags & GPIO_OUTPUT) != 0) {
+			return -ENOTSUP;
+		}
 	}
 
 	k_spinlock_key_t key = k_spin_lock(&data->lock);
@@ -87,6 +112,13 @@ static int costar_gpio_pin_configure(const struct device *dev, gpio_pin_t pin, g
 	}
 	data->outputs = (flags & GPIO_OUTPUT) != 0 ? data->outputs | bit : data->outputs & ~bit;
 	data->inputs = (flags & GPIO_INPUT) != 0 ? data->inputs | bit : data->inputs & ~bit;
+	const bool single_ended = (flags & GPIO_SINGLE_ENDED) != 0;
+	const bool open_drain = (flags & GPIO_LINE_OPEN_DRAIN) != 0;
+
+	WRITE_BIT(data->open_drain, pin, single_ended && open_drain);
+	WRITE_BIT(data->open_source, pin, single_ended && !open_drain);
+	WRITE_BIT(data->pulled_up, pin, (flags & GPIO_PULL_UP) != 0);
+	WRITE_BIT(data->pulled_down, pin, (flags & GPIO_PULL_DOWN) != 0);
 	drive(data);
 	k_spin_unlock(&data->lock, key);
 	return 0;
@@ -96,9 +128,9 @@ static int costar_gpio_port_get_raw(const struct device *dev, gpio_port_value_t 
 {
 	struct costar_gpio_data *data = dev->data;
 	k_spinlock_key_t key = k_spin_lock(&data->lock);
-	const gpio_port_value_t levels = costar_reg_read(data->registers, REG_INPUTS);
+	const gpio_port_value_t levels = costar_reg_read(data->registers, COSTAR_GPIO_INPUTS);
 
-	*value = (levels & data->inputs) | (data->latch & data->outputs);
+	*value = (levels & data->inputs) | (data->latch & data->outputs & ~data->inputs);
 	k_spin_unlock(&data->lock, key);
 	return 0;
 }
@@ -177,7 +209,7 @@ static int costar_gpio_pin_interrupt_configure(const struct device *dev, gpio_pi
 		return -ENOTSUP;
 	}
 	/* Configuring clears the pin's pending edge: it starts from its level now. */
-	data->levels = (data->levels & ~bit) | (costar_reg_read(data->registers, REG_INPUTS) & bit);
+	data->levels = (data->levels & ~bit) | (costar_reg_read(data->registers, COSTAR_GPIO_INPUTS) & bit);
 	k_spin_unlock(&data->lock, key);
 	return 0;
 }
@@ -194,7 +226,7 @@ static void costar_gpio_isr(const void *arg)
 	const struct device *dev = arg;
 	struct costar_gpio_data *data = dev->data;
 	k_spinlock_key_t key = k_spin_lock(&data->lock);
-	const gpio_port_value_t levels = costar_reg_read(data->registers, REG_INPUTS);
+	const gpio_port_value_t levels = costar_reg_read(data->registers, COSTAR_GPIO_INPUTS);
 	const gpio_port_pins_t changed = (levels ^ data->levels) & data->inputs & data->enabled;
 	const gpio_port_pins_t fired = (changed & levels & data->rising) | (changed & ~levels & data->falling);
 
@@ -231,8 +263,16 @@ static int costar_gpio_init(const struct device *dev)
 			costar_dev_irq(data->registers), config->irq);
 		return -EINVAL;
 	}
-	data->levels = costar_reg_read(data->registers, REG_INPUTS);
-	data->driven = costar_reg_read(data->registers, REG_OUTPUTS);
+	data->levels = costar_reg_read(data->registers, COSTAR_GPIO_INPUTS);
+	data->wired = costar_reg_read(data->registers, COSTAR_GPIO_WIRED);
+	for (uint32_t reg = COSTAR_GPIO_OUTPUTS; reg <= COSTAR_GPIO_PULL_DOWN; reg++) {
+		data->shown[reg] = costar_reg_read(data->registers, reg);
+	}
+	if (data->wired != 0) {
+		/* Until this register says something, a pin's output level alone makes
+		 * it driven, and an open-drain pin's first level would be. */
+		costar_reg_write(data->registers, COSTAR_GPIO_DRIVEN, data->shown[COSTAR_GPIO_DRIVEN]);
+	}
 	config->irq_config();
 	return 0;
 }

@@ -72,6 +72,7 @@ void add_types(PeripheralTypes& types) {
   add("stm32-crc", make_crc);
   add("stm32-sdio", make_sdio, {"card_mb", "card_access_us", "card_program_us"});
   add("stm32-eth", make_eth, {"phy", "phy_address", "link_up_ms"});
+  add("stm32-otg", make_otg, {"endpoints", "fifo_words", "guid", "high_speed", "release", "hwcfg2", "hwcfg3", "hwcfg4"});
   add("stm32-dbgmcu", make_dbgmcu, {"idcode"});
   add("stm32-device-info", make_device_info, {"flash_kb", "uid"});
   add("stm32-not-modelled", make_not_modelled);

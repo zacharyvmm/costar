@@ -23,6 +23,7 @@ std::unique_ptr<Peripheral> make_crc(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_dbgmcu(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_device_info(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sdio(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_otg(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_eth(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_not_modelled(Chip& chip, const PeripheralSpec& spec);
 

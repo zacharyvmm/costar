@@ -5,6 +5,7 @@
 #include <format>
 
 #include "costar/target/params.hpp"
+#include "costar/target/pins.hpp"
 #include "costar/target/riscv/peripherals.hpp"
 
 namespace costar::target::riscv {
@@ -128,7 +129,8 @@ class Prci final : public WordPeripheral {
 //
 //   register 0       levels driven onto the 32 pins from outside, one bit each
 //   register 1       levels of the pins configured as outputs
-//   registers 32-63  the level driven onto one pin: 0, 1, or 2 to let go of it
+//   registers 32-63  what is done to one pin from outside, a Level: 0 or 1 drives
+//                    it, 2 lets go of it, 3 pulls it low and 4 high
 //
 // A pin that nothing drives has the level of its pull-up, else 0.  A pin given
 // to another peripheral isn't an output here; that peripheral's own device
@@ -141,23 +143,25 @@ class SifiveGpio final : public WordPeripheral {
     ParamReader(spec.params, spec.name).finish();
   }
 
-  std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Registers}}; }
+  std::vector<DeviceSpec> devices() const override {
+    return {{.name = name(), .kind = DeviceKind::Registers, .pins = 32, .first_pin_register = 32}};
+  }
 
   void reset() override {
     registers_ = {};
     levels_ = outputs_ = 0;
     refresh();
   }
-  void state(StateIo& io) override { io(registers_, outside_, outside_driven_, levels_, outputs_); }
+  void state(StateIo& io) override {
+    outside_.state(io);
+    io(registers_, levels_, outputs_, shown_);
+  }
 
   void input(std::string_view, uint32_t reg, uint32_t value) override {
     if (reg == 0) {
-      outside_ = value;
-      outside_driven_ = ~0u;
+      outside_.drive_all(value, ~0u);
     } else if (reg >= 32 && reg < 64) {
-      const uint32_t pin = bit(reg - 32);
-      outside_ = value == 1 ? outside_ | pin : outside_ & ~pin;
-      outside_driven_ = value < 2 ? outside_driven_ | pin : outside_driven_ & ~pin;
+      outside_.set(reg - 32, value);
     }
     refresh();
   }
@@ -189,9 +193,9 @@ class SifiveGpio final : public WordPeripheral {
   void refresh() {
     const uint32_t driven = registers_[kOutputEnable] & ~registers_[kFunctionEnable];
     const uint32_t outputs = (registers_[kOutputValue] ^ registers_[kOutputInvert]) & driven;
-    const uint32_t undriven = (outside_ & outside_driven_) | (registers_[kPullUp] & ~outside_driven_);
     const uint32_t before = levels_ & registers_[kInputEnable];
-    levels_ = outputs | (undriven & ~driven);
+    const PinDrive drive{.driven = driven, .high = outputs, .pull_up = registers_[kPullUp] & ~driven};
+    levels_ = outside_.levels(drive);
     const uint32_t now = levels_ & registers_[kInputEnable];
     registers_[kRisePending] |= now & ~before;
     registers_[kFallPending] |= before & ~now;
@@ -200,6 +204,10 @@ class SifiveGpio final : public WordPeripheral {
     if (outputs != outputs_) {
       outputs_ = outputs;
       chip_.set_output(name(), 1, outputs);
+    }
+    if (drive != shown_) {
+      shown_ = drive;
+      chip_.drive_pins(name(), drive);
     }
     const uint32_t interrupts = (registers_[kRisePending] & registers_[kRiseEnable]) |
                                 (registers_[kFallPending] & registers_[kFallEnable]) |
@@ -212,9 +220,10 @@ class SifiveGpio final : public WordPeripheral {
 
   const std::vector<unsigned> irqs_;
   std::array<uint32_t, kRegisters> registers_{};
-  uint32_t outside_ = 0, outside_driven_ = 0;
+  PinsOutside outside_;
   uint32_t levels_ = 0;
   uint32_t outputs_ = 0;  // what register 1 last said
+  PinDrive shown_ = {};   // what drive_pins() last said
 };
 
 // ── Counters that run off a clock ─────────────────────────────────────

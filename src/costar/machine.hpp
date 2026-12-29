@@ -1,11 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -55,6 +57,18 @@ struct Outgoing {
   Time at;
   std::string device;
   Frame frame;
+  uint32_t flags = 0;  // see Arrived
+};
+
+// What a machine did to a device's pins, for the wires on them.
+struct PinChange {
+  Time at;
+  std::string device;
+  // Register `reg` of a registers device was written; nullopt: a GPIO port has
+  // this `drive` now.
+  std::optional<uint32_t> reg = {};
+  uint32_t value = 0;
+  PinDrive drive = {};
 };
 
 // Makes a machine's CPU, whose effects go to the Outside it gets.
@@ -165,16 +179,25 @@ class Machine {
   // board that has halted stays powered): power off first, or reset.
   void power_on();
   bool powered() const { return powered_; }
+  // The reset pin: while `low`, the CPU is held in reset, with a `reset` record
+  // at each end.  A board's memory keeps its contents, and an image built for
+  // the host starts again as at power-on.
+  void set_reset_pin(bool low);
 
   // ── Host side ───────────────────────────────────────────────────────
   // A frame arrives on a channel: queue it and raise the device's IRQ.
-  void deliver(std::string_view device, Frame frame);
+  // `flags`: what its line says about it (see Arrived).
+  void deliver(std::string_view device, Frame frame, uint32_t flags = 0);
   // Take the oldest frame received on a channel, as a device model does
   // (nullopt: none is waiting).
   std::optional<Frame> receive(std::string_view device);
+  // The same, with what its line says about it.
+  std::optional<Arrived> receive_flagged(std::string_view device);
   bool has_received(std::string_view device) const;
+  // For models: a record of what one saw, now.
+  void note(std::string label, uint32_t value, std::string text);
   // The device transmits a frame, as if the firmware had sent it.
-  void send(std::string_view device, Frame frame);
+  void send(std::string_view device, Frame frame, uint32_t flags = 0);
   // The world changes a register (a sensor reading, an input pin).
   void set_register(std::string_view device, uint32_t reg, uint32_t value);
   // Preload or overwrite memory contents.
@@ -207,8 +230,26 @@ class Machine {
   // Frames sent until now(), in send order.
   std::vector<Outgoing> take_outbox();
   bool has_outbox() const { return !outbox_.empty(); }
-  // When the first of the frames waiting was sent (kNever: none is).
-  Time next_send() const { return outbox_.empty() ? kNever : outbox_.front().at; }
+  // A GPIO wire is on `pins` or a register of this device: note what happens to
+  // them from now on.  `outputs`: those of a port without a model that drive
+  // their wires, unless firmware says itself which do (COSTAR_GPIO_DRIVEN).
+  void wire_pins(std::string_view device, uint32_t pins, uint32_t outputs);
+  void wire_register(std::string_view device, uint32_t reg);
+  // A channel is on a medium that talks to its controllers (COSTAR_MEDIUM_*).
+  // Returns whether its controller joins that by itself.  `shows_packets`: a USB
+  // cable's are in the trace, for whoever plays the device from outside.
+  bool put_on(std::string_view device, uint32_t medium, bool shows_packets = false);
+  // What it does to its pins now.
+  PinDrive pin_drive(std::string_view device) const;
+  // What happened to wired pins until now(), in order.
+  std::vector<PinChange> take_pin_changes();
+  bool has_pin_changes() const { return !pin_changes_.empty(); }
+  // When the first of the frames, or changes of wired pins, waiting to be passed
+  // on was sent (kNever: none is).
+  Time next_send() const {
+    return std::min(outbox_.empty() ? kNever : outbox_.front().at,
+                    pin_changes_.empty() ? kNever : pin_changes_.front().at);
+  }
 
   // ── Snapshots ───────────────────────────────────────────────────────
   // Only if its CPU can.  Restore into a machine made from the same spec.
@@ -226,8 +267,9 @@ class Machine {
   // Busy for `blocks` basic blocks at this machine's speed.
   void cpu_work(uint32_t blocks);
   int dev_irq(int dev);
-  int chan_send(int dev, std::span<const uint8_t> frame);
-  int chan_recv(int dev, std::span<uint8_t> buffer);
+  int chan_send(int dev, std::span<const uint8_t> frame, uint32_t flags = 0);
+  int chan_recv(int dev, std::span<uint8_t> buffer, uint32_t& flags);
+  uint32_t chan_medium(int dev) const;
   uint32_t reg_read(int dev, uint32_t reg);
   void reg_write(int dev, uint32_t reg, uint32_t value);
   size_t mem_size(int dev);
@@ -240,6 +282,7 @@ class Machine {
     Time at;
     int dev;
     Frame frame;
+    uint32_t flags = 0;
   };
 
   void boot();
@@ -248,7 +291,21 @@ class Machine {
   void shut_down(TraceRecord why);
   void watchdog_write(int dev, uint32_t reg, uint32_t value);
   void raise_irq_of(int dev);
+  // A frame that comes ("rx") or goes ("tx"), with what its flags say.
+  void record_frame(Time at, const char* label, int dev, const Frame& frame, uint32_t flags);
+  // Tell the CAN buses and USB cables that it is on that its controllers are as new.
+  void leave_media(bool plain);
   void record_overrun(const ThreadStack& thread);
+  // A GPIO wire may be on this register, or on the pins that it drives.
+  // Whether the register says what the device's pins do to GPIO wires, or is itself
+  // on one.
+  bool drives_pins(int dev, uint32_t reg) const;
+  bool drives_wires(int dev, uint32_t reg) const;
+  void note_register(Time at, int dev, uint32_t reg, uint32_t value);
+  void note_pins(Time at, int dev, const PinDrive& drive);
+  void add_pin_change(PinChange change);
+  PinDrive drive_by_registers(int dev) const;
+  bool pins_by_registers(int dev) const { return devices_.at(dev).pins == 0; }
   void note_failure();
   std::optional<std::span<uint8_t>> memory_range(int dev, uint32_t offset, size_t length);
   CpuMemory& cpu_memory();
@@ -257,8 +314,14 @@ class Machine {
   // What a CPU that runs ahead did, at its own time.
   struct Effects final : Outside {
     explicit Effects(Machine& machine) : machine(machine) {}
-    void send(Time at, std::string_view device, Frame frame) override;
+    void send(Time at, std::string_view device, Frame frame) override { send_flagged(at, device, std::move(frame), 0); }
+    void send_flagged(Time at, std::string_view device, Frame frame, uint32_t flags) override;
     void set_output(Time at, std::string_view device, uint32_t reg, uint32_t value) override;
+    void drive_pins(Time at, std::string_view device, const PinDrive& drive) override;
+    bool pins_wired(std::string_view device) const override {
+      return machine.wired_.contains(machine.devices_.find(device));
+    }
+    uint32_t medium_of(std::string_view device) const override { return machine.chan_medium(machine.devices_.find(device)); }
     void trace(Time at, std::string_view label, uint32_t value, std::string text) override;
     void log(Time at, std::string_view text) override;
     Machine& machine;
@@ -271,7 +334,24 @@ class Machine {
   Touched& touched_;
   Devices devices_{{}};
   std::vector<Waiting> outbox_;  // by time
-  bool powered_ = false;
+  // What a GPIO wire is on, of a device: some of its registers, or its pins.
+  struct Wired {
+    uint32_t pins = 0;
+    uint32_t outputs = 0;
+    std::set<uint32_t> registers;
+  };
+  std::map<int, Wired> wired_;           // by device handle
+  struct Medium {
+    uint32_t kind;
+    bool joins_by_itself;
+    bool shows_packets;
+  };
+  std::map<int, Medium> media_;          // by device handle
+  std::map<int, PinDrive> pin_drives_;   // each GPIO port's, as last said or written
+  std::vector<PinChange> pin_changes_;   // of wired ones, by time
+  bool powered_ = false;      // the CPU is on
+  bool has_supply_ = false;   // it may be off nonetheless: held in reset
+  bool in_reset_ = false;     // the reset pin is low
   uint64_t stall_limit_ = kDefaultStallLimit;
   Time calls_at_ = 0;  // the instant `calls_` counts at
   uint64_t calls_ = 0;

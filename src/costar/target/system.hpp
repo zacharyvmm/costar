@@ -87,10 +87,13 @@ class System final : private Chip, private ExceptionObserver {
   const std::string& failure() const { return failure_; }
 
   // The outside acts at now() (run to that time first).
-  void receive(std::string_view device, Frame frame);
+  void receive(std::string_view device, Frame frame, uint32_t flags = 0);
+  bool joins_medium(std::string_view device) const { return owner_of(device).joins_medium(); }
   void input(std::string_view device, uint32_t reg, uint32_t value);
   // Chip reset: cores and peripherals, not memory contents.
   void reset();
+  // The reset pin.  While it is low, only time passes.
+  void hold_in_reset(bool held);
 
   // Go on with translated code once there is some.  It changes nothing but the
   // speed.  nullptr: keep to the interpreter.
@@ -117,6 +120,8 @@ class System final : private Chip, private ExceptionObserver {
   Bus& bus() { return bus_; }
   const ElfImage& firmware() const { return firmware_; }
   Peripheral* find(std::string_view name) override;
+  // Cycles until the core executes something: 0 if it does now.
+  uint64_t idle_cycles() const { return held_ ? UINT64_MAX : core_->idle_cycles(); }
   // Every peripheral's devices, in board order.
   std::vector<DeviceSpec> devices() const;
 
@@ -140,8 +145,11 @@ class System final : private Chip, private ExceptionObserver {
   uint64_t serial() const override { return serial_; }
   void set_core_clock(uint64_t hz) override;
   void request_reset() override;
-  void send(std::string_view device, Frame frame) override;
+  void send(std::string_view device, Frame frame) override { send_flagged(device, std::move(frame), 0); }
+  void send_flagged(std::string_view device, Frame frame, uint32_t flags) override;
   void set_output(std::string_view device, uint32_t reg, uint32_t value) override;
+  void drive_pins(std::string_view device, const PinDrive& drive) override;
+  uint32_t medium_of(std::string_view device) const override { return outside_.medium_of(device); }
   void trace(std::string_view label, uint32_t value, std::string text) override;
   void log(std::string_view text) override;
   void stop(int status) override;
@@ -192,6 +200,7 @@ class System final : private Chip, private ExceptionObserver {
   bool sent_ = false;
   bool stands_ = false;  // at a breakpoint that a debugger wants, before its instruction
   bool reset_requested_ = false;
+  bool held_ = false;  // in reset
   std::optional<int> status_;
   Time stopped_at_ = 0;
   std::string failure_;

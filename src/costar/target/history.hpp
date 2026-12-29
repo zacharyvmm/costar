@@ -51,7 +51,7 @@ class ReversibleTarget : public DebugTarget {
   // now() is followed by another future than the one that was visited.
   virtual void forget_future() = 0;
   // Whether the core has an instruction to execute now.
-  virtual bool executes() const { return system().core().idle_cycles() == 0; }
+  virtual bool executes() const { return system().idle_cycles() == 0; }
 
  private:
   struct Snapshot {
@@ -89,7 +89,7 @@ class History final : public ReversibleTarget, public Outside {
   void start(System& system);
 
   // ── What arrives: use these instead of the System's ─────────────────
-  void receive(std::string_view device, Frame frame);
+  void receive(std::string_view device, Frame frame, uint32_t flags = 0);
   void input(std::string_view device, uint32_t reg, uint32_t value);
 
  private:
@@ -98,6 +98,7 @@ class History final : public ReversibleTarget, public Outside {
     std::string device;
     std::optional<Frame> frame;  // nullopt: a register write
     uint32_t reg = 0, value = 0;
+    uint32_t flags = 0;          // the frame's
   };
 
   std::vector<uint8_t> save() override;
@@ -106,10 +107,14 @@ class History final : public ReversibleTarget, public Outside {
   void forget_future() override;
 
   // ── Outside ─────────────────────────────────────────────────────────
-  void send(Time at, std::string_view device, Frame frame) override;
+  void send(Time at, std::string_view device, Frame frame) override { send_flagged(at, device, std::move(frame), 0); }
+  void send_flagged(Time at, std::string_view device, Frame frame, uint32_t flags) override;
   void set_output(Time at, std::string_view device, uint32_t reg, uint32_t value) override;
   void trace(Time at, std::string_view label, uint32_t value, std::string text) override;
   void log(Time at, std::string_view text) override;
+  void drive_pins(Time at, std::string_view device, const PinDrive& drive) override;
+  bool pins_wired(std::string_view device) const override { return outside_.pins_wired(device); }
+  uint32_t medium_of(std::string_view device) const override { return outside_.medium_of(device); }
   bool is_new_effect();
 
   void arrive(Arrival arrival);

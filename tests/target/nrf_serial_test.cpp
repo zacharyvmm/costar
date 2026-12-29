@@ -3,6 +3,7 @@
 
 #include "costar_i2c.h"
 #include "costar_spi.h"
+#include "costar_uart.h"
 #include "nrf_board.hpp"
 
 using namespace costar;
@@ -356,4 +357,26 @@ TEST_CASE("nrf qspi: the flash chip on it") {
   CHECK((board.read("qspi.CINSTRDAT0") & 1) == 1);
   board.run_ms(41);
   CHECK(board.read(0x1200'1000) == ~0u);
+}
+
+TEST_CASE("nrf uart: ERRORSRC says what was wrong with a byte") {
+  NrfBoard board;
+  set_up_uart(board, 4);
+  board.task("uart0.TASKS_STARTRX");
+  const auto received = [&](uint32_t flags) {
+    board.write("uart0.EVENTS_ERROR", 0);
+    board.write("uart0.ERRORSRC", 0xF);
+    board.receive("uart0", {0x41}, flags);
+    board.run_us(200);
+    CHECK(board.happened("uart0.EVENTS_ERROR") == (board.read("uart0.ERRORSRC") != 0));
+    board.read("uart0.RXD");
+    return board.read("uart0.ERRORSRC");
+  };
+  CHECK(received(0) == 0);
+  CHECK(received(COSTAR_UART_FRAMING) == 4);
+  CHECK(received(COSTAR_UART_BREAK) == 12);
+  CHECK(received(COSTAR_UART_OVERRUN) == 1);
+  CHECK(received(COSTAR_UART_PARITY) == 0);  // it isn't on
+  board.write("uart0.CONFIG", 7u << 1);
+  CHECK(received(COSTAR_UART_PARITY) == 2);
 }

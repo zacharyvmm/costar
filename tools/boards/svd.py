@@ -39,6 +39,11 @@ KNOWN = [
     (r"eth", r"MACRWUFFR", "missing in the SVDs"),
     (r"eth", r"MACA0HR|DMABMR", "typing errors: MO is bit 31, and 0x2101 would be a burst length of 33"),
     (r"gpio[ab]", r"OSPEEDR", "PA13's reset speed is missing in the SVDs"),
+    (r"usb_otg_[fh]s", r"HFIR|HFNUM|HPTXSTS|HAINT(MSK)?|HC(CHAR|SPLT|INT|INTMSK|TSIZ|DMA)\d+", "host mode has no model"),
+    (r"usb_otg_[fh]s", r"GOTGCTL|GRSTCTL|GUSBCFG|CID|DIEPTXF\d+|D[IO]EPCTL\d+|D[IO]EPINT\d+",
+     "the SVDs have an earlier core's reset values, and only the endpoints that a chip has"),
+    (r"usb_otg_[fh]s", r"GRXSTSP|GI2CCTL|GSNPSID|GHWCFG\d|GLPMCFG|GDFIFOCFG|DTHRCTL|DEACHINT(MSK)?|D[IO]EPEACHMSK1|"
+                       r"D[IO]EP(DMA|TSIZ)\d+|DTXFSTS\d+", "of the core, whether or not a chip's SVD lists them"),
     # Nordic's nRF52840
     (r".*", r"INTEN", "INTENSET and INTENCLR show it; the SVD lists it for a few parts"),
     (r"clock", r"RAM\.POWER(SET|CLR)\[\d\]", "reads as RAM.POWER does"),
@@ -51,6 +56,7 @@ KNOWN = [
     (r"serial[23]", r".*", "SPIM2 and SPIM3 share the model of those that are TWIs too"),
     (r"temp", r"[ABT]\[\d\]", "the coefficients, which the model doesn't use, differ between the chips"),
     (r"timer[012]", r".*\[[45]\]", "these have four compare registers"),
+    (r"usbd", r"0x80[04]", "without a name: drivers write them for an erratum"),
     (r"uart1", r"RXD|TXD|TASKS_SUSPEND", "UARTE1 shares the model of UARTE0, which is a UART too"),
 ]
 # The same register under another name.
@@ -60,6 +66,12 @@ SAME_NAME = [
     (r"_Output|_Input", ""),
     (r"^DBGMCU_", ""),
     (r"^([A-Z_]+)(\[\d+\])(\.\w+)$", r"\1\3\2"),  # an array of clusters: CH[3].PSELP is CH.PSELP[3]
+    (r"^(OTG_)?[FH]S_", ""),
+    (r"^(GRXSTS[RP])_(Device|Host)$", r"\1"),
+    (r"^GNPTXSTS$", "HNPTXSTS"),
+    (r"^PCGCR$", "PCGCCTL"),
+    (r"^SETUP\[\d\]$|^BMREQUESTTYPE$|^BREQUEST$|^W(VALUE|INDEX|LENGTH)[LH]$", "SETUP"),
+    (r"^EP(IN|OUT)(\.\w+)\[8\]$", r"ISO\1\2"),
     (r"^PSEL\.IO\[(\d)\]$", r"PSEL.IO\1"),
 ]
 
@@ -176,7 +188,7 @@ def check(svd, path):
                 message = f"{part}.{ours[0]} at 0x{offset:03x} is called {svds[0]} in the SVD"
             else:
                 continue
-            if not known(part, (ours or svds)[0]):
+            if not known(part, plain((ours or svds)[0])):
                 print(message)
                 problems += 1
     return 1 if problems else 0

@@ -203,7 +203,7 @@ void travel(StateIo& io, FoundVariable& v) {
   travel(io, v.types);
 }
 void travel(StateIo& io, ThreadStack& t) { io(t.name, t.declared, t.limit, t.used); }
-void travel(StateIo& io, DeviceSnapshot& d) { io(d.name, d.kind, d.irq, d.queued_frames, d.registers, d.memory); }
+void travel(StateIo& io, DeviceSnapshot& d) { io(d.name, d.kind, d.irq, d.queued_frames, d.registers, d.memory, d.pins, d.first_pin_register); }
 void travel(StateIo& io, MachineSnapshot& m) {
   io(m.id, m.name, m.firmware, m.cpu_state);
   travel(io, m.devices);

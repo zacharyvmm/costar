@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "costar/target/pins.hpp"
 #include "costar/target/stm32/model.hpp"
 
 namespace costar::target::stm32 {
@@ -25,7 +26,8 @@ class PinListener {
 //
 //   register 0       levels driven onto the 16 pins from outside, one bit each
 //   register 1       levels of the pins configured as outputs
-//   registers 16-31  the level driven onto one pin: 0, 1, or 2 to let go of it
+//   registers 16-31  what is done to one pin from outside, a Level: 0 or 1 drives
+//                    it, 2 lets go of it, 3 pulls it low and 4 high
 //
 // A pin that nothing drives has the level of its pull resistor, else of the
 // board's (`pulled_up`), else 0.  Which alternate function a pin selects isn't
@@ -38,7 +40,7 @@ class Gpio final : public Model {
  public:
   Gpio(Chip& chip, const PeripheralSpec& spec);
 
-  std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Registers}}; }
+  std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Registers, .pins = 16, .first_pin_register = 16}}; }
   void input(std::string_view device, uint32_t reg, uint32_t value) override;
 
   bool level(unsigned pin) const { return (levels_ & bit(pin)) != 0; }
@@ -73,11 +75,12 @@ class Gpio final : public Model {
   std::array<std::vector<PinListener*>, 16> listeners_;
   Exti* exti_ = nullptr;
 
-  uint32_t outside_ = 0, outside_driven_ = 0;  // by the host
+  PinsOutside outside_;
   uint32_t jumper_ = 0, jumper_driven_ = 0;    // by pins wired to these
   uint32_t levels_ = 0;
   uint32_t outputs_ = 0;  // what register 1 last said
   uint32_t own_driven_ = 0;
+  PinDrive shown_ = {};  // what drive_pins() last said
   unsigned lock_step_ = 0;
 };
 

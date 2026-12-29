@@ -1,4 +1,4 @@
-/* A button, an active-low LED and a probe pin on a costar GPIO port (ports/zephyr/module). */
+/* A button, an active-low LED, a probe pin and an open-drain line on a costar GPIO port (ports/zephyr/module). */
 / {
 	costar_gpio: costar-gpio {
 		compatible = "costar,gpio";
@@ -12,5 +12,6 @@
 		button-gpios = <&costar_gpio 0 GPIO_ACTIVE_HIGH>;
 		led-gpios = <&costar_gpio 1 GPIO_ACTIVE_LOW>;
 		probe-gpios = <&costar_gpio 2 GPIO_ACTIVE_HIGH>;
+		line-gpios = <&costar_gpio 3 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 	};
 };

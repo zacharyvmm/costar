@@ -39,11 +39,17 @@ revision = 0x3
 coded = true
 ieee802154 = true
 
-[peripheral.usbd-not-modelled]
-type = "nrf-not-modelled"
+[peripheral.usbd]
+type = "nrf-usbd"
 base = 0x40027000
 size = 0x1000
-what = "USB"
+irqs = [39]
+
+# Undocumented registers that Nordic's workarounds for USBD's errata write
+[peripheral.usbd_trim]
+type = "nrf-usbd-trim"
+base = 0x4006E000
+size = 0x1000
 
 [peripheral.uart1]
 type = "nrf-uart"

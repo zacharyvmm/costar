@@ -52,6 +52,8 @@ void add_types(PeripheralTypes& types) {
   types["nrf-temp"] = checked(make_temp);
   types["nrf-timer"] = checked(make_timer);
   types["nrf-uart"] = checked(make_uart);
+  types["nrf-usbd"] = checked(make_usbd);
+  types["nrf-usbd-trim"] = make_usbd_trim;
   types["nrf-wdt"] = checked(make_wdt);
 }
 

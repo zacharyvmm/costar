@@ -160,6 +160,8 @@ class Device:
     queued_frames: int = 0
     registers: dict = field(default_factory=dict)  # register -> value
     memory: bytes = b""
+    pins: int = 0  # a chip's GPIO port: how many it has
+    first_pin_register: int = 0  # ... and the register that drives pin 0 from outside
 
 
 @dataclass(frozen=True)
@@ -206,7 +208,8 @@ class Snapshot:
         machines = {}
         for m in snapshot.machines:
             devices = {d.name: Device(d.name, kinds[d.kind], None if d.irq < 0 else d.irq, d.queued_frames,
-                                      dict(d.registers), bytes(d.memory)) for d in m.devices}
+                                      dict(d.registers), bytes(d.memory), d.pins, d.first_pin_register)
+                       for d in m.devices}
             threads = [Thread(t.name, t.declared_bytes, t.limit_bytes, t.used_bytes) for t in m.threads]
             machines[m.name] = Machine(m.id, m.name, m.cpu_state, devices, threads, m.failure, m.firmware)
         return Snapshot(snapshot.now_ns, machines)
@@ -664,6 +667,12 @@ class Session:
         from costar.buses import CanChannel
         return self._reader(("can", endpoint), lambda: CanChannel(self, endpoint))
 
+    def usb(self, host: str) -> "UsbHost":
+        """costar's host at the other end of a USB cable: the name of the scenario's
+        [[usb]] (see costar.usb.UsbHost)."""
+        from costar.usb import UsbHost
+        return self._reader(("usb", host), lambda: UsbHost(self, host))
+
     def i2c(self, controller: str) -> "I2cMonitor":
         """The transactions of an I2C controller, the channel "machine.device" (see
         costar.buses.I2cMonitor)."""
@@ -693,17 +702,18 @@ class Session:
     # Each takes effect at virtual time ``at``, or now if that is earlier
     # (the default), and is recorded: seek() and clone() replay it exactly.
 
-    def deliver(self, endpoint: str, data: Data, *, at: int = 0) -> Status:
+    def deliver(self, endpoint: str, data: Data, *, at: int = 0, line: Union[str, Iterable[str]] = ()) -> Status:
         """A frame arrives at the channel "machine.device", as if the host
-        typed ``data`` into a UART."""
-        return self._input(endpoint, at, deliver=_bytes(data))
+        typed ``data`` into a UART.  ``line`` is what is wrong with a UART's bytes:
+        any of "noise", "framing", "parity", "break" and "overrun"."""
+        return self._input(endpoint, at, deliver=_bytes(data), flags=_line_flags(line))
 
     write = deliver
 
-    def send(self, endpoint: str, data: Data, *, at: int = 0) -> Status:
+    def send(self, endpoint: str, data: Data, *, at: int = 0, line: Union[str, Iterable[str]] = ()) -> Status:
         """The channel "machine.device" transmits a frame onto its wires
-        (from a passive machine standing for a host, say)."""
-        return self._input(endpoint, at, send=_bytes(data))
+        (from a passive machine standing for a host, say).  ``line``: as deliver()'s."""
+        return self._input(endpoint, at, send=_bytes(data), flags=_line_flags(line))
 
     def set_register(self, target: str, reg: int, value: int, *, at: int = 0) -> Status:
         return self._input(target, at, set_register=pb.RegisterWrite(reg=reg, value=value & 0xFFFF_FFFF))
@@ -977,6 +987,19 @@ class Session:
 
     def _input(self, target: str, at: int, **action) -> Status:
         return Status._of(_call(self._stub.Input, pb.InputRequest(session=self.id, target=target, at_ns=at, **action)))
+
+
+# include/costar_uart.h
+_LINE_ERRORS = {"parity": 0x01, "framing": 0x02, "noise": 0x04, "overrun": 0x08, "break": 0x10}
+
+
+def _line_flags(errors: Union[str, Iterable[str]]) -> int:
+    flags = 0
+    for error in [errors] if isinstance(errors, str) else errors:
+        if error not in _LINE_ERRORS:
+            raise ValueError(f"line must be of {', '.join(_LINE_ERRORS)}, not {error!r}")
+        flags |= _LINE_ERRORS[error]
+    return flags
 
 
 def _shortened(record: Record) -> str:

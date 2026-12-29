@@ -122,6 +122,17 @@ int costar_chan_send(int dev, const void *frame, size_t length);
 /* Take the oldest received frame.  Copies at most `capacity` bytes and
  * returns the frame's length, or -1 if no frame is waiting. */
 int costar_chan_recv(int dev, void *frame, size_t capacity);
+/* The same, with what the device's line or bus has to say besides the frame:
+ * a UART's break or framing error (costar_uart.h).  0: nothing.
+ * costar_chan_recv() ignores it. */
+int costar_chan_send_flagged(int dev, const void *frame, size_t length, uint32_t flags);
+int costar_chan_recv_flagged(int dev, void *frame, size_t capacity, uint32_t *flags);
+/* What the channel is on: nothing that a driver has to know of, a CAN bus that
+ * arbitrates and acknowledges (costar_can.h), or a USB cable. */
+#define COSTAR_MEDIUM_NONE 0u
+#define COSTAR_MEDIUM_CAN  1u
+#define COSTAR_MEDIUM_USB  2u
+uint32_t costar_chan_medium(int dev);
 
 uint32_t costar_reg_read(int dev, uint32_t reg);
 void costar_reg_write(int dev, uint32_t reg, uint32_t value);

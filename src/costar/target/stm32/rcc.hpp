@@ -51,6 +51,7 @@ class Rcc final : public Model {
   enum class ResetCause { Software, Pin, IndependentWatchdog, WindowWatchdog, LowPower };
   // Reset the chip, for the reason that RCC_CSR then gives.
   void reset_chip(ResetCause cause);
+  void reset_pin_low() override;
 
   // Whether any part drives this interrupt line of the core.
   bool any_drives(unsigned line) const;

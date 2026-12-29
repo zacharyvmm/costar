@@ -3,6 +3,7 @@
 
 #include "costar_i2c.h"
 #include "costar_spi.h"
+#include "costar_uart.h"
 #include "stm32_board.hpp"
 
 using namespace costar;
@@ -459,4 +460,56 @@ TEST_CASE("stm32 can: loopback and silent modes keep to themselves") {
   CHECK(board.read("can1.RDL0R") == 0x5A);
   board.receive("can1", {0, 0, 0, 1, 0});
   CHECK((board.read("can1.RF0R") & 3) == 1);
+}
+
+TEST_CASE("stm32 usart: what is wrong with a byte is in SR beside it") {
+  TestBoard board;
+  board.clock({"usart2"});
+  board.write("usart2.BRR", 0x8B);
+  board.write("usart2.CR3", 1);  // EIE
+  board.write("usart2.CR1", 1u << 13 | 1u << 2);
+  const auto received = [&](uint32_t flags) {
+    board.receive("usart2", {0x41}, flags);
+    const uint32_t status = board.read("usart2.SR") & 0x2F;  // but for IDLE
+    board.read("usart2.DR");
+    board.run_us(200);
+    return status;
+  };
+  CHECK(received(0) == 0x20);
+  CHECK(received(COSTAR_UART_FRAMING) == 0x22);
+  CHECK(received(COSTAR_UART_NOISE) == 0x24);
+  CHECK(received(COSTAR_UART_PARITY) == 0x20);  // it has no parity to check
+  CHECK(received(COSTAR_UART_BREAK) == 0x22);
+  CHECK(received(COSTAR_UART_OVERRUN) == 0x08);
+  board.write("usart2.CR1", 1u << 13 | 1u << 10 | 1u << 12 | 1u << 8 | 1u << 2);  // 8E1, PEIE
+  board.receive("usart2", {0x41}, COSTAR_UART_PARITY);
+  CHECK((board.read("usart2.SR") & 0x2F) == 0x21);
+  CHECK(board.irq(38));
+}
+
+TEST_CASE("stm32 usart: breaks, and LIN mode's detection of them") {
+  TestBoard board;
+  board.clock({"usart2"});
+  board.write("usart2.BRR", 16'000'000 / 19'200);
+  board.write("usart2.CR1", 1u << 13 | 1u << 3 | 1u << 2);
+  const auto send_break = [&] {
+    board.set("usart2.CR1", 1);
+    const Time took = board.wait("usart2.CR1", 1, 0);
+    return static_cast<double>(took) / 1e9 * 19'200;
+  };
+  CHECK(send_break() == doctest::Approx(11).epsilon(0.01));  // a frame of zeros, and a bit
+  board.write("usart2.CR2", 1u << 14 | 1u << 6);             // LINEN, LBDIE
+  CHECK(send_break() == doctest::Approx(14).epsilon(0.01));
+  CHECK(board.sent("usart2").back().frame == Frame{0});
+
+  board.receive("usart2", {0}, COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(10));
+  CHECK((board.read("usart2.SR") & 0x100) != 0);
+  CHECK(board.irq(38));
+  board.write("usart2.SR", ~0x100u);
+  CHECK((board.read("usart2.SR") & 0x100) == 0);
+  board.read("usart2.DR");
+  board.set("usart2.CR2", 1u << 5);  // LBDL: 11 bits
+  board.run_ms(1);
+  board.receive("usart2", {0}, COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(10));
+  CHECK((board.read("usart2.SR") & 0x100) == 0);
 }

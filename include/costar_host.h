@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 /* Bump whenever the table below changes, so stale images are rejected. */
-#define COSTAR_HOST_VERSION 7
+#define COSTAR_HOST_VERSION 8
 
 struct costar_host {
     uint32_t version;
@@ -38,8 +38,9 @@ struct costar_host {
     void (*thread_describe)(void *machine, costar_thread thread, const char *name, size_t stack_size);
     int (*dev)(void *machine, const char *name);
     int (*dev_irq)(void *machine, int dev);
-    int (*chan_send)(void *machine, int dev, const void *frame, size_t length);
-    int (*chan_recv)(void *machine, int dev, void *frame, size_t capacity);
+    int (*chan_send)(void *machine, int dev, const void *frame, size_t length, uint32_t flags);
+    int (*chan_recv)(void *machine, int dev, void *frame, size_t capacity, uint32_t *flags);
+    uint32_t (*chan_medium)(void *machine, int dev);
     uint32_t (*reg_read)(void *machine, int dev, uint32_t reg);
     void (*reg_write)(void *machine, int dev, uint32_t reg, uint32_t value);
     size_t (*mem_size)(void *machine, int dev);

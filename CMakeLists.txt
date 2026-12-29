@@ -39,6 +39,7 @@ FetchContent_MakeAvailable(tomlplusplus)
 
 add_library(costar
   src/costar/abi.cpp
+  src/costar/can_bus.cpp
   src/costar/cli.cpp
   src/costar/cli_firmware.cpp
   src/costar/cli_report.cpp
@@ -53,6 +54,8 @@ add_library(costar
   src/costar/host.cpp
   src/costar/image.cpp
   src/costar/image_symbols.cpp
+  src/costar/gpio_wires.cpp
+  src/costar/lin.cpp
   src/costar/lookahead.cpp
   src/costar/machine.cpp
   src/costar/models.cpp
@@ -118,6 +121,7 @@ add_library(costar
   src/costar/target/nrf/timer.cpp
   src/costar/target/nrf/types.cpp
   src/costar/target/nrf/uart.cpp
+  src/costar/target/nrf/usbd.cpp
   src/costar/target/stm32/adc.cpp
   src/costar/target/stm32/can.cpp
   src/costar/target/stm32/dac.cpp
@@ -138,6 +142,7 @@ add_library(costar
   src/costar/target/stm32/spi.cpp
   src/costar/target/stm32/tim.cpp
   src/costar/target/stm32/types.cpp
+  src/costar/target/stm32/otg.cpp
   src/costar/target/stm32/usart.cpp
   src/costar/target/stm32/watchdog.cpp
   src/costar/target/calls.cpp
@@ -159,6 +164,7 @@ add_library(costar
   src/costar/target/translate/tier.cpp
   src/costar/target/translate/translation.cpp
   src/costar/trace.cpp
+  src/costar/usb_host.cpp
   src/costar/wires.cpp
   src/costar/world.cpp
   src/costar/world_debug.cpp)
@@ -342,6 +348,7 @@ if(COSTAR_INSTALL)
     install(FILES src/costar/qemu/plugin/costar_qemu_clock.c DESTINATION ${data_dir}/src/costar/qemu/plugin)
   endif()
   install(FILES include/costar.h include/costar_host.h include/costar_i2c.h include/costar_spi.h
+                include/costar_can.h include/costar_uart.h include/costar_gpio.h
                 DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
   install(DIRECTORY src/costar DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp"
           PATTERN "cli_*.hpp" EXCLUDE)  # the costar command's internals

@@ -180,6 +180,12 @@ void Clock::reset_by(Cause cause) {
   chip_.request_reset();
 }
 
+// It clears what other resets retain, but not the reasons.
+void Clock::reset_pin_low() {
+  cause_ = static_cast<uint32_t>(Cause::Pin);
+  reg_(GPREGRET) = reg_(GPREGRET2) = 0;
+}
+
 void Clock::pin_detected() {
   if (system_off_) reset_by(Cause::SystemOff);
 }
@@ -201,6 +207,12 @@ void Clock::on_reset() {
   lfclk_ = {};
   lfclk_source_ = 0;
   system_off_ = false;
+  // The regulator finds the cable's voltage anew: firmware that starts with a
+  // reset, as Nordic's does to set the reset pin up, still gets told of it.
+  if (vbus_) {
+    event(USBDETECTED);
+    event(USBPWRRDY);
+  }
 }
 
 void Clock::on_state(StateIo& io) {

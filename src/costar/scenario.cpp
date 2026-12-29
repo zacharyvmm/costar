@@ -12,15 +12,18 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 #include <toml++/toml.hpp>
 
 #include "costar.h"
+#include "costar_uart.h"
 #include "costar/csv.hpp"
 #include "costar/qemu/guest_cpu.hpp"
 #include "costar/part_file.hpp"
 #include "costar/part_model.hpp"
 #include "costar/target/board_file.hpp"
+#include "costar/usb_packets.hpp"
 #include "costar/world.hpp"
 
 namespace costar {
@@ -90,7 +93,8 @@ class Parser {
  private:
   Scenario parse(const toml::table& root) {
     const std::string top = "the scenario";
-    allow_keys(root, top, {"name", "duration_ms", "duration_us", "duration_ns", "machine", "wire", "radio", "model", "input", "hook", "profile",
+    allow_keys(root, top, {"name", "duration_ms", "duration_us", "duration_ns", "machine", "wire", "radio", "lin", "usb", "gpio", "can", "model", "input",
+                           "hook", "profile",
                            "plant", "bridge", "expect", "stall_limit", "stack_check", "sweep", "max_runs", "quantum_ms",
                            "quantum_us", "quantum_ns"});
     scenario_.name = optional_string(root, "name", top).value_or(source_.stem().string());
@@ -104,8 +108,12 @@ class Parser {
     if (const toml::node* check = root.get("stack_check")) scenario_.stack_check = stack_check(*check, {}, top);
     for_each_table(root, "machine", [&](const toml::table& t) { scenario_.machines.push_back(machine(t)); });
     for_each_table(root, "wire", [&](const toml::table& t) { scenario_.wires.push_back(wire(t)); });
+    for_each_table(root, "lin", [&](const toml::table& t) { scenario_.lins.push_back(lin(t)); });
+    for_each_table(root, "usb", [&](const toml::table& t) { scenario_.usb_hosts.push_back(usb(t)); });
     size_t radios = 0;
     for_each_table(root, "radio", [&](const toml::table& t) { scenario_.wires.push_back(radio(t, ++radios)); });
+    for_each_table(root, "gpio", [&](const toml::table& t) { scenario_.gpio_wires.push_back(gpio_wire(t)); });
+    for_each_table(root, "can", [&](const toml::table& t) { scenario_.can_wires.push_back(can_wire(t)); });
     for_each_table(root, "model", [&](const toml::table& t) { scenario_.models.push_back(model(t)); });
     size_t inputs = 0;
     for_each_table(root, "input", [&](const toml::table& t) {
@@ -707,7 +715,7 @@ class Parser {
   Wire wire(const toml::table& t) const {
     const std::string what = "wire " + std::to_string(scenario_.wires.size() + 1);
     allow_keys(t, what, {"endpoints", "latency_ms", "latency_us", "latency_ns", "bits_per_second", "bits_per_byte",
-                         "byte_stream", "shared_medium", "protocol", "faults"});
+                         "byte_stream", "shared_medium", "protocol", "faults", "seed"});
     Wire w{.endpoints = channels(t, what)};
     w.latency = time(t, "latency", what).value_or(0);
     w.bits_per_second = static_cast<uint64_t>(
@@ -723,7 +731,23 @@ class Parser {
       w.protocol = *protocol;
     }
     w.faults = faults(t, what);
+    w.seed = seed(t, what);
+    for (const WireFault& fault : w.faults) {
+      if (fault.kind == WireFault::Kind::Line && !w.byte_stream) {
+        fail(what + ", fault: noise, framing, parity, break and overrun are a UART's: the wire needs byte_stream = true");
+      }
+    }
     return w;
+  }
+
+  uint64_t seed(const toml::table& t, const std::string& what) const {
+    return static_cast<uint64_t>(optional_integer(t, "seed", what, 0, std::numeric_limits<int64_t>::max()).value_or(0));
+  }
+
+  std::optional<double> probability(const toml::table& t, std::string_view key, const std::string& what) const {
+    const std::optional<double> value = optional_number(t, key, what);
+    if (value && !(*value >= 0 && *value <= 1)) fail(what + ": " + std::string(key) + " must be a probability, from 0 to 1");
+    return value;
   }
 
   // The air between radios: a wire of its own kind.
@@ -732,7 +756,7 @@ class Parser {
     allow_keys(t, what, {"endpoints", "latency_us", "latency_ns", "seed", "path_loss_db", "loss", "corrupt", "links", "faults"});
     Wire w{.endpoints = channels(t, what)};
     RadioMedium medium{.everywhere = radio_link(t, what, {})};
-    medium.seed = static_cast<uint64_t>(optional_integer(t, "seed", what, 0, std::numeric_limits<int64_t>::max()).value_or(0));
+    medium.seed = seed(t, what);
     // A receiver has to know of a transmission before its address has passed,
     // which can take 24 us and is reported 5 us later.
     constexpr Time kLongest = microseconds(24);
@@ -754,7 +778,10 @@ class Parser {
     }
     w.faults = faults(t, what);
     for (const WireFault& fault : w.faults) {
-      if (fault.kind == WireFault::Kind::Delay) fail(what + ", fault: nothing delays a radio wave: use drop or corrupt");
+      if (fault.kind != WireFault::Kind::Drop && fault.kind != WireFault::Kind::Corrupt) {
+        fail(what + ", fault: " + (fault.kind == WireFault::Kind::Delay ? "nothing delays a radio wave" : "a radio packet is lost or spoilt") +
+             ": use drop or corrupt");
+      }
     }
     medium.sent.resize(w.endpoints.size());
     w.radio = std::move(medium);
@@ -788,15 +815,24 @@ class Parser {
     if (names == nullptr || !names->is_array() || names->as_array()->size() < 2) {
       fail(what + ": endpoints must list at least two \"machine.device\" channels");
     }
+    return endpoint_list(*names, "endpoints", what);
+  }
+
+  std::vector<Endpoint> endpoint_list(const toml::node& names, const std::string& list, const std::string& what) const {
     std::vector<Endpoint> endpoints;
-    for (const toml::node& node : *names->as_array()) {
-      if (!node.is_string()) fail(what + ": endpoints are \"machine.device\" strings");
-      endpoints.push_back(endpoint(*node.value<std::string>(), DeviceKind::Channel, what));
+    if (!names.is_array()) fail(what + ": " + list + " must be an array of \"machine.device\" strings");
+    for (const toml::node& node : *names.as_array()) {
+      if (!node.is_string()) fail(what + ": " + list + " are \"machine.device\" strings");
+      const std::string name = *node.value<std::string>();
+      const Endpoint next = endpoint(name, DeviceKind::Channel, what);
+      if (std::ranges::find(endpoints, next) != endpoints.end()) fail(what + ": " + list + " list " + name + " twice");
+      endpoints.push_back(next);
     }
     return endpoints;
   }
 
-  std::vector<WireFault> faults(const toml::table& t, const std::string& what) const {
+  // `with_nodes`: each may say which nodes of a CAN bus it is for.
+  std::vector<WireFault> faults(const toml::table& t, const std::string& what, bool with_nodes = false) const {
     const toml::node* list = t.get("faults");
     if (list == nullptr) return {};
     if (!list->is_array()) fail(what + ": faults must be an array of tables");
@@ -806,12 +842,19 @@ class Parser {
       const toml::table& f = *node.as_table();
       const std::string fault = what + ", fault";
       allow_keys(f, fault, {"kind", "from_ms", "from_us", "from_ns", "until_ms", "until_us", "until_ns", "delay_ms",
-                            "delay_us", "delay_ns", "match", "match_hex"});
+                            "delay_us", "delay_ns", "match", "match_hex", "probability", "bits", "bit_rate", "nodes"});
+      if (f.contains("nodes") && !with_nodes) fail(fault + ": only a CAN bus's faults have nodes");
       const std::string kind = required_string(f, "kind", fault);
       WireFault parsed{.kind = WireFault::Kind::Drop,
                        .from = time(f, "from", fault).value_or(0),
                        .until = time(f, "until", fault).value_or(kNever),
-                       .match = bytes(f, "match", fault).value_or(Frame{})};
+                       .match = bytes(f, "match", fault).value_or(Frame{}),
+                       .probability = probability(f, "probability", fault)};
+      static const std::map<std::string, uint32_t> kLine{{"noise", COSTAR_UART_NOISE},
+                                                         {"framing", COSTAR_UART_FRAMING},
+                                                         {"parity", COSTAR_UART_PARITY},
+                                                         {"break", COSTAR_UART_BREAK},
+                                                         {"overrun", COSTAR_UART_OVERRUN}};
       const std::optional<Time> delay = time(f, "delay", fault);
       if (kind == "corrupt") {
         parsed.kind = WireFault::Kind::Corrupt;
@@ -819,9 +862,22 @@ class Parser {
         if (!delay) fail(fault + ": a delay fault needs a delay");
         parsed.kind = WireFault::Kind::Delay;
         parsed.delay = *delay;
+      } else if (kind == "duplicate") {
+        parsed.kind = WireFault::Kind::Duplicate;
+      } else if (kind == "flip") {
+        parsed.kind = WireFault::Kind::Flip;
+        parsed.bit_rate = probability(f, "bit_rate", fault).value_or(0);
+        if (f.contains("bit_rate") && f.contains("bits")) fail(fault + ": give only one of bits and bit_rate");
+        if (!f.contains("bit_rate")) {
+          parsed.bits = static_cast<uint32_t>(optional_integer(f, "bits", fault, 1, 1'000'000).value_or(1));
+        }
+      } else if (const auto line = kLine.find(kind); line != kLine.end()) {
+        parsed.kind = WireFault::Kind::Line;
+        parsed.line = line->second;
       } else if (kind != "drop") {
-        fail(fault + ": kind must be drop, corrupt or delay");
+        fail(fault + ": kind must be drop, corrupt, flip, duplicate, delay, or on a UART noise, framing, parity, break or overrun");
       }
+      if (kind != "flip" && (f.contains("bits") || f.contains("bit_rate"))) fail(fault + ": only flip faults have bits");
       if (delay && kind != "delay") fail(fault + ": only delay faults have a delay");
       parsed_faults.push_back(std::move(parsed));
     }
@@ -972,25 +1028,244 @@ class Parser {
       const auto [device, reg] = register_place(to, what + ": pin " + pin);
       return {pin, device, reg, 1};
     }
-    const size_t split = to.rfind('.');
+    const auto [device, number] = pin_place(to, what + ": pin " + pin);
+    const DeviceSpec& port = device_of(device);
+    if (port.pins == 0) return {pin, device, 0, 1u << number};
+    return {pin, device, port.first_pin_register + number, 1};
+  }
+
+  // "machine.gpio.9": pin 9 of a GPIO device.
+  std::pair<Endpoint, uint32_t> pin_place(const std::string& text, const std::string& what) const {
+    const size_t split = text.rfind('.');
     uint32_t number = 0;
-    const char* end = to.data() + to.size();
-    const char* start = split == std::string::npos ? end : to.data() + split + 1;
+    const char* end = text.data() + text.size();
+    const char* start = split == std::string::npos ? end : text.data() + split + 1;
     const auto [stop, error] = std::from_chars(start, end, number);
     if (error != std::errc() || stop != end) {
-      fail(what + ": pin " + pin + " goes to '" + to + "', which should be machine.gpio.pin or machine.device[register]");
+      fail(what + ": '" + text + "' should be machine.gpio.pin or machine.device[register]");
     }
-    const Endpoint device = endpoint(to.substr(0, split), DeviceKind::Registers, what);
-    if (!scenario_.machines[device.machine].target) {
-      if (number > 31) fail(what + ": pin " + pin + ": a GPIO device has pins 0 to 31");
-      return {pin, device, 0, 1u << number};
+    const Endpoint device = endpoint(text.substr(0, split), DeviceKind::Registers, what);
+    const DeviceSpec& port = device_of(device);
+    if (scenario_.machines[device.machine].target && port.pins == 0) {
+      fail(what + ": " + text.substr(0, split) + " is not a GPIO port");
     }
-    // A board's pins each have a register that drives them: STM32 ports have 16
-    // pins, from register 16, and SiFive's have 32, from 32.
-    const bool stm32 = device.device.size() == 5 && device.device.starts_with("gpio") && std::isalpha(static_cast<unsigned char>(device.device[4]));
-    const uint32_t pins = stm32 ? 16 : 32;
-    if (number >= pins) fail(what + ": pin " + pin + ": " + device.device + " has pins 0 to " + std::to_string(pins - 1));
-    return {pin, device, pins + number, 1};
+    const uint32_t pins = port.pins == 0 ? 32 : port.pins;
+    if (number >= pins) fail(what + ": " + device.device + " has pins 0 to " + std::to_string(pins - 1));
+    return {device, number};
+  }
+
+  // [[lin]]: a LIN bus, with a machine for costar's node on it.
+  LinSpec lin(const toml::table& t) {
+    LinSpec spec{.machine = static_cast<uint32_t>(scenario_.machines.size())};
+    const std::string name = required_string(t, "name", "lin " + std::to_string(scenario_.lins.size() + 1));
+    const std::string what = "lin " + name;
+    allow_keys(t, what, {"name", "endpoints", "bits_per_second", "checksum", "frames", "faults", "seed"});
+    if (std::ranges::find(scenario_.machines, name, &MachineSpec::name) != scenario_.machines.end()) {
+      fail(what + ": a machine has this name");
+    }
+    const toml::node* endpoints = t.get("endpoints");
+    if (endpoints == nullptr) fail(what + ": endpoints must list the UARTs on the bus");
+    Wire wire{.endpoints = endpoint_list(*endpoints, "endpoints", what)};
+    wire.endpoints.push_back({spec.machine, "bus"});
+    spec.bits_per_second = static_cast<uint64_t>(optional_integer(t, "bits_per_second", what, 1'000, 1'000'000).value_or(19'200));
+    wire.bits_per_second = spec.bits_per_second;
+    wire.bits_per_byte = 10;
+    wire.byte_stream = wire.shared_medium = wire.echo = true;
+    wire.protocol = "uart";
+    wire.faults = faults(t, what);
+    wire.seed = seed(t, what);
+    spec.classic = classic_checksum(t, what).value_or(false);
+    for_each_table(t, "frames", [&](const toml::table& f) { spec.frames.push_back(lin_frame(f, what + ", frame")); });
+    scenario_.machines.push_back({.name = name, .devices = lin_devices()});
+    scenario_.wires.push_back(std::move(wire));
+    return spec;
+  }
+
+  // [[usb]]: a cable from a device controller to costar's host, a machine.
+  UsbHostSpec usb(const toml::table& t) {
+    UsbHostSpec spec{.machine = static_cast<uint32_t>(scenario_.machines.size())};
+    const std::string name = required_string(t, "name", "usb " + std::to_string(scenario_.usb_hosts.size() + 1));
+    const std::string what = "usb " + name;
+    allow_keys(t, what, {"name", "device", "attached", "faults", "seed"});
+    if (std::ranges::find(scenario_.machines, name, &MachineSpec::name) != scenario_.machines.end()) {
+      fail(what + ": a machine has this name");
+    }
+    const Endpoint device = endpoint(required_string(t, "device", what), DeviceKind::Channel, what + ": device");
+    const auto has_it = [&](const Wire& wire) { return wire.attaches(device); };
+    if (std::ranges::any_of(scenario_.wires, has_it)) {
+      fail(what + ": " + scenario_.machines[device.machine].name + "." + device.device + " is on another wire");
+    }
+    if (t.contains("attached")) spec.attached = optional_bool(t, "attached", what);
+    // A device answers 2 to 6.5 bit times after a packet, and models take none.
+    constexpr Time kTurnaround = 400, kCable = 26;
+    Wire wire{.endpoints = {device, {spec.machine, "usb"}},
+              .latency = kTurnaround + kCable,
+              .bits_per_second = usb::kBitsPerSecond,
+              .protocol = "usb",
+              .usb = true};
+    // Sync, check bits and end of a packet, which frames do not have.
+    constexpr Time kFraming = 2'474;
+    wire.latency += kFraming;
+    wire.faults = faults(t, what);
+    wire.seed = seed(t, what);
+    for (WireFault& fault : wire.faults) {
+      if (fault.kind != WireFault::Kind::Drop && fault.kind != WireFault::Kind::Corrupt) {
+        fail(what + ", fault: a USB packet is lost or spoilt: use drop or corrupt");
+      }
+      // Whoever gets a packet with wrong check bits says nothing.
+      fault.kind = WireFault::Kind::Drop;
+    }
+    scenario_.machines.push_back({.name = name, .devices = usb_host_devices()});
+    scenario_.wires.push_back(std::move(wire));
+    return spec;
+  }
+
+  std::optional<bool> classic_checksum(const toml::table& t, const std::string& what) const {
+    const auto checksum = optional_string(t, "checksum", what);
+    if (!checksum) return std::nullopt;
+    if (*checksum != "classic" && *checksum != "enhanced") fail(what + ": checksum must be classic or enhanced");
+    return *checksum == "classic";
+  }
+
+  LinFrame lin_frame(const toml::table& t, const std::string& what) const {
+    allow_keys(t, what, {"id", "length", "checksum", "response", "response_hex", "every_ms", "every_us", "every_ns", "from_ms",
+                         "from_us", "from_ns"});
+    const auto id = optional_integer(t, "id", what, 0, 0x3F);
+    if (!id) fail(what + " needs an id");
+    LinFrame frame{.id = static_cast<uint8_t>(*id), .classic = classic_checksum(t, what), .response = bytes(t, "response", what)};
+    if (const auto length = optional_integer(t, "length", what, 1, 8)) frame.length = static_cast<uint8_t>(*length);
+    if (frame.response && (frame.response->empty() || frame.response->size() > 8)) fail(what + ": a response has 1 to 8 bytes");
+    if (frame.response && frame.length) fail(what + ": a response has its own length");
+    frame.period = time(t, "every", what);
+    if (frame.period == Time{0}) fail(what + ": every must be positive");
+    const std::optional<Time> first = time(t, "from", what);
+    if (first && !frame.period) fail(what + ": from goes with every");
+    frame.first = first.value_or(0);
+    return frame;
+  }
+
+  // [[can]]: a bus that arbitrates, acknowledges and counts errors.
+  CanWire can_wire(const toml::table& t) const {
+    std::string what = "can " + std::to_string(scenario_.can_wires.size() + 1);
+    allow_keys(t, what, {"name", "endpoints", "bits_per_second", "data_bits_per_second", "seed", "faults"});
+    CanWire wire;
+    wire.name = optional_string(t, "name", what).value_or("");
+    if (!wire.name.empty()) what += " (" + wire.name + ")";
+    wire.endpoints = channels(t, what);
+    for (const Endpoint& endpoint : wire.endpoints) {
+      const auto has_it = [&](const auto& other) { return std::ranges::find(other.endpoints, endpoint) != other.endpoints.end(); };
+      if (std::ranges::any_of(scenario_.can_wires, has_it) || std::ranges::any_of(scenario_.wires, has_it)) {
+        fail(what + ": " + scenario_.machines[endpoint.machine].name + "." + endpoint.device + " is on another bus or wire");
+      }
+    }
+    constexpr int64_t kFastest = 10'000'000;
+    const auto rate = optional_integer(t, "bits_per_second", what, 1'000, kFastest);
+    if (!rate) fail(what + " needs bits_per_second");
+    wire.bits_per_second = static_cast<uint64_t>(*rate);
+    wire.data_bits_per_second =
+        static_cast<uint64_t>(optional_integer(t, "data_bits_per_second", what, *rate, kFastest).value_or(0));
+    wire.seed = seed(t, what);
+    const std::vector<WireFault> all = faults(t, what, /*with_nodes=*/true);
+    for (size_t f = 0; f < all.size(); ++f) {
+      const std::string which = what + ", fault " + std::to_string(f + 1);
+      if (all[f].kind == WireFault::Kind::Line || all[f].kind == WireFault::Kind::Delay) {
+        fail(which + ": on a CAN bus it is drop, corrupt, flip or duplicate");
+      }
+      CanFault fault{.fault = all[f]};
+      const toml::table& table = *(*t.get("faults")->as_array())[f].as_table();
+      if (table.contains("nodes")) {
+        if (all[f].kind == WireFault::Kind::Duplicate) fail(which + ": duplicate happens to the whole bus");
+        for (const Endpoint& node : endpoint_list(*table.get("nodes"), "nodes", which)) {
+          const auto found = std::ranges::find(wire.endpoints, node);
+          if (found == wire.endpoints.end()) fail(which + ": nodes must be among the bus's endpoints");
+          fault.nodes.push_back(static_cast<uint32_t>(found - wire.endpoints.begin()));
+        }
+      }
+      wire.faults.push_back(std::move(fault));
+    }
+    return wire;
+  }
+
+  // [[gpio]]: a wire between pins.
+  GpioWire gpio_wire(const toml::table& t) const {
+    std::string what = "gpio " + std::to_string(scenario_.gpio_wires.size() + 1);
+    allow_keys(t, what, {"name", "pins", "from", "to", "resets", "invert", "pull", "delay_ms", "delay_us", "delay_ns", "bounce"});
+    GpioWire wire{.name = optional_string(t, "name", what).value_or(""), .pins = {}};
+    if (!wire.name.empty()) what += " ('" + wire.name + "')";
+    const bool both_ways = t.contains("pins");
+    if (both_ways == t.contains("from")) fail(what + " needs one of pins and from");
+    if (both_ways && t.contains("to")) fail(what + ": to goes with from");
+    const auto add = [&](std::string_view key, bool drives, bool listens) {
+      const toml::node* node = t.get(key);
+      if (node == nullptr) return;
+      const auto each = [&](const toml::node& pin) {
+        wire.pins.push_back(wired_pin(pin, drives, listens, what + ": " + std::string(key)));
+      };
+      if (!node->is_array()) return each(*node);
+      for (const toml::node& pin : *node->as_array()) each(pin);
+    };
+    if (both_ways) {
+      add("pins", true, true);
+    } else {
+      add("from", true, false);
+      add("to", false, true);
+    }
+    for (const std::string& machine : strings(t, "resets", what)) {
+      wire.pins.push_back({.kind = WiredPin::Kind::Reset, .device = {machine_id(machine, what + ": resets"), ""}, .listens = true});
+    }
+    if (wire.pins.size() < 2 && !both_ways) fail(what + " has nothing at its other end: give to or resets");
+    for (size_t i = 0; i < wire.pins.size(); ++i) {
+      for (size_t j = 0; j < i; ++j) {
+        const WiredPin &a = wire.pins[i], &b = wire.pins[j];
+        if (a.kind == b.kind && a.device == b.device && a.number == b.number) fail(what + ": a pin is on it twice");
+      }
+    }
+    wire.invert = optional_bool(t, "invert", what);
+    if (wire.invert && both_ways) fail(what + ": only a wire with from and to can invert");
+    const std::string pull = optional_string(t, "pull", what).value_or("none");
+    if (pull != "none" && pull != "up" && pull != "down") fail(what + ": pull must be up, down or none");
+    wire.pull = pull == "up" ? Pull::Up : pull == "down" ? Pull::Down : Pull::None;
+    wire.delay = time(t, "delay", what).value_or(0);
+    if (const toml::node* bounce = t.get("bounce")) {
+      const std::string key = what + ": bounce";
+      if (!bounce->is_table()) fail(key + " must be a table");
+      const toml::table& b = *bounce->as_table();
+      allow_keys(b, key, {"time_ms", "time_us", "time_ns", "edges", "seed"});
+      const auto lasts = time(b, "time", key);
+      if (!lasts || *lasts == 0) fail(key + " needs a time above 0");
+      wire.bounce = {.time = *lasts,
+                     .edges = static_cast<uint32_t>(optional_integer(b, "edges", key, 1, 1000).value_or(5)),
+                     .seed = static_cast<uint64_t>(
+                         optional_integer(b, "seed", key, 0, std::numeric_limits<int64_t>::max()).value_or(0))};
+    }
+    return wire;
+  }
+
+  // "machine.gpio.9", "machine.device[2]", or { pin = one of these, open_drain = true }.
+  WiredPin wired_pin(const toml::node& node, bool drives, bool listens, const std::string& what) const {
+    WiredPin pin{.device = {}, .drives = drives, .listens = listens};
+    std::string place;
+    if (const toml::table* t = node.as_table()) {
+      allow_keys(*t, what, {"pin", "open_drain"});
+      place = required_string(*t, "pin", what);
+      pin.open_drain = optional_bool(*t, "open_drain", what);
+      if (pin.open_drain && !drives) fail(what + ": open_drain is for pins that drive");
+    } else if (const auto text = node.value_exact<std::string>()) {
+      place = *text;
+    } else {
+      fail(what + ": a pin is \"machine.gpio.pin\", \"machine.device[register]\" or a table with such a pin");
+    }
+    if (place.ends_with(']')) {
+      pin.kind = WiredPin::Kind::Register;
+      std::tie(pin.device, pin.number) = register_place(place, what);
+      if (drives) pin.listens = false;  // the register says what it does, not what it sees
+    } else {
+      std::tie(pin.device, pin.number) = pin_place(place, what);
+    }
+    if (scenario_.machines[pin.device.machine].qemu && pin.kind == WiredPin::Kind::Register) {
+      fail(what + ": a QEMU machine's pins are machine.device.pin");
+    }
+    return pin;
   }
 
   // A model's `faults`: windows in which it NACKs its address.
@@ -1012,7 +1287,7 @@ class Parser {
 
   Input input(const toml::table& t, const std::string& what) const {
     allow_keys(t, what, {"at_ms", "at_us", "at_ns", "target", "deliver", "deliver_hex", "send", "send_hex", "write",
-                         "write_hex", "offset", "register", "value", "power", "symbol"});
+                         "write_hex", "offset", "register", "value", "power", "symbol", "line", "break_bits"});
     const std::string target = required_string(t, "target", what);
     Input in{.kind = Input::Kind::Deliver, .at = time(t, "at", what).value_or(0), .target = {}};
     int kinds = 0;
@@ -1043,6 +1318,9 @@ class Parser {
       }
     }
     if (kinds != 1) fail(what + ": needs exactly one of deliver, send, write, register or power");
+    const bool on_a_line = in.kind == Input::Kind::Deliver || in.kind == Input::Kind::Send;
+    in.flags = line_flags(t, what);
+    if (in.flags != 0 && !on_a_line) fail(what + ": line goes with deliver or send");
     if (in.kind == Input::Kind::Power) {
       if (target.find('.') != std::string::npos) fail(what + ": a power input's target is a machine, not a device");
       if (t.contains("offset")) fail(what + ": offset goes with write");
@@ -1073,6 +1351,27 @@ class Parser {
       fail(what + ": offset goes with write");
     }
     return in;
+  }
+
+  // What a UART's receiver finds wrong with an input's bytes: `line = ["framing",
+  // "noise"]`, or a break of `break_bits`.
+  uint32_t line_flags(const toml::table& t, const std::string& what) const {
+    static const std::map<std::string, uint32_t> kNames{{"parity", COSTAR_UART_PARITY},
+                                                        {"framing", COSTAR_UART_FRAMING},
+                                                        {"noise", COSTAR_UART_NOISE},
+                                                        {"overrun", COSTAR_UART_OVERRUN},
+                                                        {"break", COSTAR_UART_BREAK}};
+    uint32_t flags = 0;
+    for (const std::string& name : strings(t, "line", what)) {
+      const auto found = kNames.find(name);
+      if (found == kNames.end()) fail(what + ": line lists parity, framing, noise, overrun or break, not " + name);
+      flags |= found->second;
+    }
+    if (const auto bits = optional_integer(t, "break_bits", what, 1, 255)) {
+      if (!(flags & COSTAR_UART_BREAK)) fail(what + ": break_bits goes with line = [\"break\"]");
+      flags |= COSTAR_UART_BREAK_BITS(static_cast<uint32_t>(*bits));
+    }
+    return flags;
   }
 
   // [[input]] with `csv`: a file's columns, each played into a register.  A row
@@ -1222,13 +1521,15 @@ class Parser {
 
   Expectation expectation(const toml::table& t, bool present, size_t index) const {
     const std::string what = (present ? "expect.event " : "expect.no ") + std::to_string(index);
-    allow_keys(t, what, {"label", "machine", "value", "text", "after_ms", "after_us", "after_ns", "before_ms",
+    allow_keys(t, what, {"label", "machine", "value", "text", "contains", "after_ms", "after_us", "after_ns", "before_ms",
                          "before_us", "before_ns"});
     Expectation e{.present = present, .label = required_string(t, "label", what), .name = what};
     if (const auto machine = optional_string(t, "machine", what)) e.machine = machine_id(*machine, what);
     if (const auto value = optional_integer(t, "value", what, 0, UINT32_MAX)) e.value = static_cast<uint32_t>(*value);
     e.text = optional_string(t, "text", what);
+    e.contains = optional_string(t, "contains", what);
     if (e.value && e.text) fail(what + ": give only one of value and text");
+    if (e.contains && (e.value || e.text)) fail(what + ": contains goes without value and text");
     e.after = time(t, "after", what).value_or(0);
     e.before = time(t, "before", what).value_or(kNever);
     if (e.after > e.before) fail(what + ": after is later than before");
@@ -1636,8 +1937,8 @@ class Parser {
 void apply(Machine& machine, const Input& input) {
   const std::string& device = input.target.device;
   switch (input.kind) {
-    case Input::Kind::Deliver: machine.deliver(device, input.data); break;
-    case Input::Kind::Send: machine.send(device, input.data); break;
+    case Input::Kind::Deliver: machine.deliver(device, input.data, input.flags); break;
+    case Input::Kind::Send: machine.send(device, input.data, input.flags); break;
     case Input::Kind::SetRegister: machine.set_register(device, input.reg, input.value); break;
     case Input::Kind::WriteMemory: machine.write_memory(device, input.offset, input.data); break;
     case Input::Kind::WriteVariable: machine.write_variable(input.symbol, input.offset, input.data); break;
@@ -1663,6 +1964,7 @@ std::string describe(const Expectation& e, const Scenario& scenario) {
   out += e.call.empty() ? " " + e.label : " to call " + e.call;
   if (e.value) out += " " + std::to_string(*e.value);
   if (e.text) out += " \"" + *e.text + "\"";
+  if (e.contains) out += " with \"" + *e.contains + "\"";
   if (e.after != 0) out += " at or after " + std::to_string(e.after) + " ns";
   if (e.before != kNever) out += " at or before " + std::to_string(e.before) + " ns";
   return out;
@@ -1723,7 +2025,7 @@ Scenario load_scenario(const fs::path& file, const std::vector<fs::path>& image_
 }
 
 void Input::state(target::StateIo& io) {
-  io(kind, at, target.machine, target.device, data, reg, value, offset, power, symbol, result);
+  io(kind, at, target.machine, target.device, data, reg, value, offset, power, symbol, result, flags);
   bool has_hook = hook != nullptr;
   io(has_hook);
   if (!has_hook) return;
@@ -1742,7 +2044,8 @@ std::vector<std::string> check_expectations(const Scenario& scenario, const Trac
     const auto matches = [&e](const TraceRecord& r) {
       if (!e.call.empty() && !(*r.text).starts_with(e.name + ": ")) return false;
       return r.label == e.label && r.at >= e.after && r.at <= e.before && (!e.machine || r.machine == *e.machine) &&
-             (!e.value || r.value == *e.value) && (!e.text || r.text == *e.text);
+             (!e.value || r.value == *e.value) && (!e.text || r.text == *e.text) &&
+             (!e.contains || (r.text && (*r.text).find(*e.contains) != std::string::npos));
     };
     if (e.times) {
       const auto times = static_cast<uint64_t>(std::ranges::count_if(trace.records(), matches));
@@ -1779,7 +2082,11 @@ void build_world(const Scenario& scenario, World& world, const PlantFactories& p
     if (machine.block_ps) added.set_block_ps(*machine.block_ps);
   }
   for (const Wire& wire : scenario.wires) world.connect(wire);
+  for (const GpioWire& wire : scenario.gpio_wires) world.connect_pins(wire);
+  for (const CanWire& wire : scenario.can_wires) world.connect_can(wire);
   add_models(world, scenario.models);
+  for (const LinSpec& lin : scenario.lins) world.add_model({lin.machine, "bus"}, make_lin_node(lin));
+  for (const UsbHostSpec& host : scenario.usb_hosts) world.add_model({host.machine, "usb"}, make_usb_host(host));
   for (const Input& input : scenario.inputs) schedule_input(world, input);
   for (const BridgeSpec& bridge : scenario.bridges) {
     switch (bridge.kind) {

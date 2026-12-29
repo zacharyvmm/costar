@@ -96,8 +96,8 @@ class Print {
     all(machine, device);
   }
   void put(const WireFault& fault) {
-    const auto& [kind, from, until, delay, match] = fault;
-    all(kind, from, until, delay, match);
+    const auto& [kind, from, until, delay, match, probability, bits, bit_rate, line] = fault;
+    all(kind, from, until, delay, match, probability, bits, bit_rate, line);
   }
   void put(const RadioMedium::Link& link) {
     const auto& [path_loss_db, loss, corrupt] = link;
@@ -113,11 +113,43 @@ class Print {
     (void)sent;  // state
   }
   void put(const Wire& wire) {
-    const auto& [endpoints, latency, bits_per_second, bits_per_byte, byte_stream, shared_medium, protocol, faults, radio,
-                 medium_busy_until, sender_busy_until] = wire;
-    all(endpoints, latency, bits_per_second, bits_per_byte, byte_stream, shared_medium, faults, radio);
+    const auto& [endpoints, latency, bits_per_second, bits_per_byte, byte_stream, shared_medium, protocol, usb, faults, echo,
+                 seed, radio, medium_busy_until, sender_busy_until, sent_by] = wire;
+    all(endpoints, latency, bits_per_second, bits_per_byte, byte_stream, shared_medium, usb, faults, echo, seed, radio);
     (void)protocol;  // for captures
-    (void)medium_busy_until, (void)sender_busy_until;  // state
+    (void)medium_busy_until, (void)sender_busy_until, (void)sent_by;  // state
+  }
+  void put(const WiredPin& pin) {
+    const auto& [kind, device, number, drives, listens, open_drain, adds_itself] = pin;
+    all(kind, device, number, drives, listens, open_drain, adds_itself);
+  }
+  void put(const ContactBounce& bounce) {
+    const auto& [time, edges, seed] = bounce;
+    all(time, edges, seed);
+  }
+  void put(const GpioWire& wire) {
+    const auto& [name, pins, invert, pull, delay, bounce] = wire;
+    all(name, pins, invert, pull, delay, bounce);
+  }
+  void put(const CanFault& fault) {
+    const auto& [what, nodes] = fault;
+    all(what, nodes);
+  }
+  void put(const CanWire& wire) {
+    const auto& [name, endpoints, bits_per_second, data_bits_per_second, seed, faults] = wire;
+    all(name, endpoints, bits_per_second, data_bits_per_second, seed, faults);
+  }
+  void put(const LinFrame& frame) {
+    const auto& [id, length, classic, response, period, first] = frame;
+    all(id, length, classic, response, period, first);
+  }
+  void put(const LinSpec& lin) {
+    const auto& [machine, bits_per_second, classic, frames] = lin;
+    all(machine, bits_per_second, classic, frames);
+  }
+  void put(const UsbHostSpec& host) {
+    const auto& [machine, attached] = host;
+    all(machine, attached);
   }
   void put(const Input& input) { put_state(input); }
   void put(const PlantSpec& plant) {
@@ -157,8 +189,8 @@ class Print {
   // ── A machine ───────────────────────────────────────────────────────
 
   void put(const DeviceSpec& device) {
-    const auto& [name, kind, irq, size, watchdog] = device;
-    all(name, kind, irq, size, watchdog);
+    const auto& [name, kind, irq, size, watchdog, pins, first_pin_register] = device;
+    all(name, kind, irq, size, watchdog, pins, first_pin_register);
   }
   void put(const target::CoreSpec& core) {
     const auto& [type, hz, irq_lines, params] = core;
@@ -218,8 +250,9 @@ class Print {
 }  // namespace
 
 std::vector<FingerprintPart> fingerprint(const Scenario& scenario, World& world) {
-  const auto& [name, file, overrides, duration, stall_limit, quantum, stack_check, machines, wires, models, inputs, plants, bridges,
-               expected_trace, golden_filter, expectations, profile, sweeps, max_runs] = scenario;
+  const auto& [name, file, overrides, duration, stall_limit, quantum, stack_check, machines, wires, gpio_wires, can_wires, lins,
+               usb_hosts, models, inputs, plants, bridges, expected_trace, golden_filter, expectations, profile, sweeps,
+               max_runs] = scenario;
   std::vector<FingerprintPart> parts;
   for (uint32_t id = 0; id < machines.size(); ++id) {
     // Those with block_ps, stack_check or qemu have no state to go on from.
@@ -232,7 +265,7 @@ std::vector<FingerprintPart> fingerprint(const Scenario& scenario, World& world)
     parts.push_back({its + "other firmware", Print::of(world.machine(id).target_cpu().firmware().image)});  // images and symbols
     parts.push_back({its + "other hooks, calls to log or expected calls", Print::of(hooks)});
   }
-  parts.push_back({"it has other wires", Print::of(wires)});
+  parts.push_back({"it has other wires", Print::of(wires, gpio_wires, can_wires, lins, usb_hosts)});
   parts.push_back({"it has other models", Print::of(models)});
   parts.push_back({"it has other plants", Print::of(plants)});
   parts.push_back({"it has other inputs", Print::of(inputs)});

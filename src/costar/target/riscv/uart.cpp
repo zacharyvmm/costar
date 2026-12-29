@@ -9,6 +9,7 @@
 
 #include "costar/target/params.hpp"
 #include "costar/target/riscv/peripherals.hpp"
+#include "costar_uart.h"
 
 namespace costar::target::riscv {
 
@@ -36,13 +37,15 @@ class SerialLine {
     return sending_until_;
   }
 
-  void arrive(const Frame& bytes, Time now) {
+  // `flags`: what the line says about them (costar_uart.h).
+  void arrive(const Frame& bytes, uint32_t flags, Time now) {
     if (arriving_.empty()) next_arrival_ = std::max(next_arrival_, now);
-    arriving_.insert(arriving_.end(), bytes.begin(), bytes.end());
+    for (const uint8_t byte : bytes) arriving_.push_back(byte | flags << 8);
   }
-  std::optional<uint8_t> take(Time now, Time byte_time) {
+  // A byte, and above it its flags.
+  std::optional<uint32_t> take(Time now, Time byte_time) {
     if (arriving_.empty() || next_arrival_ > now) return std::nullopt;
-    const uint8_t byte = arriving_.front();
+    const uint32_t byte = arriving_.front();
     arriving_.pop_front();
     next_arrival_ += byte_time;
     return byte;
@@ -53,14 +56,16 @@ class SerialLine {
   }
 
  private:
-  std::deque<uint8_t> arriving_;
+  std::deque<uint32_t> arriving_;
   Time sending_until_ = 0;
   Time next_arrival_ = 0;
   bool sending_ = false;
 };
 
-// National's 16550A.  Frames carry bytes, so breaks are unsupported; words of
-// fewer than 8 bits only take less time.  The modem lines are always asserted.
+// National's 16550A.  What the line says about a byte (costar_uart.h) is in LSR
+// when the byte is the next to read.  Sending a break is unsupported, as
+// firmware times it; words of fewer than 8 bits only take less time.  The modem
+// lines are always asserted.
 //
 // `irqs`: the interrupt.  Parameters: clock_hz, the input clock (1843200);
 // reg_shift, log2 of the distance between registers (0).
@@ -99,6 +104,7 @@ class Ns16550 final : public Peripheral {
     const uint32_t result = value(reg);
     if (reg == kData && !divisor_latch() && !receive_.empty()) {
       receive_.pop_front();
+      show_errors();
       timed_out_ = false;
       timeout_at_ = receive_.empty() ? kNever : chip_.now() + kTimeoutBytes * byte_time();
     } else if (reg == kInterruptId && (result & 0xF) == kTransmitEmpty) {
@@ -149,20 +155,30 @@ class Ns16550 final : public Peripheral {
     update();
   }
 
-  void receive(std::string_view, Frame frame) override {
-    line_.arrive(frame, chip_.now());
+  void receive(std::string_view device, Frame frame) override { receive_flagged(device, std::move(frame), 0); }
+  void receive_flagged(std::string_view, Frame frame, uint32_t flags) override {
+    line_.arrive(frame, flags, chip_.now());
     on_time();
   }
 
   void on_time() override {
     const Time now = chip_.now();
     if (const std::optional<Time> ended = line_.finish(now); ended && !transmit_.empty()) send_next(*ended);
-    while (const std::optional<uint8_t> byte = line_.take(now, byte_time())) {
-      if (receive_.size() >= (fifos_on_ ? kFifoSize : 1)) {
+    while (const std::optional<uint32_t> arrived = line_.take(now, byte_time())) {
+      const uint32_t line = *arrived >> 8;
+      const bool is_break = (line & COSTAR_UART_BREAK) != 0;
+      const uint32_t errors = ((line & COSTAR_UART_PARITY) != 0 && (line_control_ & kParity) != 0 ? kParityError : 0) |
+                              ((line & COSTAR_UART_FRAMING) != 0 || is_break ? kFramingError : 0) | (is_break ? kBroken : 0);
+      const uint32_t byte = (*arrived & 0xFF) | errors << 8;
+      if ((line & COSTAR_UART_OVERRUN) != 0) {
         line_errors_ |= kOverrun;
-        if (!fifos_on_) receive_.back() = *byte;  // without a FIFO the new byte wins
+      } else if (receive_.size() >= (fifos_on_ ? kFifoSize : 1)) {
+        line_errors_ |= kOverrun;
+        if (!fifos_on_) receive_.back() = byte;  // without a FIFO the new byte wins
+        if (!fifos_on_) show_errors();
       } else {
-        receive_.push_back(*byte);
+        receive_.push_back(byte);
+        if (receive_.size() == 1) show_errors();
       }
       timeout_at_ = now + kTimeoutBytes * byte_time();
     }
@@ -182,7 +198,8 @@ class Ns16550 final : public Peripheral {
   static constexpr uint8_t kNoInterrupt = 1, kTransmitEmpty = 2, kReceived = 4, kLineError = 6, kTimeout = 12;  // IIR
   static constexpr uint8_t kTwoStopBits = 4, kParity = 8, kBreak = 0x40, kDivisorLatch = 0x80;    // LCR
   static constexpr uint8_t kLoopback = 0x10;                                                      // MCR
-  static constexpr uint8_t kDataReady = 1, kOverrun = 2, kHoldingEmpty = 0x20, kAllSent = 0x40;   // LSR
+  static constexpr uint8_t kDataReady = 1, kOverrun = 2, kParityError = 4, kFramingError = 8, kBroken = 0x10,
+                           kHoldingEmpty = 0x20, kAllSent = 0x40;                               // LSR
   static constexpr uint8_t kModemAsserted = 0xB0;                                                 // MSR: CTS, DSR, DCD
   static constexpr size_t kFifoSize = 16;
   static constexpr unsigned kTimeoutBytes = 4;
@@ -208,6 +225,13 @@ class Ns16550 final : public Peripheral {
     line_.start(at, byte_time());
     chip_.send(name(), {byte});
     if (transmit_.empty()) transmit_empty_pending_ = true;
+  }
+
+  // LSR has the errors of the byte that is next.
+  void show_errors() {
+    if (receive_.empty()) return;
+    line_errors_ |= static_cast<uint8_t>(receive_.front() >> 8);
+    receive_.front() &= 0xFF;
   }
 
   void control_fifos(uint8_t value) {
@@ -238,7 +262,7 @@ class Ns16550 final : public Peripheral {
     switch (reg) {
       case kData:
         if (divisor_latch()) return divisor_ & 0xFF;
-        return receive_.empty() ? 0 : receive_.front();
+        return receive_.empty() ? 0 : receive_.front() & 0xFF;
       case kInterruptEnable: return divisor_latch() ? divisor_ >> 8 : interrupt_enable_;
       case kInterruptId: return interrupt_id() | (fifos_on_ ? 0xC0 : 0);
       case kLineControl: return line_control_;
@@ -264,7 +288,8 @@ class Ns16550 final : public Peripheral {
   uint32_t clock_hz_, reg_shift_;
 
   SerialLine line_;
-  std::deque<uint8_t> receive_, transmit_;
+  std::deque<uint32_t> receive_;  // each with its errors in bits 8 to 15
+  std::deque<uint8_t> transmit_;
   uint16_t divisor_ = 1;
   uint8_t interrupt_enable_ = 0, line_control_ = 0, modem_control_ = 0, scratch_ = 0, line_errors_ = 0;
   bool fifos_on_ = false, transmit_empty_pending_ = false;
@@ -303,17 +328,20 @@ class SifiveUart final : public WordPeripheral {
     io(clock_hz_, receive_, transmit_, transmit_control_, receive_control_, interrupt_enable_, divisor_);
   }
 
-  void receive(std::string_view, Frame frame) override {
-    line_.arrive(frame, chip_.now());
+  // It reports nothing that is wrong with a byte.
+  void receive(std::string_view device, Frame frame) override { receive_flagged(device, std::move(frame), 0); }
+  void receive_flagged(std::string_view, Frame frame, uint32_t flags) override {
+    line_.arrive(frame, flags, chip_.now());
     on_time();
   }
 
   void on_time() override {
     const Time now = chip_.now();
     if (const std::optional<Time> ended = line_.finish(now)) send_next(*ended);
-    while (const std::optional<uint8_t> byte = line_.take(now, byte_time())) {
+    while (const std::optional<uint32_t> byte = line_.take(now, byte_time())) {
+      if ((*byte >> 8 & COSTAR_UART_OVERRUN) != 0) continue;  // lost
       const bool listening = (receive_control_ & kEnable) != 0;
-      if (listening && receive_.size() < kFifoSize) receive_.push_back(*byte);
+      if (listening && receive_.size() < kFifoSize) receive_.push_back(static_cast<uint8_t>(*byte));
     }
     update();
   }
