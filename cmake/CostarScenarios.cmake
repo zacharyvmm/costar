@@ -83,7 +83,7 @@ function(costar_add_scenario_tests prefix)
     if(TEST ${test})
       message(FATAL_ERROR "costar_add_scenario_tests(${prefix}): two scenarios named ${stem}")
     endif()
-    add_test(NAME ${test} COMMAND ${ARG_COMMAND} test ${file} ${image_args} --timeout-s ${ARG_TIMEOUT} ${artifact_args})
+    add_test(NAME ${test} COMMAND ${ARG_COMMAND} test -j 1 ${file} ${image_args} --timeout-s ${ARG_TIMEOUT} ${artifact_args})
     set_tests_properties(${test} PROPERTIES
       TIMEOUT ${backstop}
       SKIP_REGULAR_EXPRESSION "^SKIP "

@@ -252,6 +252,15 @@ set_target_properties(costar-cli PROPERTIES OUTPUT_NAME costar)
 costar_optimize_by_default(costar-cli)
 costar_same_arithmetic_everywhere(costar-cli)
 costar_instrument(costar-cli)
+# Loading a shared libstdc++ takes a third of the time that a short run does.
+# Some distributions package the static one apart; sanitizers need the shared one.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT COSTAR_SANITIZE)
+  include(CheckLinkerFlag)
+  check_linker_flag(CXX "-static-libstdc++;-static-libgcc" COSTAR_HAS_STATIC_LIBSTDCXX)
+  if(COSTAR_HAS_STATIC_LIBSTDCXX)
+    target_link_options(costar-cli PRIVATE -static-libstdc++ -static-libgcc)
+  endif()
+endif()
 
 # ── The gRPC server (optional) ────────────────────────────────────────
 

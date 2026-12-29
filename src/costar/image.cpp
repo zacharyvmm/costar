@@ -29,12 +29,14 @@ constexpr bool kKeepCopy = false;
 
 // The loader hands back the already-loaded object for a file it has seen, so
 // each Image loads its own copy of the file: /tmp/costar-<name>-XXXXXX.so.
-std::filesystem::path private_copy(const std::filesystem::path& file) {
+// `whole`: something may read more of it than the loader does.
+std::filesystem::path private_copy(const std::filesystem::path& file, bool whole) {
   std::string path =
       (std::filesystem::temp_directory_path() / ("costar-" + file.stem().string() + "-XXXXXX.so")).string();
   const int fd = os::create_unique_file(path);
   if (fd < 0) throw std::runtime_error("cannot create a temporary copy of " + file.string());
-  os::close_file(fd);
+  const bool copied = !whole && os::copy_loaded_parts(file, fd);
+  if (os::close_file(fd) && copied) return path;  // closing can report that a write failed
   try {
     std::filesystem::copy_file(file, path, std::filesystem::copy_options::overwrite_existing);
   } catch (...) {
@@ -48,7 +50,8 @@ std::filesystem::path private_copy(const std::filesystem::path& file) {
 }  // namespace
 
 Image::Image(const std::filesystem::path& file) : file_(file) {
-  const std::filesystem::path copy = private_copy(file);
+  const bool keep = kKeepCopy || os::debugger_attached() || !os::can_delete_loaded_library();
+  const std::filesystem::path copy = private_copy(file, /*whole=*/keep);
   std::error_code ignored;
   try {
     handle_ = os::load_library(copy);
@@ -56,7 +59,7 @@ Image::Image(const std::filesystem::path& file) : file_(file) {
     std::filesystem::remove(copy, ignored);
     throw std::runtime_error("cannot load " + file.string() + ": " + error.what());
   }
-  if (kKeepCopy || os::debugger_attached() || !os::can_delete_loaded_library()) {
+  if (keep) {
     copy_ = copy;
   } else {
     std::filesystem::remove(copy, ignored);

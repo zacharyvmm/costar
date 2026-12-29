@@ -66,7 +66,7 @@ between them, timed inputs, and plants. See
 ```bash
 build/costar run tests/scenarios/link_nodes.toml --images build/firmware
 build/costar test tests/scenarios --images build/firmware            # check goldens and expectations
-build/costar test tests/scenarios --images build/firmware -j 8       # eight at a time
+build/costar test tests/scenarios --images build/firmware -j 1       # one at a time, not one per processor
 build/costar test tests/scenarios --images build/firmware --update   # re-bless the goldens
 ```
 
@@ -124,7 +124,7 @@ DS3231, ADS1115, TCA9534), and
 [ARCHITECTURE.md §7](docs/ARCHITECTURE.md#7-scenarios-and-the-costar-command) the
 format for your own. An `[[input]]` can play a CSV file of recorded data into them.
 
-In CI, use `costar test -j` as above, or register scenarios with CTest, one
+In CI, use `costar test` as above, or register scenarios with CTest, one
 test per scenario, so `ctest -j` runs them in parallel and `ctest
 --output-junit` writes a report:
 
@@ -160,7 +160,8 @@ Firmware that never lets time pass can't hang CI:
 - A machine that makes a million costar calls at one instant (a polling or
   thread-switching loop) is stopped as **stalled**, and the run fails.
 - `--timeout-s N` gives each scenario a wall-clock budget, for loops that make
-  no calls at all.
+  no calls at all. A scenario that runs out of it because others kept the
+  processors busy runs again, alone.
 
 `rand()`, `time()` and other libc functions with hidden state are each
 machine's own and restart when it boots, so a run always repeats

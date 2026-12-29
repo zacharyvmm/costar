@@ -1,5 +1,6 @@
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -44,6 +45,11 @@ bool write_all(int fd, std::string_view text) noexcept {
     text.remove_prefix(static_cast<size_t>(n));
   }
   return true;
+}
+
+bool has_room(int fd) noexcept {
+  pollfd room{.fd = fd, .events = POLLOUT, .revents = 0};
+  return poll(&room, 1, 0) == 1 && (room.revents & POLLOUT) != 0;
 }
 
 bool close_file(int fd) noexcept { return close(fd) == 0; }

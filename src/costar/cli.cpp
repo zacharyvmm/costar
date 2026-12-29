@@ -7,6 +7,7 @@
 #include <format>
 #include <functional>
 #include <iostream>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -60,7 +61,7 @@ struct Options {
   std::optional<target::translate::Mode> translate = {};  // for every target binary; none: what the scenario says
   std::optional<Time> until = {};
   std::optional<fs::path> trace_file = {};
-  size_t jobs = 1;  // test: scenarios run at once
+  size_t jobs = os::usable_processors();  // test: scenarios run at once
   bool update = false;
   bool realtime = false;
   bool stacks = false;  // report every thread's stack use at the end
@@ -480,12 +481,13 @@ struct CaseReport {
   std::optional<std::string> golden = {};   // --update: the new golden trace
   double seconds = 0;
   bool timed_out = false;                   // the process ends right after this, with status 1
+  bool starved = false;                     // the host had too little time, threads or memory for it
   std::string coverage = {};                // --coverage: pack()ed
 
   // As text: each field after its length, after their number.
   std::string pack() const {
     std::vector<std::string> fields{headline, golden ? "golden" : "", golden.value_or(""), std::format("{}", seconds),
-                                    timed_out ? "timed out" : "", coverage};
+                                    timed_out ? "timed out" : "", coverage, starved ? "starved" : ""};
     fields.insert(fields.end(), problems.begin(), problems.end());
     std::string out = std::format("{}:", fields.size());
     for (const std::string& field : fields) out += std::format("{}:", field.size()) + field;
@@ -500,7 +502,7 @@ struct CaseReport {
       text.remove_prefix(static_cast<size_t>(end - text.data()) + 1);
       return n;
     };
-    constexpr size_t kFixed = 6;
+    constexpr size_t kFixed = 7;
     const std::optional<size_t> count = number();
     if (!count || *count < kFixed) return std::nullopt;
     std::vector<std::string> fields;
@@ -511,12 +513,20 @@ struct CaseReport {
       text.remove_prefix(*length);
     }
     CaseReport report{.problems = {fields.begin() + kFixed, fields.end()}, .headline = fields[0],
-                      .timed_out = !fields[4].empty(), .coverage = fields[5]};
+                      .timed_out = !fields[4].empty(), .starved = !fields[6].empty(), .coverage = fields[5]};
     if (!fields[1].empty()) report.golden = fields[2];
     os::read_number(fields[3].data(), fields[3].data() + fields[3].size(), report.seconds);
     return report;
   }
 };
+
+// Whether the host had no thread or memory left to give.
+bool no_room(const std::exception& error) {
+  if (dynamic_cast<const std::bad_alloc*>(&error) != nullptr) return true;
+  const auto* const system = dynamic_cast<const std::system_error*>(&error);
+  return system != nullptr &&
+         (system->code() == std::errc::resource_unavailable_try_again || system->code() == std::errc::not_enough_memory);
+}
 
 // Run a case and check it.  In a process of its own (`isolated`), a timeout
 // ends the process, once `send` has the report and the artifacts are saved;
@@ -545,7 +555,7 @@ CaseReport run_case(const TestCase& test, const Options& options, const PlantFac
     Watchdog watchdog(isolated ? options.timeout : std::nullopt, [&](const std::string&) {
       const std::string message = timeout_message(*options.timeout);
       const std::vector<std::string> problems = with_reproduce({message});
-      send(CaseReport{.problems = problems, .headline = message, .seconds = seconds(), .timed_out = true}.pack());
+      send(CaseReport{.problems = problems, .headline = message, .seconds = seconds(), .timed_out = true, .starved = true}.pack());
       if (artifacts) artifacts->abandon("TIMEOUT", problems);
     });
     watchdog.start(scenario.name);
@@ -571,7 +581,7 @@ CaseReport run_case(const TestCase& test, const Options& options, const PlantFac
     report.problems = with_reproduce(std::move(problems));
     if (artifacts) artifacts->finish(report.problems, run, golden);
   } catch (const std::exception& error) {
-    report = {.problems = with_reproduce({error.what()}), .headline = error.what()};
+    report = {.problems = with_reproduce({error.what()}), .headline = error.what(), .starved = no_room(error)};
     if (artifacts) artifacts->abandon("FAIL", report.problems);
   }
   report.seconds = seconds();
@@ -636,7 +646,9 @@ bool update_golden(const TestCase& test, const std::string& golden, Result& resu
 // Run every scenario that has a golden trace or expectations, and check it,
 // each run in a process of its own and up to `-j` at once.  This process
 // alone writes the output, the goldens and the report, in the order of the
-// cases, so they don't depend on `-j` or on which run ends first.
+// cases, so they don't depend on `-j` or on which run ends first.  Nor may the
+// results: a case that runs out of time, threads or memory beside others runs
+// once more later, alone.
 int test_command(const Options& options, const PlantFactories& plants, const BoardSource& boards) {
   const auto begun = std::chrono::steady_clock::now();
   std::vector<TestCase> cases = test_cases(options, boards);
@@ -657,10 +669,23 @@ int test_command(const Options& options, const PlantFactories& plants, const Boa
   constexpr std::chrono::seconds kLastResort{10};
   const auto limit = options.timeout ? std::optional(*options.timeout + kLastResort) : std::nullopt;
   std::vector<fs::path> busy;  // artifact directories of running cases
+  std::vector<size_t> running;
+  std::vector<bool> crowded(cases.size());  // it ran beside another
+  std::vector<size_t> again;                // to run alone
   ProcessPool pool(isolated);
   for (size_t next = 0; results.size() < cases.size();) {
     const auto can_start = [&](const TestCase& test) {
       return pool.size() < jobs && (!test.artifacts || std::ranges::find(busy, *test.artifacts) == busy.end());
+    };
+    const auto start = [&](size_t id) {
+      const TestCase& test = cases[id];
+      pool.start(id, limit, [&](const std::function<void(std::string_view)>& send) {
+        send(run_case(test, options, plants, isolated, send).pack());
+      });
+      if (test.artifacts) busy.push_back(*test.artifacts);
+      running.push_back(id);
+      crowded[id] = running.size() > 1;
+      if (crowded[id]) crowded[running.front()] = true;  // the others have been already
     };
     TestCase& first = cases[results.size()];
     if (first.result) {  // done, and so is every case before it
@@ -675,25 +700,35 @@ int test_command(const Options& options, const PlantFactories& plants, const Boa
       works[results.size() - 1] = {};
       first = {};
     } else if (next < cases.size() && (cases[next].result || can_start(cases[next]))) {
-      const TestCase& test = cases[next];
-      if (!test.result) {
+      if (!cases[next].result) {
         try {
-          pool.start(next, limit, [&](const std::function<void(std::string_view)>& send) {
-            send(run_case(test, options, plants, isolated, send).pack());
-          });
+          start(next);
         } catch (const std::system_error&) {
           if (pool.size() == 0) throw;
           jobs = pool.size();  // the system has no room for more at once
           continue;
         }
-        if (test.artifacts) busy.push_back(*test.artifacts);
       }
       ++next;
+    } else if (pool.size() == 0) {
+      start(again.front());
+      again.erase(again.begin());
     } else {
       WorkResult work = pool.wait();
       TestCase& test = cases[work.id];
-      test.result = result_of(test, options, work);
+      std::erase(running, work.id);
+      const std::optional<CaseReport> report = CaseReport::unpack(work.report);
+      if (crowded[work.id] && (work.killed || (report && report->starved))) {
+        // For whoever watches.  It isn't worth waiting for a reader of a full pipe.
+        if (os::has_room(kStandardError)) {
+          say(kStandardError, "costar: " + test.name + " ran out of time, threads or memory beside other scenarios: it will run again, alone\n");
+        }
+        again.push_back(work.id);  // and nobody else has its artifacts' directory until then
+        jobs = std::max<size_t>(1, jobs / 2);
+        continue;
+      }
       if (test.artifacts) std::erase(busy, *test.artifacts);
+      test.result = result_of(test, options, work);
       works[work.id] = std::move(work);
     }
   }

@@ -162,7 +162,9 @@ would stop the world. There are two ways to do that, and costar catches both:
   gives control back, so only another thread can notice it. `--timeout-s N`
   gives each scenario a wall-clock budget. When it runs out, `costar run`
   writes the trace so far and exits with status 1. `costar test` fails that
-  scenario and goes on with the others (§7).
+  scenario and goes on with the others (§7). The budget is real time, not
+  processor time: scenarios that run at once share the processors. `costar
+  test` runs one that got too little of them again, alone (§7).
 
 Both are bugs on costar's CPU, though not always on hardware. The fix is the
 same either way: wait on an interrupt, delay, or build the code with
@@ -344,6 +346,12 @@ with no snapshotting of kernel statics.
 
 `tests/freertos_test.cpp` checks this. A mutation that loads the original
 file directly makes the two-copies test abort.
+
+On Linux, the copy has only what the loader maps (the ELF headers and the
+`PT_LOAD` segments), and holes for the rest, which is mostly debugging
+information. It's deleted as soon as it is loaded. Code that opens its own
+image's file while it loads, to read a section that isn't mapped, finds
+zeros there. ASan builds and debuggers get a whole copy.
 
 **libc's hidden state.** The host's libc is one library for the whole
 process, so a function that keeps state would share it between machines, and
@@ -1195,7 +1203,25 @@ file of costar's own, which is renamed into place when the run ends: even a
 run that fails or times out leaves its trace so far.
 
 **`test` runs each scenario in a process of its own**, and each combination
-of a sweep too, up to `-j N` at once (default 1):
+of a sweep too, up to `-j N` at once. The default is one per processor that
+costar may use, by its CPU affinity and, on Linux, the quotas of its cgroups
+(v1 and v2). It is 1 in a cgroup namespace that still shows the mounts from
+outside (`unshare -C` alone), where no process can tell which group is its own.
+A container can't see every limit it is under, so the count is a guess at how
+fast the tests can go, and never decides how they end:
+- A scenario that runs out of its `--timeout-s` beside others, that finds no
+  room for a thread or for memory, or whose process is killed (as Linux does when
+  memory runs out), runs once more, alone. Only that run counts. costar says so
+  on standard error, unless that is a full pipe, and halves the number of
+  scenarios at once. Firmware that really hangs takes its time twice for that.
+- Limits of that second chance: with `--translate wait` and a cold cache, the
+  first run can time out while it translates and the second one pass with the
+  cache filled, where `-j 1` reports the timeout. `costar translate` fills the
+  cache beforehand. A cgroup with `memory.oom.group = 1` loses `costar` itself
+  with the scenario that ran out of memory: use `-j 1` there if several don't fit.
+- `--timeout-s` takes two threads besides the scenario's own, so that a full
+  pipe can't stop it: a `costar test` needs room for five tasks, and a `costar
+  run` for three.
 - Firmware that crashes fails its scenario only (`crashed with SIGSEGV
   (Segmentation fault)`), and so does a timeout, an `exit()`, a leak that
   LeakSanitizer reports, or a file that doesn't load. The others still run.
