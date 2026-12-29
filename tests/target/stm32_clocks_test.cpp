@@ -1,12 +1,12 @@
-// Every part of the F0, F1, F3, G0, G4, L0, L4 and WB in every stop mode, and with its enable
-// bit off: what reaches it from outside, and what it was about to finish, does something only
-// if its clock runs.
+// Every part of the STM32 families in every stop mode, and with its enable bit off: what reaches
+// it from outside, and what it was about to finish, does something only if its clock runs.
 #include <doctest/doctest.h>
 
 #include <algorithm>
 #include <array>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -23,20 +23,22 @@ using namespace costar::target;
 
 namespace {
 
-enum class Source { Bus, System, Hsi, Lse, Lsi, Outside };
+enum class Source { Bus, System, Hsi, Lse, Lsi, Outside, Hse };
 const char* name_of(Source source) {
-  static constexpr std::array<const char*, 6> kNames{"the bus's clock", "SYSCLK", "the HSI", "the LSE", "the LSI", "its input"};
+  static constexpr std::array<const char*, 7> kNames{"the bus's clock", "SYSCLK", "the HSI", "the LSE", "the LSI", "its input", "the HSE"};
   return kNames[static_cast<size_t>(source)];
 }
 
 // What a manual says goes on in stop mode: RM0351, table 23, RM0394, table 21, RM0434, table 23,
 // RM0440, table 41, RM0444, table 27 (USARTs: those with "full" features, by table 185), and for
-// the others the chapters on low power (RM0008, RM0091, RM0316, RM0367) and on the parts.
+// the others the chapters on low power (RM0008, RM0091, RM0316, RM0367) and on the parts.  The
+// stop modes of the F4, F7 and H7 aren't modelled: they only sleep, and everything goes on.
 struct Manual {
   std::string board;
   std::vector<uint32_t> modes;  // PWR's bits for each stop mode
-  std::vector<std::string> in_stop;
+  std::vector<std::string> in_stop = {};
   std::vector<std::string> in_stop2 = {};
+  bool only_sleeps = false;
 };
 const Manual kManuals[] = {
     {"nucleo_f103rb", {0, 1}, {}},
@@ -52,6 +54,9 @@ const Manual kManuals[] = {
     {"nucleo_g071rb", {0, 1}, {"usart1", "usart2", "lpuart1", "i2c1", "lptim1", "lptim2"}},
     {"nucleo_g0b1re", {0, 1}, {"usart1", "usart2", "usart3", "lpuart1", "lpuart2", "i2c1", "i2c2", "lptim1", "lptim2"}},
     {"nucleo_g474re", {0, 1}, {"usart1", "usart2", "usart3", "uart4", "uart5", "lpuart1", "i2c1", "i2c2", "i2c3", "i2c4", "lptim1"}},
+    {.board = "nucleo_f446re", .modes = {0, 1}, .only_sleeps = true},
+    {.board = "nucleo_f767zi", .modes = {0, 1}, .only_sleeps = true},
+    {.board = "nucleo_h743zi", .modes = {0, 1}, .only_sleeps = true},
 };
 
 bool is_a(const std::string& part, std::initializer_list<const char*> kinds) {
@@ -61,6 +66,7 @@ bool is_a(const std::string& part, std::initializer_list<const char*> kinds) {
 // "HSI16 only feeds the peripheral which requested it", and those are USARTs and I2Cs; an LPTIM
 // works in stop mode "only when the clock is LSI or LSE, or in external clock mode".
 bool works_in_stop(const Manual& manual, uint32_t mode, const std::string& part, Source source) {
+  if (manual.only_sleeps) return true;
   const std::vector<std::string>& parts = mode == 2 ? manual.in_stop2 : manual.in_stop;
   if (std::ranges::find(parts, part) == parts.end()) return false;
   if (part.starts_with("lptim")) return source == Source::Lsi || source == Source::Lse || source == Source::Outside;
@@ -74,8 +80,43 @@ struct Choice {
   unsigned shift;
   std::vector<std::pair<Source, uint32_t>> values;
 };
+// RM0385 and RM0410, DCKCFGR2.
+std::optional<Choice> choice_f7(const std::string& part) {
+  using enum Source;
+  static const std::vector<std::string> kInOrder{"usart1", "usart2", "usart3", "uart4", "uart5", "usart6", "uart7", "uart8", "i2c1", "i2c2", "i2c3", "i2c4", "lptim1"};
+  const auto found = std::ranges::find(kInOrder, part);
+  if (found == kInOrder.end()) return std::nullopt;
+  const auto shift = static_cast<unsigned>(2 * (found - kInOrder.begin()));
+  if (part == "lptim1") return Choice{"rcc.DCKCFGR2", shift, {{Bus, 0}, {Lsi, 1}, {Hsi, 2}, {Lse, 3}, {Outside, 0}}};
+  if (part.starts_with("i2c")) return Choice{"rcc.DCKCFGR2", shift, {{Bus, 0}, {System, 1}, {Hsi, 2}}};
+  return Choice{"rcc.DCKCFGR2", shift, {{Bus, 0}, {System, 1}, {Hsi, 2}, {Lse, 3}}};
+}
+// RM0433, D2CCIP1R, D2CCIP2R and D3CCIPR, without the PLLs; the HSI also as per_ck.
+std::optional<Choice> choice_h7(const std::string& part) {
+  using enum Source;
+  const auto is = [&](std::initializer_list<const char*> parts) { return std::ranges::find(parts, part) != parts.end(); };
+  const std::vector<std::pair<Source, uint32_t>> serial{{Bus, 0}, {Hsi, 3}, {Lse, 5}}, i2c{{Bus, 0}, {Hsi, 2}},
+      timer{{Bus, 0}, {Lse, 3}, {Lsi, 4}, {Hsi, 5}, {Outside, 0}}, spi{{Bus, 0}, {Hsi, 3}, {Hse, 5}};
+  if (is({"usart1", "usart6"})) return Choice{"rcc.D2CCIP2R", 3, serial};
+  if (is({"usart2", "usart3", "uart4", "uart5", "uart7", "uart8"})) return Choice{"rcc.D2CCIP2R", 0, serial};
+  if (part == "lpuart1") return Choice{"rcc.D3CCIPR", 0, serial};
+  if (is({"i2c1", "i2c2", "i2c3"})) return Choice{"rcc.D2CCIP2R", 12, i2c};
+  if (part == "i2c4") return Choice{"rcc.D3CCIPR", 8, i2c};
+  if (is({"spi1", "spi2", "spi3"})) return Choice{"rcc.D2CCIP1R", 12, {{Hsi, 4}}};
+  if (is({"spi4", "spi5"})) return Choice{"rcc.D2CCIP1R", 16, spi};
+  if (part == "spi6") return Choice{"rcc.D3CCIPR", 28, spi};
+  if (part == "lptim1") return Choice{"rcc.D2CCIP2R", 28, timer};
+  if (part == "lptim2") return Choice{"rcc.D3CCIPR", 10, timer};
+  if (is({"lptim3", "lptim4", "lptim5"})) return Choice{"rcc.D3CCIPR", 13, timer};
+  if (is({"adc1", "adc2", "adc3"})) return Choice{"rcc.D3CCIPR", 16, {{Bus, 0}, {Hsi, 2}}};  // CKMODE = 3, or 0
+  if (part.starts_with("fdcan")) return Choice{"rcc.D2CCIP1R", 28, {{Hse, 0}}};
+  return std::nullopt;
+}
 std::optional<Choice> choice(const Manual& manual, const std::string& part) {
   using enum Source;
+  if (manual.board == "nucleo_f446re") return std::nullopt;
+  if (manual.board == "nucleo_f767zi") return choice_f7(part);
+  if (manual.board == "nucleo_h743zi") return choice_h7(part);
   const auto field = [&](const std::vector<std::pair<std::string, unsigned>>& fields) -> std::optional<unsigned> {
     for (const auto& [name, shift] : fields) {
       if (name == part) return shift;
@@ -109,6 +150,10 @@ struct Probe {
 };
 
 void start_oscillators(TestBoard& board) {
+  if (board.has("rcc.D1CFGR")) {
+    board.set("rcc.CR", 1 | 1u << 16);  // and the HSE
+    return void(board.wait("rcc.CR", 1u << 2 | 1u << 17, 1u << 2 | 1u << 17));
+  }
   const bool old = board.has("rcc.CFGR3") || board.has("rcc.CIR");  // F0, F1, F3: HSION is the first bit
   const bool l0 = !old && board.has("pwr.CR");
   const uint32_t hsi = old || l0 ? 1 : 1u << 8;
@@ -228,7 +273,19 @@ Probe i2c_probe(TestBoard& known, const std::string& part) {
 
 Probe spi_probe(TestBoard& known, const std::string& part) {
   const std::string s = part + ".";
-  return {"sends a byte", [s, v1 = known.has("exti.IMR") && !known.has("rcc.CFGR3")](TestBoard& board) {
+  if (known.has(s + "CFG1")) {
+    return {"sends a byte", [s](TestBoard& board) {
+              board.write(s + "CFG1", 7 | 7u << 16 | 2u << 28);
+              board.write(s + "CFG2", 1u << 22 | 1u << 26);  // MASTER, SSM
+              board.write(s + "CR2", 1);
+              board.write(s + "IER", 1u << 3);
+              board.write(s + "CR1", 1u << 12 | 1);
+              board.write(s + "TXDR", 0x5A, 1);
+              board.set(s + "CR1", 1u << 9);
+            }};
+  }
+  const bool v1 = known.has("exti.IMR") && !known.has("rcc.CFGR3") && !known.has("lptim1.CR");
+  return {"sends a byte", [s, v1](TestBoard& board) {
             board.write(s + "CR2", v1 ? 1u << 6 : 0x1700 | 1u << 6);
             board.write(s + "CR1", 1u << 2 | 7u << 3 | 1u << 8 | 1u << 9);
             board.set(s + "CR1", 1u << 6);
@@ -236,8 +293,16 @@ Probe spi_probe(TestBoard& known, const std::string& part) {
           }};
 }
 
-Probe adc_probe(TestBoard& known, const std::string& part) {
+Probe adc_probe(TestBoard& known, const std::string& part, Source source) {
   const std::string a = part + ".";
+  if (known.has(a + "CR2") && known.has("rcc.AHB1ENR")) {
+    return {"converts", [a](TestBoard& board) {
+              board.write(a + "CR2", 1);
+              board.write(a + "SMPR2", 7);
+              board.write(a + "CR1", 1u << 5);
+              board.write(a + "CR2", 1 | 1u << 30);
+            }};
+  }
   if (known.has(a + "CR2")) {
     return {"converts", [a](TestBoard& board) {
               board.set("rcc.CFGR", 3u << 14);
@@ -249,16 +314,18 @@ Probe adc_probe(TestBoard& known, const std::string& part) {
               board.write(a + "CR2", 1 | 7u << 17 | 1u << 20 | 1u << 22);
             }};
   }
-  return {"converts", [a, part, small = known.has(a + "CHSELR")](TestBoard& board) {
+  return {"converts", [a, part, source, small = known.has(a + "CHSELR")](TestBoard& board) {
             const int number = part.back() - '0';
             const auto common = [&](const char* name) { return board.has(std::string(name) + ".CCR"); };
-            const std::string its_common = common("adc_common")             ? "adc_common"
+            const std::string its_common = number == 3 && common("adc3_common") ? "adc3_common"
+                                           : common("adc_common")           ? "adc_common"
                                            : number <= 2                    ? "adc12_common"
                                            : common("adc34_common") ? "adc34_common"
                                                                             : "adc345_common";
             board.clock({its_common});
             board.write(a + "CR", 1u << 28);
-            if (small) board.write(a + "CFGR2", 2u << 30); else board.write(its_common + ".CCR", 3u << 16);
+            if (small) board.write(a + "CFGR2", 2u << 30); else board.write(its_common + ".CCR", source == Source::Bus ? 3u << 16 : 0);
+            if (board.has(a + "PCSEL")) board.write(a + "PCSEL", 1u << 1);
             board.run_us(20);
             board.set(a + "CR", 1);
             board.wait(a + "ISR", 1, 1);
@@ -275,14 +342,35 @@ Probe adc_probe(TestBoard& known, const std::string& part) {
           }};
 }
 
-Probe dma_probe(const std::string& part) {
+std::vector<Probe> dma_probe(TestBoard& known, const std::string& part) {
   const std::string d = part + ".";
-  return {"copies memory", [d](TestBoard& board) {
-            board.write(d + "CPAR1", 0x0800'0000);
-            board.write(d + "CMAR1", 0x2000'0400);
-            board.write(d + "CNDTR1", 500);
-            board.write(d + "CCR1", 1u << 14 | 1u << 7 | 1u << 6 | 1u << 1 | 1);
-          }};
+  if (part == "mdma") {
+    return {{"copies memory", [d](TestBoard& board) {
+               board.write(d + "C3SAR", 0x0800'0000);
+               board.write(d + "C3DAR", 0x2400'0400);
+               board.write(d + "C3BNDTR", 0x1'0000);
+               // Both addresses go up by words, 128 bytes a buffer; one request is for the whole block.
+               board.write(d + "C3TCR", 2 | 2u << 2 | 2u << 4 | 2u << 6 | 2u << 8 | 2u << 10 | 127u << 18 | 1u << 28 | 1u << 30);
+               board.write(d + "C3CR", 1u << 2 | 1);
+               board.write(d + "C3CR", 1u << 2 | 1 | 1u << 16);
+             }}};
+  }
+  if (known.has(d + "S1CR")) {
+    if (part == "dma1" && !known.has("mdma.GISR0")) return {};  // no copies from memory to memory
+    return {{"copies memory", [d, h7 = known.has("mdma.GISR0")](TestBoard& board) {
+               board.write(d + "S1PAR", 0x0800'0000);
+               board.write(d + "S1M0AR", h7 ? 0x2400'0400 : 0x2000'0400);
+               board.write(d + "S1NDTR", 500);
+               board.write(d + "S1CR", 2u << 6 | 1u << 10 | 1u << 4);
+               board.set(d + "S1CR", 1);
+             }}};
+  }
+  return {{"copies memory", [d, h7 = part == "bdma1"](TestBoard& board) {
+             board.write(d + "CPAR1", h7 ? 0x3800'0000 : 0x0800'0000);
+             board.write(d + "CMAR1", h7 ? 0x3800'0400 : 0x2000'0400);
+             board.write(d + "CNDTR1", 500);
+             board.write(d + "CCR1", 1u << 14 | 1u << 7 | 1u << 6 | 1u << 1 | 1);
+           }}};
 }
 
 Probe can_probe(TestBoard& known, const std::string& part) {
@@ -300,6 +388,20 @@ Probe can_probe(TestBoard& known, const std::string& part) {
               board.write(c + "IER", 1u << 1);
               board.write(c + "MCR", 0);
               board.wait(c + "MSR", 1, 0);
+              board.run_ms(1);
+            },
+            [part](TestBoard& board) { board.receive(part, {0, 0, 1, 0x23, 0}); }};
+  }
+  if (known.has("rcc.D1CFGR")) {
+    return {"receives a frame",
+            [c](TestBoard& board) {
+              board.write(c + "CCCR", 1);
+              board.write(c + "CCCR", 3);
+              board.write(c + "NBTP", 3u << 25 | 12u << 8 | 1);  // 500 kbit/s
+              board.write(c + "RXF0C", 0x100 | 3u << 16);        // for all, as GFC says
+              board.write(c + "IE", 1);
+              board.write(c + "ILE", 1);
+              board.write(c + "CCCR", 0);
               board.run_ms(1);
             },
             [part](TestBoard& board) { board.receive(part, {0, 0, 1, 0x23, 0}); }};
@@ -325,9 +427,10 @@ std::vector<Probe> probes_of(TestBoard& known, const std::string& part, Source s
   if (is_a(part, {"usart", "uart", "lpuart"})) return {serial_probe(known, part)};
   if (part.starts_with("i2c")) return {i2c_probe(known, part)};
   if (part.starts_with("spi")) return {spi_probe(known, part)};
-  if (part.starts_with("adc") && part.size() == 4) return {adc_probe(known, part)};
-  if (part.starts_with("dma") && part.size() == 4) return {dma_probe(part)};
-  if (is_a(part, {"can", "fdcan"})) return {can_probe(known, part)};
+  if (part.starts_with("adc") && part.size() == 4) return {adc_probe(known, part, source)};
+  if (part.starts_with("dmamux") || part == "dma2d") return {};
+  if (is_a(part, {"dma", "bdma", "mdma"})) return dma_probe(known, part);
+  if (is_a(part, {"can", "fdcan"})) return part == "can2" || part == "fdcan_ccu" ? std::vector<Probe>{} : std::vector{can_probe(known, part)};  // its filters are CAN1's
   return {};
 }
 
@@ -607,7 +710,19 @@ struct Work {
   std::string status;
   uint32_t mask, busy;  // of the status, while it isn't over
   bool from_outside = false;  // and is lost without a clock
+  bool starts_over = false;   // after a pause, instead of taking the rest of its time
+  // Where RCC chooses its clock, with a source that runs and one that doesn't.
+  std::string choice = {};
+  uint32_t runs = 0, stands = 0;
 };
+
+// Another machine that goes on from a snapshot.
+std::unique_ptr<TestBoard> another(const std::string& name, TestBoard& board) {
+  auto other = std::make_unique<TestBoard>(name);
+  other->run_us(3);
+  other->system().restore(board.system().save());
+  return other;
+}
 
 // Each takes between 5 us and 3 ms.
 std::vector<Work> works() {
@@ -669,6 +784,51 @@ std::vector<Work> works() {
     board.write("adc_common.CCR", 3u << 16);
     board.run_us(20);
   };
+  const auto h7_on_hsi = [](TestBoard& board) {
+    start_oscillators(board);
+    board.write("rcc.D3CCIPR", 2u << 16);
+    board.write("rcc.D2CCIP1R", 4u << 12);
+  };
+  const auto h7_adc = [h7_on_hsi](TestBoard& board) {
+    h7_on_hsi(board);
+    board.write("adc1.CR", 1u << 28);
+    board.run_us(20);
+    board.set("adc1.CR", 1);
+    board.wait("adc1.ISR", 1, 1);
+    board.write("adc1.PCSEL", 1u << 1);
+    board.write("adc1.SQR1", 1u << 6);
+    board.write("adc1.SMPR1", 7u << 3);
+  };
+  const auto h7_calibrates = [h7_on_hsi](TestBoard& board) {
+    h7_on_hsi(board);
+    board.write("adc1.CR", 1u << 28);
+    board.run_us(20);
+  };
+  const auto h7_spi = [h7_on_hsi](TestBoard& board) {
+    h7_on_hsi(board);
+    board.write("spi1.CFG1", 7 | 7u << 16 | 7u << 28);
+    board.write("spi1.CFG2", 1u << 22 | 1u << 26);
+    board.write("spi1.CR2", 1);
+    board.write("spi1.CR1", 1u << 12 | 1);
+    board.write("spi1.TXDR", 0x5A, 1);
+  };
+  const auto h7_can = [](TestBoard& board) {
+    start_oscillators(board);
+    can_probe(board, "fdcan1").start(board);
+    board.write("fdcan1.CCCR", 1);
+    board.write("fdcan1.CCCR", 3);
+    board.write("fdcan1.TXBC", 0x200 | 2u << 24);
+    board.write("fdcan1.CCCR", 0);
+    board.run_ms(1);
+    board.write(0x4000'AC00 + 0x200, 0x123u << 18);
+    board.write(0x4000'AC00 + 0x204, 0);
+  };
+  const auto copies = [](const std::string& part) {
+    return [part](TestBoard& board) {
+      dma_probe(board, part).front().start(board);
+    };
+  };
+  const auto none = [](TestBoard&) {};
   const auto two_bytes = [](TestBoard& board) {
     board.write("usart2.TDR", 1);
     board.write("usart2.TDR", 2);
@@ -686,8 +846,22 @@ std::vector<Work> works() {
       {"stm32f4_disco", "can1", can, store("can1.TI0R", 0x123u << 21 | 1), "can1.TSR", 1, 0},
       {"nucleo_g474re", "fdcan1", fdcan, store("fdcan1.TXBAR", 1), "fdcan1.TXBTO", 1, 0},
       {"stm32f4_disco", "adc1", adc, [](TestBoard& board) { board.set("adc1.CR2", 1u << 30); }, "adc1.SR", 2, 0},
-      {"nucleo_l476rg", "adc1", adc_v3, [](TestBoard& board) { board.set("adc1.CR", 1u << 2); }, "adc1.ISR", 4, 0},
+      {"nucleo_l476rg", "adc1", adc_v3, [](TestBoard& board) { board.set("adc1.CR", 1u << 2); }, "adc1.ISR", 4, 0, false, true},
       {"nucleo_l476rg", "adc1", calibrates, [](TestBoard& board) { board.set("adc1.CR", 1u << 31); }, "adc1.CR", 1u << 31, 1u << 31},
+      {"nucleo_f767zi", "usart2", usart_v2, store("usart2.TDR", 1), "usart2.ISR", 1u << 6, 0, false, false, "rcc.DCKCFGR2", 0, 3u << 2},
+      {"nucleo_f767zi", "adc1", adc, [](TestBoard& board) { board.set("adc1.CR2", 1u << 30); }, "adc1.SR", 2, 0},
+      {"nucleo_h743zi", "usart2", [usart_v2](TestBoard& board) { start_oscillators(board); usart_v2(board); }, store("usart2.TDR", 1), "usart2.ISR", 1u << 6, 0,
+       false, false, "rcc.D2CCIP2R", 0, 5},
+      {"nucleo_h743zi", "spi1", h7_spi, [](TestBoard& board) { board.set("spi1.CR1", 1u << 9); }, "spi1.SR", 1u << 3, 0, false, false, "rcc.D2CCIP1R", 4u << 12, 3u << 12},
+      {"nucleo_h743zi", "adc1", h7_adc, [](TestBoard& board) { board.set("adc1.CR", 1u << 2); }, "adc1.ISR", 4, 0, false, true, "rcc.D3CCIPR", 2u << 16, 3u << 16},
+      {"nucleo_h743zi", "adc1", h7_calibrates, [](TestBoard& board) { board.set("adc1.CR", 1u << 31); }, "adc1.CR", 1u << 31, 1u << 31, false, false, "rcc.D3CCIPR",
+       2u << 16, 3u << 16},
+      {"nucleo_h743zi", "fdcan1", h7_can, store("fdcan1.TXBAR", 1), "fdcan1.TXBTO", 1, 0, false, false, "rcc.D2CCIP1R", 0, 3u << 28},
+      {"stm32f4_disco", "dma2", none, copies("dma2"), "dma2.LISR", 1u << 11, 0},
+      {"nucleo_l476rg", "dma1", none, copies("dma1"), "dma1.ISR", 1u << 1, 0},
+      {"nucleo_h743zi", "dma1", none, copies("dma1"), "dma1.LISR", 1u << 11, 0},
+      {"nucleo_h743zi", "bdma1", none, copies("bdma1"), "bdma1.ISR", 1u << 1, 0},
+      {"nucleo_h743zi", "mdma", none, copies("mdma"), "mdma.C3ISR", 1u << 1, 0},
   };
 }
 
@@ -717,6 +891,61 @@ TEST_CASE("stm32 clocks: what a part is at stands still without its clock, and i
     CHECK(is_busy(board));
     board.run_ms(3);
     CHECK_FALSE(is_busy(board));
+  }
+}
+
+// Whenever the clock stops, the rest of the time is the same; and so it is on another machine that
+// goes on from a snapshot of the pause.
+TEST_CASE("stm32 clocks: a pause at any time makes what a part is at later by the pause, and no more") {
+  constexpr Time kPause = 77'777;
+  for (const Work& work : works()) {
+    if (work.from_outside) continue;
+    INFO(work.board, ": ", work.part, " by ", work.status);
+    const auto make = [&] {
+      auto board = std::make_unique<TestBoard>(work.board);
+      board->clock({work.part});
+      work.prepare(*board);
+      return board;
+    };
+    const auto is_busy = [&](TestBoard& board) { return (board.peek(work.status) & work.mask) == work.busy; };
+    const auto end = [&](TestBoard& board, Time step) {
+      const Time limit = board.now() + 10'000'000;
+      while (is_busy(board) && !board.system().stopped() && board.now() < limit) board.run_ns(step);
+      return board.now();
+    };
+    const auto alone = make();
+    const std::vector<uint8_t> before = alone->system().save();
+    const Time start = alone->now();
+    work.begin(*alone);
+    const Time all = end(*alone, 50) - start;
+    REQUIRE(all > 5'000);
+    const Time step = std::max<Time>(all / 200, 50);
+    for (const bool kernel : {false, true}) {
+      if (kernel && work.choice.empty()) continue;
+      for (const Time off_at : {Time{0}, Time{100}, all / 7, all / 3, all / 2, all * 3 / 4, all - 2'000, all - 1'000}) {
+        CAPTURE(kernel);
+        CAPTURE(all);
+        CAPTURE(off_at);
+        auto board = make();
+        board->system().restore(before);
+        work.begin(*board);
+        board->run_ns(off_at);
+        const Time off = board->now();
+        if (kernel) board->write(work.choice, work.stands); else board->stop_clock(work.part);
+        board->run_ns(kPause / 2);
+        const auto other = another(work.board, *board);
+        other->run_ns(kPause - kPause / 2);
+        CHECK(is_busy(*other));
+        if (kernel) other->write(work.choice, work.runs); else other->clock({work.part});
+        // Each access to a register takes a cycle of the core, of 250 ns at most.
+        const Time tolerance = 3 * step + 1'000;
+        const Time expected = all + (other->now() - off) + (work.starts_over ? off - start : 0);
+        const Time took = end(*other, step) - start;
+        CHECK(took + tolerance >= expected);
+        CHECK(took <= expected + tolerance);
+        CHECK_FALSE(other->system().stopped());
+      }
+    }
   }
 }
 
@@ -765,11 +994,247 @@ TEST_CASE("stm32 clocks: a slave on SPI takes no data without its clock, and its
     board.stop_clock("spi1");
     board.run_ms(1);
     REQUIRE(board.sent("spi1").size() == 3);
+    // The second began with the clock, and with nothing to send.
     CHECK(board.sent("spi1")[2].frame == Frame{0, 9, COSTAR_SPI_OK, 0xC3, 0, 0xFF});
     board.clock({"spi1"});
     CHECK(board.read("spi1.DR", 1) == 1);
     CHECK((board.read("spi1.SR") & 1) == 0);
   }
+}
+
+// RM0433, 50.4.1: "the SPI slave is able to receive and send data even when the spi_pclk and spi_ker_ck
+// clock signals are inactive", and 50.6: its interrupt waits for spi_pclk.
+TEST_CASE("stm32h7 clocks: a slave on SPI needs none of the chip's clocks, but for its interrupt") {
+  for (const bool kernel_only : {true, false}) {
+    CAPTURE(kernel_only);
+    TestBoard board("nucleo_h743zi");
+    board.clock({"spi1"});
+    board.write("rcc.D2CCIP1R", 4u << 12);
+    board.write("spi1.CFG1", 7);
+    board.write("spi1.CFG2", 0);
+    board.write("spi1.IER", 1);  // RXP
+    board.write("spi1.CR1", 1);
+    board.write("spi1.TXDR", 0xA5, 1);
+    if (kernel_only) board.write("rcc.D2CCIP1R", 3u << 12); else board.stop_clock("spi1");
+    board.receive("spi1", {0, 7, COSTAR_SPI_SELECT, 0, 1, 0, 1, 0x55});
+    board.run_ms(1);
+    REQUIRE(board.sent("spi1").size() == 1);
+    CHECK(board.sent("spi1")[0].frame == Frame{0, 7, COSTAR_SPI_OK, 0xA5});
+    CHECK(board.irq(35) == kernel_only);
+    board.clock({"spi1"});
+    CHECK(board.irq(35));
+    CHECK(board.read("spi1.RXDR", 1) == 0x55);
+    CHECK(board.warnings() == 0);
+  }
+}
+
+TEST_CASE("stm32 clocks: a request that ends while MDMA has no clock is lost, and one that stays is served after it") {
+  for (const bool stays : {false, true}) {
+    CAPTURE(stays);
+    TestBoard board("nucleo_h743zi");
+    board.clock({"mdma", "dma1"});
+    // MDMA's channel 0 copies a word for each end of DMA1's stream 0 (request 0).
+    board.write(0x2400'0000, 0x1234'5678);
+    board.write("mdma.C0SAR", 0x2400'0000);
+    board.write("mdma.C0DAR", 0x2400'0100);
+    board.write("mdma.C0BNDTR", 4);
+    board.write("mdma.C0TBR", 0);
+    board.write("mdma.C0TCR", 2u << 4 | 2u << 6 | 3u << 18);
+    board.write("mdma.C0CR", 1);
+    board.stop_clock("mdma");
+    board.write("dma1.S0PAR", 0x2400'0000);
+    board.write("dma1.S0M0AR", 0x2400'0200);
+    board.write("dma1.S0NDTR", 4);
+    board.write("dma1.S0CR", 2u << 6 | 1u << 4 | 1);
+    board.wait("dma1.LISR", 1u << 5, 1u << 5);
+    if (!stays) board.write("dma1.LIFCR", 1u << 5);
+    board.run_us(10);
+    board.clock({"mdma"});
+    board.run_us(10);
+    CHECK(board.read(0x2400'0100) == (stays ? 0x1234'5678 : 0));
+    CHECK_FALSE(board.system().stopped());
+  }
+}
+
+TEST_CASE("stm32h7 clocks: MDMA moves nothing while its clock is off, and then after the rest of the buffer's time") {
+  TestBoard board("nucleo_h743zi");
+  board.clock({"mdma"});
+  board.write(0x2400'0000, 0x1234'5678);
+  board.write("mdma.C0SAR", 0x2400'0000);
+  board.write("mdma.C0DAR", 0x2400'0400);
+  board.write("mdma.C0BNDTR", 128);
+  board.write("mdma.C0TCR", 2 | 2u << 2 | 127u << 18 | 1u << 28 | 1u << 30);  // bytes, 128 for one request
+  board.write("mdma.C0CR", 1);
+  const auto copied = [&] { return board.read(0x2400'0400) == 0x1234'5678; };
+  board.write("mdma.C0CR", 1 | 1u << 16);
+  const Time start = board.now();
+  while (!copied()) board.run_ns(10);
+  const Time all = board.now() - start;
+  REQUIRE(all > 300);
+
+  board.write(0x2400'0400, 0);
+  board.write("mdma.C0IFCR", 0x1F);
+  board.write("mdma.C0BNDTR", 128);
+  board.write("mdma.C0SAR", 0x2400'0000);
+  board.write("mdma.C0DAR", 0x2400'0400);
+  board.write("mdma.C0CR", 1);
+  board.write("mdma.C0CR", 1 | 1u << 16);
+  board.run_ns(all / 2);
+  board.stop_clock("mdma");
+  board.run_ms(1);
+  CHECK_FALSE(copied());
+  board.clock({"mdma"});
+  CHECK_FALSE(copied());
+  board.run_ns(all * 3 / 4);
+  CHECK(copied());
+}
+
+// CFG2.MSSI: 15 clocks of 4 us from NSS to the first data frame.  The data comes late, and part of
+// the pause is over before the clock stops.
+TEST_CASE("stm32h7 clocks: the pause after NSS stands still without a clock, also before there is data") {
+  for (const bool kernel : {true, false}) {
+    CAPTURE(kernel);
+    TestBoard board("nucleo_h743zi");
+    board.clock({"spi1"});
+    board.write("rcc.D2CCIP1R", 4u << 12);  // the HSI, 64 MHz
+    board.write("spi1.CFG1", 7u << 28 | 7);
+    board.write("spi1.CFG2", 1u << 29 | 1u << 22 | 15);  // SSOE, master
+    board.write("spi1.CR2", 1);                          // one data frame
+    board.write("spi1.CR1", 1);
+    board.set("spi1.CR1", 1u << 9);
+    board.run_us(20);
+    if (kernel) board.write("rcc.D2CCIP1R", 3u << 12); else board.stop_clock("spi1");
+    board.run_ms(1);
+    if (kernel) board.write("rcc.D2CCIP1R", 4u << 12); else board.clock({"spi1"});
+    board.write("spi1.TXDR", 0x5A, 1);
+    const Time rest = board.wait("spi1.SR", 1u << 3, 1u << 3, 1000, 100);  // EOT
+    CHECK(static_cast<double>(rest) == doctest::Approx(60'000 - 20'000 + 32'000).epsilon(0.02));
+  }
+}
+
+TEST_CASE("stm32h7 clocks: a transfer on SPI begins with whichever of its two clocks comes last") {
+  for (const bool kernel_last : {true, false}) {
+    CAPTURE(kernel_last);
+    TestBoard board("nucleo_h743zi");
+    board.clock({"spi1"});
+    board.write("rcc.D2CCIP1R", 3u << 12);  // no clock
+    board.write("spi1.CFG1", 7);
+    board.write("spi1.CFG2", 1u << 26 | 1u << 22);
+    board.write("spi1.CR2", 1);
+    board.write("spi1.CR1", 1u << 12);  // SSI
+    board.write("spi1.CR1", 1u << 12 | 1);
+    board.write("spi1.TXDR", 0x5A, 1);
+    board.set("spi1.CR1", 1u << 9);
+    board.stop_clock("spi1");
+    if (!kernel_last) board.write("rcc.D2CCIP1R", 4u << 12);
+    board.run_us(100);
+    board.clock({"spi1"});
+    if (kernel_last) board.write("rcc.D2CCIP1R", 4u << 12);
+    board.wait("spi1.SR", 1u << 3, 1u << 3, 10);  // EOT
+  }
+}
+
+// RM0090, 22.4: 0x7F - T[6:0] counts of 4096 * 2^WDGTB clocks each.
+TEST_CASE("stm32 clocks: the window watchdog doesn't lose what is over of a count when its clock changes") {
+  struct Case {
+    const char* board;
+    unsigned irq;
+    uint32_t config;       // the longest count, EWI
+    Time count_us;         // with the clock after a reset
+    const char* divider;   // of its bus
+    uint32_t half;         // the clock
+  };
+  for (const Case& c : {Case{"stm32f4_disco", 0, 0x7F | 3u << 7 | 1u << 9, 2048, "rcc.CFGR", 4u << 10},
+                        Case{"nucleo_h743zi", 0, 0x7F | 7u << 11 | 1u << 9, 8192, "rcc.D1CFGR", 4u << 4}}) {
+    CAPTURE(c.board);
+    TestBoard first(c.board);
+    first.clock({"wwdg"});
+    first.write("wwdg.CFR", c.config);
+    first.write("wwdg.CR", 0x80 | 0x42);
+    // Halfway through each count of two, the clock is halved, and later as fast again.
+    first.run_us(c.count_us / 2);
+    first.write(c.divider, c.half);
+    const auto second = another(c.board, first);
+    TestBoard& board = *second;
+    const unsigned resets = board.core().resets;
+    board.run_us(c.count_us);
+    CHECK(board.read("wwdg.CR") == (0x80 | 0x41));
+    board.run_us(c.count_us);
+    board.write(c.divider, 0);
+    CHECK(board.read("wwdg.CR") == (0x80 | 0x41));
+    CHECK_FALSE(board.irq(c.irq));
+    board.run_us(c.count_us / 2 - 20);
+    CHECK_FALSE(board.irq(c.irq));
+    board.run_us(40);
+    CHECK(board.irq(c.irq));
+    // Without a clock it stands still, and with one it resets the chip.
+    board.stop_clock("wwdg");
+    board.run_ms(100);
+    CHECK(board.core().resets == resets);
+    board.clock({"wwdg"});
+    CHECK(board.read("wwdg.CR") == (0x80 | 0x40));
+    board.run_us(c.count_us - 60);
+    CHECK(board.core().resets == resets);
+    board.run_us(80);
+    CHECK(board.core().resets == resets + 1);
+  }
+}
+
+TEST_CASE("stm32h7 clocks: FDCAN's timestamps stand still without its clock, and go on from there") {
+  TestBoard first("nucleo_h743zi");
+  start_oscillators(first);
+  first.clock({"fdcan1"});
+  first.write("fdcan1.CCCR", 1);
+  first.write("fdcan1.CCCR", 3);
+  first.write("fdcan1.NBTP", 3u << 25 | 12u << 8 | 1);  // 2 us a bit
+  first.write("fdcan1.TSCC", 1);
+  first.write("fdcan1.IE", 1u << 16);  // TSW
+  first.write("fdcan1.ILE", 1);
+  first.write("fdcan1.CCCR", 0);
+  first.write("fdcan1.TSCV", 0);
+  first.run_us(2'001);
+  CHECK(first.read("fdcan1.TSCV") == 1000);
+  first.write("rcc.D2CCIP1R", 3u << 28);
+  first.run_ms(5);
+  const auto second = another("nucleo_h743zi", first);
+  TestBoard& board = *second;
+  const auto stamp = [&] { return board.read("fdcan1.TSCV"); };
+  CHECK(stamp() == 1000);
+  board.stop_clock("fdcan1");
+  board.run_ms(5);
+  board.clock({"fdcan1"});
+  CHECK(stamp() == 1000);
+  board.write("rcc.D2CCIP1R", 0);
+  board.run_us(2'000);
+  CHECK(stamp() == 2000);
+  // To the wrap, 65536 bits after the start; the interrupt comes with it.
+  board.run_us(2 * (65'536 - 2'000) - 10);
+  CHECK_FALSE(board.irq(19));
+  board.run_us(20);
+  CHECK(board.irq(19));
+  CHECK(stamp() < 10);
+}
+
+// The mode tables' entry for these: every mode is sleep.
+TEST_CASE("stm32 clocks: an F4, F7 or H7 only sleeps in every mode, and warns of standby") {
+  for (const auto& [name, reg, standby] : {std::tuple{"stm32f4_disco", "pwr.CR", 2u}, {"nucleo_f767zi", "pwr.CR1", 2u}, {"nucleo_h743zi", "pwr.CPUCR", 7u}}) {
+    CAPTURE(name);
+    TestBoard board(name);
+    board.clock({"pwr", "tim2"});
+    board.write("tim2.CR1", 1);
+    board.write(reg, 0);
+    CHECK(board.warnings() == 0);
+    board.write(reg, standby);
+    CHECK(board.warnings("the chip will only sleep") == 1);
+    board.sleep_deeply();
+    const uint32_t count = board.read("tim2.CNT");
+    board.run_ms(1);
+    CHECK(board.read("tim2.CNT") > count + 1'000);
+  }
+  TestBoard board("nucleo_l476rg");
+  board.clock({"pwr"});
+  board.write("pwr.CR1", 3);
+  CHECK(board.warnings() == 0);
 }
 
 // A message without data only says that chip select moved, or asks for nothing.  Both come
@@ -869,8 +1334,30 @@ std::vector<Cancelled> cancelled() {
       board.write(part + ".DLEN", 512);
     };
   };
+  const auto h7_spi = [](TestBoard& board) {
+    board.write("rcc.D2CCIP1R", 4u << 12);
+    board.write("spi1.CFG1", 7u << 28 | 7);
+    board.write("spi1.CFG2", 1u << 26 | 1u << 22);
+    board.write("spi1.CR2", 1);
+    board.write("spi1.CR1", 1u << 12 | 1);
+    board.write("spi1.TXDR", 0x5A, 1);
+  };
+  const auto h7_adc = [](TestBoard& board) {
+    start_oscillators(board);
+    board.write("rcc.D3CCIPR", 2u << 16);
+    board.write("adc1.CR", 1u << 28);
+    board.run_us(20);
+    board.set("adc1.CR", 1);
+    board.wait("adc1.ISR", 1, 1);
+    board.write("adc1.SMPR1", 7);
+  };
+  const auto set = [](const std::string& reg, uint32_t bits) -> Step { return [=](TestBoard& board) { board.set(reg, bits); }; };
   const uint32_t kRead = 1u << 26 | 1u << 24 | 1u << 8 | 0x9F;
   return {
+      {"SPE", "nucleo_h743zi", "spi1", h7_spi, set("spi1.CR1", 1u << 9), store("rcc.D2CCIP1R", 3u << 12), off_and_on("spi1.CR1"),
+       store("rcc.D2CCIP1R", 4u << 12), "spi1.SR", 1u << 3, 0},
+      {"ADSTP", "nucleo_h743zi", "adc1", h7_adc, set("adc1.CR", 1u << 2), store("rcc.D3CCIPR", 3u << 16), set("adc1.CR", 1u << 4),
+       store("rcc.D3CCIPR", 2u << 16), "adc1.ISR", 1u << 2, 0},
       {"RTOEN", "nucleo_g071rb", "usart2", serial("usart2", 139), byte_to("usart2"), choose("rcc.CCIPR", 2, 3), store("usart2.CR2", 0),
        choose("rcc.CCIPR", 2, 0), "usart2.ISR", 1u << 11, 0},
       {"UE", "nucleo_g071rb", "usart2", serial("usart2", 139), byte_to("usart2"), choose("rcc.CCIPR", 2, 3), off_and_on("usart2.CR1"),
@@ -1135,4 +1622,27 @@ TEST_CASE("stm32 clocks: a copy by DMA takes the rest of its interval after a pa
     CHECK(worked >= whole - 1'000);
     CHECK(worked <= whole + 1'000);
   }
+}
+
+TEST_CASE("stm32 clocks: a converter has no clock any more once a reset takes the choice of it away") {
+  TestBoard board("nucleo_l476rg");
+  board.clock({"adc1", "adc_common"});
+  const auto start = [&board] {
+    board.write("adc1.CR", 0);
+    board.write("adc1.CR", 1u << 28);
+    board.run_us(20);
+    board.set("adc1.CR", 1);
+    board.run_us(20);
+    board.set("adc1.CR", 1u << 2);
+    board.run_ms(1);
+    return (board.read("adc1.ISR") & 1u << 2) != 0;  // EOC
+  };
+  board.write("adc_common.CCR", 1u << 16);  // CKMODE: the bus's clock
+  CHECK(start());
+  board.write("rcc.AHB2RSTR", 1u << 13);
+  board.write("rcc.AHB2RSTR", 0);
+  CHECK_FALSE(start());
+  board.write("adc_common.CCR", 1u << 16);
+  CHECK(start());
+  CHECK_FALSE(board.system().stopped());
 }

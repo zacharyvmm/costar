@@ -29,7 +29,7 @@ enum SlaveMode : uint32_t { kEncoder1 = 1, kEncoder2 = 2, kEncoder3 = 3, kReset 
 // SR, and DIER's interrupt enables; its DMA enables are 8 bits higher.
 constexpr uint32_t kUpdate = bit(0), kCommutation = bit(5), kTrigger = bit(6), kBreak = bit(7);
 constexpr uint32_t kCaptures = 0x1E;
-constexpr uint32_t flag_of(unsigned channel) { return bit(channel + 1); }
+constexpr uint32_t flag_of(unsigned channel) { return bit(channel < 4 ? channel + 1 : channel + 12); }
 constexpr uint32_t overcapture_of(unsigned channel) { return bit(channel + 9); }
 // BDTR
 constexpr uint32_t kBreakOn = bit(12), kBreakActiveHigh = bit(13), kAutomaticOutput = bit(14), kMainOutput = bit(15);
@@ -40,13 +40,27 @@ constexpr unsigned kUpdateDma = 0, kCommutationDma = 5, kTriggerDma = 6;
 constexpr std::array<Trigger, 2> kTriggerOutputs = {Trigger::Output, Trigger::Output2};
 
 std::string layout_of(const PeripheralSpec& spec) {
-  static constexpr std::string_view kLayouts[] = {"f4", "l0", "f3", "l4", "wb", "g0", "g4", "h7"};
+  static constexpr std::string_view kLayouts[] = {"f4", "l0", "f3", "l4", "wb", "g0", "g4", "f746", "f767", "h7"};
   std::string layout = text_param(spec, "layout", "f4");
   if (std::ranges::find(kLayouts, layout) == std::end(kLayouts)) {
-    throw std::invalid_argument(spec.name + ": layout must be f4, l0, f3, l4, wb, g0, g4 or h7");
+    throw std::invalid_argument(spec.name + ": layout must be f4, l0, f3, l4, wb, g0, g4, f746, f767 or h7");
   }
   return layout;
 }
+
+// Channels 5 and 6 of an advanced timer: they compare, but have no pin.
+struct InnerChannels {
+  uint32_t mode, compare5, compare6;  // CCMR3, CCR5, CCR6; CCMR3 is 0 without them
+};
+InnerChannels inner_channels(const PeripheralSpec& spec) {
+  const std::string layout = layout_of(spec);
+  const bool exist = flag_param(spec, "advanced", false) && int_param(spec, "channels", 4) == 4 && layout != "f4" && layout != "l0";
+  if (!exist) return {};
+  return layout == "g4" ? InnerChannels{0x50, 0x48, 0x4C} : InnerChannels{0x54, 0x58, 0x5C};
+}
+
+// The F7's timers have the later ones' channels and modes, but choose inputs as the F4's do.
+bool is_f7(const std::string& layout) { return layout == "f746" || layout == "f767"; }
 
 // The register that chooses what an input is connected to.
 uint32_t selection_register(const std::string& layout) {
@@ -62,10 +76,17 @@ void add_extensions(Registers& all, const PeripheralSpec& spec, int64_t channels
     return;
   }
   const bool is_g4 = layout == "g4";
-  if (advanced && channels == 4) {
-    all.push_back({is_g4 ? 0x50u : 0x54u, "CCMR3"});
-    all.push_back({is_g4 ? 0x48u : 0x58u, "CCR5"});
-    all.push_back({is_g4 ? 0x4Cu : 0x5Cu, "CCR6"});
+  if (const InnerChannels inner = inner_channels(spec); inner.mode != 0) {
+    all.push_back({inner.mode, "CCMR3"});
+    all.push_back({inner.compare5, "CCR5"});
+    all.push_back({inner.compare6, "CCR6"});
+  }
+  if (is_f7(layout)) {
+    if (layout == "f767" && advanced) {
+      all.push_back({AF1, "AF1", 1});
+      all.push_back({AF2, "AF2", 1});
+    }
+    return;
   }
   // The F3's option register is for TIM16's input and the external triggers of the large ones.
   const bool has_selection = layout != "f3" || !text_param(spec, "clock_inputs", "").empty() || (advanced && channels == 4);
@@ -89,7 +110,8 @@ Registers table(const PeripheralSpec& spec) {
   const bool advanced = flag_param(spec, "advanced", false);
   Registers all = {{CR1, "CR1"}, {DIER, "DIER"}, {SR, "SR"}, {EGR, "EGR"}, {CNT, "CNT"}, {PSC, "PSC"},
                    {ARR, "ARR", wide ? 0xFFFF'FFFFu : 0xFFFFu}};
-  if (channels != 1 || advanced) all.push_back({CR2, "CR2"});
+  const bool has_control2 = advanced || channels == 0 || channels == 4 || (channels == 2 && !is_f7(layout_of(spec)));
+  if (has_control2) all.push_back({CR2, "CR2"});
   if (channels >= 2) all.push_back({SMCR, "SMCR"});
   if (channels >= 1) {
     all.push_back({CCMR1, "CCMR1"});
@@ -116,12 +138,15 @@ Registers table(const PeripheralSpec& spec) {
 Timer::Timer(Chip& chip, const PeripheralSpec& spec)
     : Model(chip, spec, table(spec)),
       channels_(static_cast<unsigned>(int_param(spec, "channels", 4))),
+      compares_(inner_channels(spec).mode != 0 ? 6 : channels_),
       max_(int_param(spec, "bits", 16) == 32 ? 0xFFFF'FFFFu : 0xFFFFu),
       advanced_(flag_param(spec, "advanced", false)),
       remap_(text_param(spec, "remap", "")),
-      selects_inputs_(layout_of(spec) != "f4"),
-      extended_(selects_inputs_ && layout_of(spec) != "l0"),
+      selects_inputs_(layout_of(spec) != "f4" && !is_f7(layout_of(spec))),
+      extended_(layout_of(spec) != "f4" && layout_of(spec) != "l0"),
       long_triggers_(layout_of(spec) == "g0" || layout_of(spec) == "g4" || layout_of(spec) == "h7"),
+      ccmr3_(inner_channels(spec).mode),
+      ccr_{CCR1, CCR1 + 4, CCR1 + 8, CCR4, inner_channels(spec).compare5, inner_channels(spec).compare6},
       dcr_(layout_of(spec) == "g4" ? 0x3DCu : uint32_t{DCR}),
       dmar_(layout_of(spec) == "g4" ? 0x3E0u : uint32_t{DMAR}),
       selection_(selection_register(layout_of(spec))),
@@ -179,6 +204,11 @@ void Timer::on_reset() {
   show_outputs();
 }
 
+// Its trigger outputs fall, for those that go on.
+void Timer::before_reset_alone() {
+  for (unsigned n = 0; n < kTriggerOutputs.size(); ++n) set_trigger_level(n, false);
+}
+
 void Timer::on_state(StateIo& io) {
   for (DmaRequest& line : dma_) line.state(io);
   io(clock_, ticks_, count_, prescaler_, reload_, compare_, repetitions_, references_, followed_, commutated_enables_,
@@ -230,7 +260,6 @@ void Timer::on_write(uint32_t reg, uint32_t value) {
   write_register(reg, value);
   masters(&Timer::listeners_changed);
   show_outputs();
-  follow_references();
   update_interrupts();
   reschedule();
 }
@@ -255,10 +284,6 @@ void Timer::write_register(uint32_t reg, uint32_t value) {
       reg_(reg) = value;
       return;
     }
-    case CCER:
-      if (extended_ && (value & (bit(16) | bit(20))) != 0) return unsupported("channels 5 and 6");
-      reg_(CCER) = value;
-      return;
     case OR:
       if (remap_.empty()) break;
       if (remap_ == "itr1" && bits(value, 10, 2) != 0) return unsupported("a trigger from Ethernet or USB (OR.ITR1_RMP)");
@@ -279,11 +304,12 @@ void Timer::write_register(uint32_t reg, uint32_t value) {
     return continue_burst();
   }
   if (reg == selection_ && selects_inputs_) return select_inputs(value);
-  if (reg >= CCR1 && reg <= CCR4) {
-    const unsigned channel = (reg - CCR1) / 4;
-    if (capture_source(channel) != 0) return;  // read-only
+  for (unsigned c = 0; c < compares_; ++c) {
+    if (reg != ccr_[c]) continue;
+    if (capture_source(c) != 0) return;  // read-only
+    if (c == 4 && bits(value, 29, 3) != 0) return unsupported("combining channel 5 with the outputs (CCR5.GC5C1 to GC5C3)");
     reg_(reg) = value & max_;
-    if (!compare_preloaded(channel)) compare_[channel] = reg_(reg);
+    if (!compare_preloaded(c)) compare_[c] = reg_(reg);
     return;
   }
   reg_(reg) = value;
@@ -314,7 +340,12 @@ void Timer::write_events(uint32_t value) {
   if ((value & kUpdate) != 0) start_again();
   for (unsigned c = 0; c < channels_; ++c) {
     if ((value & flag_of(c)) == 0) continue;
-    if (capture_source(c) != 0) capture(c); else match(c);
+    if (capture_source(c) != 0) {
+      capture(c);
+    } else {
+      drive_reference(c);
+      compare_event(c);
+    }
   }
   if ((value & kCommutation) != 0 && advanced_) commutate();
   if ((value & kTrigger) != 0) raise(kTrigger);
@@ -485,13 +516,28 @@ uint64_t Timer::counts_to(uint32_t events) const {
   } else {
     nearest = centre_aligned() ? std::max<uint64_t>(uint64_t{reload_} - count_, 1) : uint64_t{reload_} - count_ + 1;
   }
-  for (unsigned c = 0; c < channels_; ++c) {
+  for (unsigned c = 0; c < compares_; ++c) {
     if ((events & flag_of(c)) == 0 || capture_source(c) != 0) continue;
     const uint32_t target = compare_[c];
     if (!down() && target > count_) nearest = std::min(nearest, uint64_t{target} - count_);
     if (down() && target < count_) nearest = std::min(nearest, uint64_t{count_} - target);
   }
   return nearest;
+}
+
+// Which matches cause a channel's compare event, with its flag (RM0410 fig. 226, and the same in the other manuals):
+//
+//   CR1.CMS             CCR = 0   between   CCR = ARR   CCR > ARR
+//   0 (edge-aligned)    once a period, there            at its end
+//   1                   never     down      at the top  at the top
+//   2                   bottom    up        never       at the top
+//   3                   bottom    both      at the top  at the top
+//
+// So the top belongs to the way down, and the bottom to the way up: DIR has turned by then.
+// CMS says nothing of OCxREF, which acts on every match (compare).
+bool Timer::flags_matches() const {
+  const uint32_t centre = bits(reg_(CR1), 5, 2);
+  return centre == 0 || centre == 3 || (centre == 1) == down();
 }
 
 // Move the counter by at most counts_to(kAllEvents).
@@ -510,21 +556,17 @@ void Timer::step(uint64_t counts) {
     ended = wraps && count_ <= reload_;
     count_ = wraps ? 0 : static_cast<uint32_t>(sum);
   }
+  uint32_t overflown = 0;  // channels whose compare value the counter doesn't reach
   if (ended) {
     if (centre_aligned()) reg_(CR1) ^= kDown;
+    const bool flags_unreached = !centre_aligned() || down();
+    for (unsigned c = 0; c < compares_; ++c) overflown |= flags_unreached && compare_[c] > reload_ ? bit(c) : 0;
     end_of_count();
   }
-  const uint32_t centre = bits(reg_(CR1), 5, 2);
-  for (unsigned c = 0; c < channels_; ++c) {
-    if (capture_source(c) != 0) continue;
-    // Centre-aligned modes 1 and 2 flag matches only on the way down or up.
-    const bool counted_down = ended ? !down() : down();
-    const bool flagged = centre == 0 || centre == 3 || (centre == 1) == counted_down;
-    // A compare value that is never reached matches at the end of the count.
-    const bool matches = compare_[c] == count_ || (ended && centre == 0 && compare_[c] > reload_);
-    if (matches && flagged) match(c);
+  for (unsigned c = 0; c < compares_; ++c) {
+    if (capture_source(c) == 0) compare(c, (overflown & bit(c)) != 0);
   }
-  follow_references();
+  follow_trigger_levels();
 }
 
 void Timer::advance(uint64_t counts) {
@@ -538,7 +580,7 @@ void Timer::advance(uint64_t counts) {
 // The events that something outside the counter reacts to.
 uint32_t Timer::noticed() const {
   const uint32_t interrupts = reg_(DIER);
-  uint32_t events = (interrupts | interrupts >> 8) & kAllEvents;
+  uint32_t events = (interrupts | interrupts >> 8) & (kUpdate | kCaptures);
   for (unsigned n = 0; n < kTriggerOutputs.size(); ++n) {
     const uint32_t mode = master_mode(n);
     if (mode >= 2 && heard(kTriggerOutputs[n])) events |= mode == 2 ? kUpdate : kAllEvents;
@@ -593,8 +635,8 @@ void Timer::update_event(bool by_software) {
   if ((reg_(CR1) & kNoUpdates) != 0) return;
   prescaler_ = reg_(PSC);
   reload_ = reg_(ARR);
-  for (unsigned c = 0; c < channels_; ++c) {
-    if (capture_source(c) == 0) compare_[c] = reg_(CCR1 + 4 * c);
+  for (unsigned c = 0; c < compares_; ++c) {
+    if (capture_source(c) == 0) compare_[c] = reg_(ccr_[c]);
   }
   repetitions_ = has(RCR) ? bits(reg_(RCR), 0, extended_ && channels_ == 4 ? 16 : 8) : 0;
   if ((reg_(CR1) & kOnePulse) != 0 && !by_software) {
@@ -620,8 +662,19 @@ void Timer::start_again() {
   fire_outputs(0);
 }
 
-// The counter equals a channel's compare value.
-void Timer::match(unsigned channel) {
+// The counter has moved, or has ended without reaching the compare value.  Three things can
+// come of it, each by a rule of its own:
+//
+//   OCxREF changes            at every match (OCxM)
+//   the compare event: CCxIF  at the matches that CR1.CMS lets through, and at an end without one
+//   its requests              with every such event, though CCxIF is still set (compare_event)
+void Timer::compare(unsigned channel, bool unreached) {
+  const bool matches = compare_[channel] == count_;
+  if (matches && channel < channels_) drive_reference(channel);
+  if (unreached || (matches && flags_matches())) compare_event(channel);
+}
+
+void Timer::drive_reference(unsigned channel) {
   const uint32_t mask = bit(channel);
   switch (output_mode(channel)) {
     case kSetOnMatch: references_ |= mask; break;
@@ -629,12 +682,17 @@ void Timer::match(unsigned channel) {
     case kToggle: references_ ^= mask; break;
     default: break;
   }
+}
+
+// DMA, the interrupt and the trigger outputs are requested by the event.
+void Timer::compare_event(unsigned channel) {
   const uint32_t flag = flag_of(channel);
   reg_(SR) |= flag;
+  if (channel >= channels_) return;  // 5 or 6, which cause no more than this
   const bool dma_with_update = has(CR2) && (reg_(CR2) & kDmaOnUpdate) != 0;
   if ((reg_(DIER) & flag << 8) != 0 && !dma_with_update) request_dma(channel + 1);
   update_interrupts();
-  fire(static_cast<Trigger>(static_cast<unsigned>(Trigger::Capture1) + channel));
+  fire(static_cast<Trigger>(static_cast<unsigned>(Trigger::Capture1) + channel), kPulse);
   if (channel == 0) fire_outputs(3);
 }
 
@@ -669,9 +727,8 @@ void Timer::enable_counter(bool on) {
   restart_clock();
   reg_(CR1) ^= kOn;
   for (unsigned n = 0; n < kTriggerOutputs.size(); ++n) {
-    if (master_mode(n) == 1) trigger_levels_[n] = on;
+    if (master_mode(n) == 1) set_trigger_level(n, on);
   }
-  fire_outputs(1);
 }
 
 // CCxE, CCxNE and OCxM come into use, all at the same time.
@@ -685,16 +742,20 @@ void Timer::load_commutation() {
   for (unsigned c = 0; c < channels_; ++c) commutated_modes_[c] = register_mode(c);
 }
 
-// Triggers from OCxREF, and what they do on the way.
-void Timer::follow_references() {
+// A trigger output is a level when it is made from the counter's enable (1) or from OCxREF
+// (4 on), whose changes are its edges.  The others are pulses (fire_outputs).
+void Timer::follow_trigger_levels() {
   for (unsigned n = 0; n < kTriggerOutputs.size(); ++n) {
     const uint32_t mode = master_mode(n);
-    if (mode < 4 || mode - 4 >= channels_) continue;
-    const bool level = reference(mode - 4);
-    if (level == trigger_levels_[n]) continue;
-    trigger_levels_[n] = level;
-    fire(kTriggerOutputs[n]);
+    const bool from_reference = mode >= 4 && mode - 4 < channels_;
+    set_trigger_level(n, mode == 1 ? enabled() : from_reference && reference(mode - 4));
   }
+}
+
+void Timer::set_trigger_level(unsigned trigger_output, bool level) {
+  if (level == trigger_levels_[trigger_output]) return;
+  trigger_levels_[trigger_output] = level;
+  fire(kTriggerOutputs[trigger_output], level ? kRisingEdge : kFallingEdge);
 }
 
 // What makes TRGO (CR2.MMS), or TRGO2 (MMS2).
@@ -707,7 +768,7 @@ uint32_t Timer::master_mode(unsigned trigger_output) const {
 void Timer::fire_outputs(uint32_t mode) {
   if (!has(CR2)) return;
   for (unsigned n = 0; n < kTriggerOutputs.size(); ++n) {
-    if (master_mode(n) == mode) fire(kTriggerOutputs[n]);
+    if (master_mode(n) == mode) fire(kTriggerOutputs[n], kPulse);
   }
 }
 
@@ -727,15 +788,14 @@ bool Timer::listens(const TriggerSource& source, Trigger what, unsigned) const {
   return slave_mode() >= kReset || captures || (reg_(DIER) & (kTrigger | kTrigger << 8)) != 0;
 }
 
-void Timer::triggered(const TriggerSource& source, Trigger, unsigned) {
-  const auto& leader = static_cast<const Timer&>(source);
-  const uint32_t mode = leader.master_mode(0);
-  const bool is_level = mode == 1 || mode >= 4;
-  const bool level = !is_level || leader.trigger_levels_[0];
+// The gate is open while the trigger is high; everything else happens as it rises.
+void Timer::triggered(const TriggerSource&, Trigger, unsigned, Edges edges) {
   sync();
+  const bool rises = (edges & kRisingEdge) != 0;
   if (slave_mode() == kGated) {
-    set_gate(level);
-  } else if (level) {
+    if (rises) set_gate(true);
+    if ((edges & kFallingEdge) != 0) set_gate(false);
+  } else if (rises) {
     trigger_input();
   }
   show_outputs();
@@ -842,8 +902,7 @@ void Timer::edge(unsigned input, bool level) {
     const uint32_t source = capture_source(c);
     const bool is_source = (source == 1 && input == c) || (source == 2 && input == (c ^ 1));
     if (!is_source || !wants_edge(c, level)) continue;
-    const uint32_t mode_bits = bits(reg_(c < 2 ? CCMR1 : CCMR2), 8 * (c % 2), 8);
-    const uint32_t every = 1u << bits(mode_bits, 2, 2);
+    const uint32_t every = 1u << bits(mode_byte(c), 2, 2);
     if (++captures_[c] < every) continue;
     captures_[c] = 0;
     capture(c);
@@ -876,7 +935,7 @@ void Timer::capture(unsigned channel) {
   reg_(SR) |= flag;
   if ((reg_(DIER) & flag << 8) != 0) request_dma(channel + 1);
   update_interrupts();
-  fire(static_cast<Trigger>(static_cast<unsigned>(Trigger::Capture1) + channel));
+  fire(static_cast<Trigger>(static_cast<unsigned>(Trigger::Capture1) + channel), kPulse);
 }
 
 // TI1 leading TI2 counts up.
@@ -895,7 +954,7 @@ void Timer::encoder_edge(unsigned input, bool level) {
 // CCxS: 0 for an output.
 uint32_t Timer::capture_source(unsigned channel) const {
   if (channel >= channels_) return 0;
-  return bits(reg_(channel < 2 ? CCMR1 : CCMR2), 8 * (channel % 2), 2);
+  return bits(mode_byte(channel), 0, 2);
 }
 
 // Channels 1 to 3 of an advanced timer can wait for a commutation event.
@@ -913,18 +972,23 @@ uint32_t Timer::output_mode(unsigned channel) const {
   return commutation_preloaded() && channel != 3 ? commutated_modes_[channel] : register_mode(channel);
 }
 
+// The byte of CCMR1 to CCMR3 that is this channel's.
+uint32_t Timer::mode_byte(unsigned channel) const {
+  return bits(reg_(channel < 2 ? CCMR1 : channel < 4 ? uint32_t{CCMR2} : ccmr3_), 8 * (channel % 2), 8);
+}
+
 uint32_t Timer::register_mode(unsigned channel) const {
-  return bits(reg_(channel < 2 ? CCMR1 : CCMR2), 8 * (channel % 2) + 4, 3);
+  return bits(mode_byte(channel), 4, 3);
 }
 
 bool Timer::compare_preloaded(unsigned channel) const {
-  return bits(reg_(channel < 2 ? CCMR1 : CCMR2), 8 * (channel % 2) + 3, 1) != 0;
+  return bits(mode_byte(channel), 3, 1) != 0;
 }
 
 // The next update changes nothing.
 bool Timer::settled() const {
   bool same = prescaler_ == reg_(PSC) && reload_ == reg_(ARR);
-  for (unsigned c = 0; c < channels_; ++c) same &= capture_source(c) != 0 || compare_[c] == reg_(CCR1 + 4 * c);
+  for (unsigned c = 0; c < compares_; ++c) same &= capture_source(c) != 0 || compare_[c] == reg_(ccr_[c]);
   return same || (reg_(CR1) & kNoUpdates) != 0;
 }
 
@@ -959,10 +1023,20 @@ Timer::Output Timer::output(unsigned channel) const {
       if (output_mode(channel) == kPwm2) active = period - active;
       break;
     }
-    case kToggle:
-      whole = 2 * period;
-      active = period;
+    case kToggle: {
+      const bool reached = compare <= reload_;
+      const bool once_a_period = !centre_aligned() || compare == 0 || compare == reload_;
+      if (!reached) {
+        active = reference(channel) ? period : 0;
+      } else if (once_a_period) {
+        whole = 2 * period;
+        active = period;
+      } else {  // on the way up, and back on the way down
+        const bool above = down() ? count_ > compare : count_ >= compare;
+        active = reference(channel) == above ? period - 2 * compare : 2 * compare;
+      }
       break;
+    }
     default: active = reference(channel) ? period : 0;
   }
   const auto nanoseconds = [&](uint64_t counts) {
@@ -972,7 +1046,10 @@ Timer::Output Timer::output(unsigned channel) const {
   return {nanoseconds(whole), nanoseconds(active), active_low ? 1u : 0u};
 }
 
+// Whatever has changed the counter, a compare value or a mode ends here: the trigger outputs go
+// by the same levels as the pins.
 void Timer::show_outputs() {
+  follow_trigger_levels();
   for (unsigned c = 0; c < channels_; ++c) {
     const Output now = output(c);
     Output& shown = shown_[c];

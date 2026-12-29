@@ -6,11 +6,14 @@
 // the line.  Bytes that arrive in one frame are received one after the other at
 // the receiver's own bit rate, the first at once; or, if the part may wake the chip
 // from stop mode (UESM), at its end, as its start bit alone can do that (CR3.WUS).
+// The line is busy until the end of a byte or a break, and idle and the time-out
+// count from there.
 // Bit times come from BRR, PRESC and the clock that RCC selects for the part.
 //
-// Frames carry bytes, so 9-bit data (without parity), breaks, LIN, automatic
-// baud rate, smartcard, IrDA and synchronous modes are unsupported.  CTS is
-// always asserted.  Swapped or inverted pins make no difference: the line has
+// What the line says about a byte (costar_uart.h) sets the flags that the
+// receiver has for it, a break FE too, a frame after its start.  Frames carry bytes, so 9-bit data
+// (without parity), automatic baud rate, smartcard, IrDA and synchronous modes
+// are unsupported.  CTS is always asserted.  Swapped or inverted pins make no difference: the line has
 // the same bytes.  Neither has the driver enable output (DEM) an effect.
 //
 // Board: `irqs` = the interrupt.  Parameters:
@@ -26,10 +29,12 @@
 #include <bit>
 #include <deque>
 #include <format>
+#include <utility>
 
 #include "costar/target/stm32/dma.hpp"
 #include "costar/target/stm32/rcc.hpp"
 #include "costar/target/stm32/types.hpp"
+#include "costar_uart.h"
 
 namespace costar::target::stm32 {
 
@@ -47,8 +52,8 @@ constexpr uint32_t kOn = bit(0), kReceiverOn = bit(2), kTransmitterOn = bit(3), 
                    kTimeoutIe = bit(26), k7Bits = bit(28), kFifoOn = bit(29), kTransmitFifoEmptyIe = bit(30),
                    kReceiveFifoFullIe = bit(31), kWakesFromStop = bit(1);
 // CR2
-constexpr uint32_t kSynchronousSlave = bit(0), k7BitAddress = bit(4), kClockOut = bit(11), kLin = bit(14), kInvertData = bit(18),
-                   kMsbFirst = bit(19), kAutoBaud = bit(20), kTimeoutOn = bit(23);
+constexpr uint32_t kSynchronousSlave = bit(0), k7BitAddress = bit(4), kLongBreak = bit(5), kBreakIe = bit(6),
+                   kClockOut = bit(11), kLin = bit(14), kInvertData = bit(18), kMsbFirst = bit(19), kAutoBaud = bit(20), kTimeoutOn = bit(23);
 // CR3
 constexpr uint32_t kErrorIe = bit(0), kIrda = bit(1), kHalfDuplex = bit(3), kSmartcard = bit(5), kDmaReceive = bit(6),
                    kDmaTransmit = bit(7), kRtsFlow = bit(8), kCtsFlow = bit(9), kCtsIe = bit(10), kNoOverrun = bit(12),
@@ -58,13 +63,13 @@ constexpr uint32_t kErrorIe = bit(0), kIrda = bit(1), kHalfDuplex = bit(3), kSma
 constexpr uint32_t kSendBreak = bit(1), kBeMute = bit(2), kFlushReceived = bit(3), kFlushTransmit = bit(4);
 // ISR.  The errors are ICR's bits, too.
 constexpr uint32_t kParityError = bit(0), kFramingError = bit(1), kNoise = bit(2), kOverrun = bit(3), kIdle = bit(4),
-                   kReceived = bit(5), kComplete = bit(6), kEmpty = bit(7), kCtsLevel = bit(10), kTimeout = bit(11),
-                   kBusy = bit(16), kMatch = bit(17), kMuted = bit(19), kWakeup = bit(20), kTransmitterReady = bit(21),
+                   kReceived = bit(5), kComplete = bit(6), kEmpty = bit(7), kBreak = bit(8), kCtsLevel = bit(10), kTimeout = bit(11),
+                   kBusy = bit(16), kMatch = bit(17), kBreakWanted = bit(18), kMuted = bit(19), kWakeup = bit(20), kTransmitterReady = bit(21),
                    kReceiverReady = bit(22), kTransmitFifoEmpty = bit(23), kReceiveFifoFull = bit(24),
                    kReceiveThreshold = bit(26), kTransmitThreshold = bit(27);
 constexpr uint32_t kByteErrors = kParityError | kFramingError | kNoise;
 constexpr uint32_t kReceiveErrors = kByteErrors | kOverrun;
-constexpr uint32_t kClearedByIcr = kReceiveErrors | kIdle | kComplete | kTimeout | kMatch | kWakeup;
+constexpr uint32_t kClearedByIcr = kReceiveErrors | kIdle | kComplete | kBreak | kTimeout | kMatch | kWakeup;
 constexpr uint32_t kTransmitFifoEmptyClear = bit(5);  // in ICR
 
 // What firmware may change while the USART is on: interrupts, DMA, and what
@@ -72,7 +77,7 @@ constexpr uint32_t kTransmitFifoEmptyClear = bit(5);  // in ICR
 constexpr uint32_t kFreeInCr1 = kOn | kWakesFromStop | kReceiverOn | kTransmitterOn | kIdleIe | kReceivedIe | kCompleteIe |
                                 kEmptyIe | kParityIe | kMute | kMatchIe | kTimeoutIe | bit(27) | kTransmitFifoEmptyIe |
                                 kReceiveFifoFullIe;
-constexpr uint32_t kFreeInCr2 = bit(6) | kTimeoutOn | 0xFF00'0000;
+constexpr uint32_t kFreeInCr2 = kBreakIe | kTimeoutOn | 0xFF00'0000;
 constexpr uint32_t kFreeInCr3 = kErrorIe | kDmaReceive | kDmaTransmit | kCtsIe | kWakeupIe | bit(24) | 0xFE80'0000;
 
 Registers table(const PeripheralSpec& spec) {
@@ -104,14 +109,12 @@ class UsartV2 final : public Model {
     return all;
   }
 
-  void receive(std::string_view, Frame frame) override {
+  void receive(std::string_view device, Frame frame) override { receive_flagged(device, std::move(frame), 0); }
+  void receive_flagged(std::string_view, Frame frame, uint32_t flags) override {
     if (frame.empty()) return;
-    if (line_.empty()) {
-      const bool at_its_end = wakes_from_stop() && receiving();  // one without a clock is lost at once
-      next_receive_ = std::max(next_receive_, time_add(chip_.now(), at_its_end ? frame_time() : 0));
-      start_bit();
-    }
-    line_.insert(line_.end(), frame.begin(), frame.end());
+    const bool begins = line_.empty();
+    for (const uint8_t byte : frame) line_.push_back(byte | flags << 8);
+    if (begins) next_begins(chip_.now());
     take_from_line();
   }
 
@@ -134,15 +137,16 @@ class UsartV2 final : public Model {
   bool has_own_clock() const override { return true; }
   void on_reset() override {
     stop_working();
-    next_receive_ = 0;
+    line_.clear();
+    begins_ = line_free_ = next_receive_ = 0;
     transmit_dma_.reset();
     receive_dma_.reset();
     if (working_hz() != 0) kernel_hz_ = working_hz();
   }
 
   void on_state(StateIo& io) override {
-    io(line_, next_errors_, to_send_, received_, last_received_, shift_, shifting_, sent_at_, next_receive_, idle_at_,
-       timeout_at_, held_back_, kernel_hz_);
+    io(line_, next_errors_, to_send_, received_, last_received_, shift_, shifting_, sending_break_, sent_at_, begins_, line_free_,
+       next_receive_, break_ends_, busy_until_, idle_at_, timeout_at_, held_back_, kernel_hz_);
     transmit_dma_.state(io);
     receive_dma_.state(io);
   }
@@ -174,9 +178,8 @@ class UsartV2 final : public Model {
       case CR1: write_control(value); break;
       case CR2:
         value = allowed(CR2, value, kFreeInCr2);
-        if (lpuart_) value &= ~kTimeoutOn;  // it has no RTOR
+        if (lpuart_) value &= ~(kTimeoutOn | kLin | kLongBreak | kBreakIe);  // it has neither
         if ((value & (kClockOut | kSynchronousSlave)) != 0) return unsupported("synchronous mode (CR2.CLKEN, SLVEN)");
-        if ((value & kLin) != 0) return unsupported("LIN mode (CR2.LINEN): frames carry only bytes");
         if ((value & kAutoBaud) != 0) return unsupported("automatic baud rate detection (CR2.ABREN)");
         reg_(CR2) = value;
         if ((value & kTimeoutOn) == 0) timeout_at_ = kNever;
@@ -222,13 +225,21 @@ class UsartV2 final : public Model {
       stop_working();
       return schedule_next();
     }
+    if ((before & ~value & kReceiverOn) != 0) {
+      give_up_frame();
+      schedule_next();
+    }
     if (on && (before & kOn) == 0 && fifo()) reg_(ISR) |= kTransmitFifoEmpty;
     if ((value & kMute) == 0) reg_(ISR) &= ~kMuted;
     if ((value & kWakesFromStop) == 0) reg_(ISR) &= ~kWakeup;
+    send_next(chip_.now());
   }
 
   void write_request(uint32_t value) {
-    if ((value & kSendBreak) != 0) return unsupported("a break (RQR.SBKRQ): frames carry only bytes");
+    if ((value & kSendBreak) != 0) {
+      reg_(ISR) |= kBreakWanted;
+      send_next(chip_.now());
+    }
     if ((value & kBeMute) != 0 && (reg_(CR1) & kMute) != 0) reg_(ISR) |= kMuted;
     if ((value & kFlushReceived) != 0) {
       received_.clear();
@@ -245,8 +256,9 @@ class UsartV2 final : public Model {
   void stop_working() {
     to_send_.clear();
     received_.clear();
-    shifting_ = false;
-    for (Time* at : deadlines()) *at = kNever;
+    shifting_ = sending_break_ = false;
+    sent_at_ = kNever;
+    give_up_frame();
     held_back_ = false;
     reg_(ISR) = kComplete;
   }
@@ -258,7 +270,8 @@ class UsartV2 final : public Model {
     const auto show = [&flags](bool when, uint32_t flag) { flags |= when ? flag : 0; };
     show(!received_.empty(), kReceived);
     show(to_send_.size() < std::max<size_t>(fifo() ? depth_ : 1, 1), kEmpty);
-    show(idle_at_ != kNever || (!line_.empty() && !held_back_ && receiving()), kBusy);
+    const bool frame_comes = (!line_.empty() && !held_back_) || (shifting_ && hears_itself());
+    show(busy_until_ != kNever || (frame_comes && receiving()), kBusy);
     show((reg_(CR3) & kCtsFlow) != 0, kCtsLevel);
     if ((control & kOn) == 0) return flags;
     show((control & kTransmitterOn) != 0, kTransmitterReady);
@@ -293,7 +306,7 @@ class UsartV2 final : public Model {
 
   bool has_clock() const override { return working_hz() != 0; }
   // The bytes on the line come all the same, and are lost (take_from_line).
-  std::vector<Time*> deadlines() override { return {&sent_at_, &idle_at_, &timeout_at_}; }
+  std::vector<Time*> deadlines() override { return {&sent_at_, &break_ends_, &busy_until_, &idle_at_, &timeout_at_}; }
   void deadlines_moved() override { schedule_next(); }
 
   unsigned word_bits() const {
@@ -345,7 +358,17 @@ class UsartV2 final : public Model {
     }
     to_send_.push_back(static_cast<uint8_t>(data));
     reg_(ISR) &= ~(kComplete | kTransmitFifoEmpty);
-    if (!shifting_ && works()) start_frame(chip_.now());
+    send_next(chip_.now());
+  }
+
+  // A break goes before the data that waits.
+  void send_next(Time at) {
+    if (shifting_ || !transmitting() || !works()) return;
+    if ((reg_(ISR) & kBreakWanted) != 0) {
+      start_break(at);
+    } else if (!to_send_.empty()) {
+      start_frame(at);
+    }
   }
 
   void start_frame(Time at) {
@@ -359,38 +382,97 @@ class UsartV2 final : public Model {
     schedule_next();
   }
 
+  // Zeros for as long as a frame, or for 13 bits in LIN mode, and then two high
+  // bits.  Whoever hears it, this USART too, is told as it begins.
+  void start_break(Time at) {
+    if (frame_time() == 0) return unsupported("sends a break without a bit rate (BRR is 0)");
+    const unsigned low = (reg_(CR2) & kLin) != 0 ? 13 : 1 + word_bits() + 1;
+    shifting_ = sending_break_ = true;
+    reg_(ISR) &= ~kComplete;
+    sent_at_ = time_add(at, bit_times(2 * (low + 2)));
+    const uint32_t flags = COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(low);
+    chip_.send_flagged(name(), {0}, flags);
+    if (hears_itself()) receive_flagged(name(), {0}, flags);
+    schedule_next();
+  }
+
+  bool hears_itself() const { return loopback_ || (reg_(CR3) & kHalfDuplex) != 0; }
+
   void frame_sent() {
     const Time end = sent_at_;
     sent_at_ = kNever;
     shifting_ = false;
-    if (loopback_ || (reg_(CR3) & kHalfDuplex) != 0) {
+    const bool was_break = std::exchange(sending_break_, false);
+    if (was_break) {
+      reg_(ISR) &= ~kBreakWanted;
+    } else if (hears_itself()) {
       start_bit();
-      receive_byte(on_the_line(shift_), 0);
+      receive_byte(on_the_line(shift_), 0, end);
     }
-    if (!to_send_.empty() && transmitting()) {
-      start_frame(end);  // back to back
-    } else {
-      reg_(ISR) |= kComplete;
-    }
+    send_next(end);  // back to back
+    if (!shifting_) reg_(ISR) |= kComplete;
   }
 
   // ── Receiving ───────────────────────────────────────────────────────
+
+  // A frame arrives as its start bit does, and those that arrive together follow
+  // each other.  The line is low during a break, so its byte (0, with FE) comes
+  // a frame after that, LBDF when the line goes high, and only then the next frame.
+  // Other bytes are there at once, unless the start bit has to wake the chip first.
+  void next_begins(Time at) {
+    begins_ = std::max(at, line_free_);
+    const bool is_break = (line_.front() >> 8 & COSTAR_UART_BREAK) != 0;
+    const bool at_its_end = receiving() && (is_break || wakes_from_stop());  // one without a clock is lost at once
+    next_receive_ = time_add(begins_, at_its_end ? frame_time() : 0);
+    if (receiving() && !rts_waits()) {  // the line isn't idle any more
+      if (idle_at_ >= begins_) idle_at_ = kNever;
+      if (timeout_at_ >= begins_) timeout_at_ = kNever;
+    }
+    start_bit();
+  }
+
+  // When the line is high for good after a frame that began then.
+  Time high_after(Time begins, uint32_t line) const {
+    const uint32_t low = (line & COSTAR_UART_BREAK) != 0 ? COSTAR_UART_BREAK_LENGTH(line) : 0;
+    return time_add(begins, std::max(frame_time(), bit_times(2 * uint64_t{low})));
+  }
+
+  // RTS tells the sender to wait.
+  bool rts_waits() const { return (reg_(CR3) & kRtsFlow) != 0 && received_.size() >= receive_room(); }
+
+  // A frame leaves line_, with what is wrong with it (COSTAR_UART_*) and when the line is high after it.
+  struct Arrived {
+    uint8_t byte;
+    uint32_t line;
+    Time high;
+  };
+  Arrived next_arrived() {
+    const uint32_t front = line_.front(), line = front >> 8 | next_errors_;
+    line_.pop_front();
+    next_errors_ = 0;
+    const Time high = high_after(begins_, line);
+    line_free_ = time_add(high, (line & COSTAR_UART_BREAK) != 0 ? bit_times(2) : 0);  // its delimiter
+    return {static_cast<uint8_t>(front), line, high};
+  }
+
+  // The receiver is switched off: a frame that has begun is lost, and what was to come of it and
+  // of the one before.  Those after it are received if the receiver is on again as they begin.
+  void give_up_frame() {
+    break_ends_ = busy_until_ = idle_at_ = timeout_at_ = kNever;
+    if (line_.empty() || held_back_ || begins_ > chip_.now()) return;
+    next_arrived();
+    if (!line_.empty()) next_begins(line_free_);
+  }
 
   // Receive what is due of the bytes that have arrived.
   void take_from_line() {
     held_back_ = false;
     while (!line_.empty() && next_receive_ <= chip_.now()) {
-      const bool full = received_.size() >= receive_room();
-      if ((reg_(CR3) & kRtsFlow) != 0 && full) {
-        held_back_ = true;  // RTS tells the sender to wait
-        break;
-      }
-      const uint8_t data = line_.front();
-      line_.pop_front();
-      next_receive_ = time_add(next_receive_, frame_time());
-      receive_byte(data, next_errors_);
-      next_errors_ = 0;
-      if (!line_.empty()) start_bit();
+      held_back_ = rts_waits();
+      if (held_back_) break;
+      const Arrived frame = next_arrived();
+      receive_byte(frame.byte, frame.line, frame.high);
+      if (!line_.empty()) next_begins(line_free_);
     }
     schedule_next();
     update();
@@ -408,25 +490,45 @@ class UsartV2 final : public Model {
     if (receiving() && (reg_(ISR) & kMuted) == 0) wake_up_by(WakesBy::StartBit);
   }
 
-  void receive_byte(uint8_t on_line, uint32_t errors) {
+  // RTOF comes two samples of the line after RTOR's bits: a start bit just then is in time (RM0410, RTOF).
+  Time patience() const {
+    const Time two_samples = bit_times(1) / ((reg_(CR1) & kOversample8) != 0 ? 2 : 4);
+    return time_add(bit_times(2 * uint64_t{bits(reg_(RTOR), 0, 24)}), two_samples);
+  }
+
+  // BUSY lasts until `high`, and idle and the time-out count from there.
+  void receive_byte(uint8_t on_line, uint32_t line, Time high) {
     if (!receiving()) return warn_once(CR1 | 2, "a byte arrives while the receiver is off: it is lost");
-    idle_at_ = time_add(chip_.now(), frame_time());
-    const bool times_out = (reg_(CR2) & kTimeoutOn) != 0;
-    timeout_at_ = times_out ? time_add(chip_.now(), bit_times(2 * uint64_t{bits(reg_(RTOR), 0, 24)})) : kNever;
+    busy_until_ = high;
+    idle_at_ = time_add(high, frame_time());
+    timeout_at_ = (reg_(CR2) & kTimeoutOn) != 0 ? time_add(high, patience()) : kNever;
+    const bool is_break = (line & COSTAR_UART_BREAK) != 0;
+    if (is_break && is_lin_break(COSTAR_UART_BREAK_LENGTH(line))) break_ends_ = high;
     const uint32_t data = on_the_line(on_line);
     if (stays_mute(data)) return;
     if (is_own_address(data)) wake_up_by(WakesBy::Address);
     wake_up_by(WakesBy::Byte);
     if (data == (bits(reg_(CR2), 24, 8) & data_mask())) reg_(ISR) |= kMatch;
-    if (received_.size() >= receive_room()) {
+    const bool lost_on_line = (line & COSTAR_UART_OVERRUN) != 0;
+    if (received_.size() >= receive_room() || lost_on_line) {
       if ((reg_(CR3) & kNoOverrun) == 0) {
         reg_(ISR) |= kOverrun;  // what was received before stays
         return;
       }
+      if (lost_on_line) return;
       received_.pop_back();
     }
+    const uint32_t errors = ((line & COSTAR_UART_PARITY) != 0 && parity_bits() != 0 ? kParityError : 0) |
+                            ((line & COSTAR_UART_FRAMING) != 0 || is_break ? kFramingError : 0) |
+                            ((line & COSTAR_UART_NOISE) != 0 ? kNoise : 0);
     received_.push_back({static_cast<uint16_t>(data | parity_of(data) << (word_bits() - 1)), static_cast<uint16_t>(errors)});
     show_errors();
+  }
+
+  // Of 10 zeros or, with LBDL, 11; a length of 0 isn't known.
+  bool is_lin_break(uint32_t bits_low) const {
+    const uint32_t wanted = (reg_(CR2) & kLongBreak) != 0 ? 11 : 10;
+    return (reg_(CR2) & kLin) != 0 && (bits_low == 0 || bits_low >= wanted);
   }
 
   // The errors of the byte that RDR has.
@@ -472,7 +574,7 @@ class UsartV2 final : public Model {
   // Firmware took a byte: one that RTS held back can come.
   void room_made() {
     if (held_back_) {
-      next_receive_ = std::max(next_receive_, chip_.now());
+      begins_ = next_receive_ = std::max(next_receive_, chip_.now());
       take_from_line();
     }
     update();
@@ -482,7 +584,7 @@ class UsartV2 final : public Model {
 
   void schedule_next() {
     const Time receive_at = line_.empty() || held_back_ ? kNever : std::max(next_receive_, chip_.now());
-    chip_.schedule(*this, std::min({sent_at_, receive_at, idle_at_, timeout_at_}));
+    chip_.schedule(*this, std::min({sent_at_, receive_at, break_ends_, busy_until_, idle_at_, timeout_at_}));
   }
 
   void on_time() override {
@@ -490,6 +592,11 @@ class UsartV2 final : public Model {
     if (sent_at_ <= now) frame_sent();
     const bool more = !line_.empty() && !held_back_;
     if (more && next_receive_ <= now) take_from_line();
+    if (break_ends_ <= now) {
+      break_ends_ = kNever;
+      reg_(ISR) |= kBreak;
+    }
+    if (busy_until_ <= now) busy_until_ = kNever;
     if (idle_at_ <= now) line_idle();
     if (timeout_at_ <= now) {
       timeout_at_ = kNever;
@@ -504,7 +611,7 @@ class UsartV2 final : public Model {
   void clocks_changed() override {
     if (!works()) return;
     kernel_hz_ = working_hz();
-    if (!shifting_ && !to_send_.empty() && transmitting()) start_frame(chip_.now());
+    send_next(chip_.now());
     schedule_next();
     update();
   }
@@ -517,7 +624,7 @@ class UsartV2 final : public Model {
         active(kEmpty, (control & kEmptyIe) != 0) || active(kComplete, (control & kCompleteIe) != 0) ||
         active(kReceived | kOverrun, (control & kReceivedIe) != 0) || active(kIdle, (control & kIdleIe) != 0) ||
         active(kParityError, (control & kParityIe) != 0) || active(kMatch, (control & kMatchIe) != 0) ||
-        active(kTimeout, (control & kTimeoutIe) != 0) ||
+        active(kTimeout, (control & kTimeoutIe) != 0) || active(kBreak, (reg_(CR2) & kBreakIe) != 0) ||
         active(kTransmitFifoEmpty, (control & kTransmitFifoEmptyIe) != 0) ||
         active(kReceiveFifoFull, (control & kReceiveFifoFullIe) != 0) ||
         active(kFramingError | kNoise | kOverrun, (control3 & kErrorIe) != 0) ||
@@ -534,15 +641,20 @@ class UsartV2 final : public Model {
   const bool lpuart_, loopback_, line_errors_;
   DmaRequest transmit_dma_, receive_dma_;
 
-  std::deque<uint8_t> line_;  // arrived, not yet received
+  std::deque<uint32_t> line_;  // arrived, not yet received: a byte, and above it its flags
   uint32_t next_errors_ = 0;
   std::deque<uint8_t> to_send_;     // TDR, or the transmit FIFO
   std::deque<Received> received_;   // RDR, and the receive FIFO behind it
   uint32_t last_received_ = 0;      // what RDR goes on to show
   uint8_t shift_ = 0;
   bool shifting_ = false;
+  bool sending_break_ = false;
   Time sent_at_ = kNever;
-  Time next_receive_ = 0;     // the next byte's end, at the earliest
+  Time begins_ = 0;           // the start bit of the first in line_
+  Time line_free_ = 0;        // the next one's, at the earliest
+  Time next_receive_ = 0;     // when the first in line_ is received
+  Time break_ends_ = kNever;  // of one that LIN mode detects
+  Time busy_until_ = kNever;  // the end of the last frame that was received
   Time idle_at_ = kNever;
   Time timeout_at_ = kNever;  // RTOR
   bool held_back_ = false;    // by RTS

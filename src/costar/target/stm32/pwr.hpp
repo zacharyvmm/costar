@@ -16,6 +16,9 @@ class Pwr : public Model {
 
  protected:
   using Model::Model;
+
+  // `field` asks for standby in the next deep sleep: a warning, where the chip only sleeps then.
+  void ask_for_standby(uint32_t reg, const char* field);
 };
 
 }  // namespace costar::target::stm32

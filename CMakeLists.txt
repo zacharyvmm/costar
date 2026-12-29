@@ -165,6 +165,7 @@ add_library(costar
   src/costar/target/stm32/i2c.cpp
   src/costar/target/stm32/i2c_v2.cpp
   src/costar/target/stm32/lptim.cpp
+  src/costar/target/stm32/mdma.cpp
   src/costar/target/stm32/model.cpp
   src/costar/target/stm32/pwr.cpp
   src/costar/target/stm32/pwr_h7.cpp
@@ -189,6 +190,7 @@ add_library(costar
   src/costar/target/stm32/spi.cpp
   src/costar/target/stm32/spi_bus.cpp
   src/costar/target/stm32/spi_v2.cpp
+  src/costar/target/stm32/spi_v3.cpp
   src/costar/target/stm32/syscfg_f7.cpp
   src/costar/target/stm32/syscfg_v2.cpp
   src/costar/target/stm32/tim.cpp

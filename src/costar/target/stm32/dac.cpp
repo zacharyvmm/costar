@@ -71,7 +71,8 @@ class Dac final : public Model, public TriggerListener {
   bool listens(const TriggerSource& source, Trigger what, unsigned line) const override {
     return selects(0, source, what, line) || selects(1, source, what, line);
   }
-  void triggered(const TriggerSource& source, Trigger what, unsigned line) override {
+  void triggered(const TriggerSource& source, Trigger what, unsigned line, Edges edges) override {
+    if ((edges & kRisingEdge) == 0) return;
     for (unsigned c = 0; c < 2; ++c) {
       if (selects(c, source, what, line)) convert(c);
     }

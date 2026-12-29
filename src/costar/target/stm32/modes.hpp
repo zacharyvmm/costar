@@ -69,7 +69,8 @@ inline constexpr std::array<WorksInStop, 6> kWorkInStop = {{
 
 // One table for each family, from its manual's "Functionalities depending on the working
 // mode" or low-power chapter.  RCC (clocks), PWR (memories, what wakes the chip), the RTC
-// (its clock) and the IWDG go by them, and nothing else in the models says what a mode does.
+// (its clock) and the IWDG go by them, and nothing else in the models says what a mode does
+// (Rcc::modes()).
 //
 // NRST ends every mode.  In sleep mode only the core's clock is off: the bits that switch
 // clocks off just there (RCC's SMENR and LPENR) have no effect.  A `kMissing` mode is one
@@ -88,6 +89,20 @@ using enum InMode::Memory;
 
 inline constexpr InMode kRunning = {kAll, All, Kept, Kept, true, kInterrupts};
 inline constexpr InMode kMissing = {};
+
+// The F4, F7 and H7 have stop modes (RM0090, 5.3; RM0385, 4.3; RM0433, 6.7), but costar
+// has them only sleep whatever PWR asks for: every clock and every part goes on.  Time and
+// wake-ups are right with that, though not what a stopped part would have missed.  Nor do
+// they lose anything in standby, of which PWR warns.
+inline constexpr ModeTable kOnlySleeps = {{
+    /* run      */ kRunning,
+    /* sleep    */ kRunning,
+    /* stop     */ kRunning,
+    /* -        */ kMissing,
+    /* -        */ kMissing,
+    /* standby  */ kRunning,
+    /* -        */ kMissing,
+}};
 
 // RM0008, table 11.  No part of an F1 has a clock that goes on in stop mode.
 inline constexpr ModeTable kF1 = {{

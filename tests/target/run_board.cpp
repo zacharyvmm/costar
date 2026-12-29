@@ -6,6 +6,8 @@
 //                        board has none)
 //     --until TEXT       stop when the console has said this (exit 0), or with
 //     --fail TEXT        this (exit 1)
+//     --and TEXT         --until isn't enough: the console has to say this too,
+//                        before or after it, with --steady as well
 //     --steady MS        stop only when --until's text has been the last change
 //                        for MS: a LED that blinks first and then stays on
 //     --no-sooner MS     --until's text must not come before this: the firmware
@@ -24,6 +26,8 @@
 //     --peer ELF         a second board like the first runs this; the devices
 //                        in the other options are its if they start with
 //                        "peer:", as in --link usart1=peer:usart1
+//     --wires NS         carry frames and levels this often (1000): a data frame
+//                        of a fast SPI master ends sooner than that
 //     --hold MS          the first board's reset button is held down for MS, so
 //                        that the second one is ready before it
 //     --watch A          print a register whenever it changes, with how many
@@ -92,6 +96,7 @@ struct Expected {
 struct Options {
   std::string console;
   std::string until, fail, peer;
+  std::vector<std::string> until_too;
   Time hold_ms = 0;
   uint64_t ms = 10'000;
   bool trace = false;
@@ -104,6 +109,7 @@ struct Options {
   std::vector<Expected> expected;
   uint64_t steady_ms = 0;
   uint64_t no_sooner_ms = 0;
+  uint64_t wires_ns = 1'000;
 };
 
 struct Terminal : Outside {
@@ -282,8 +288,10 @@ int run(int argc, char** argv) {
     const std::string value = argv[i];
     if (option == "--console") options.console = value;
     else if (option == "--peer") options.peer = value;
+    else if (option == "--wires") options.wires_ns = std::max<uint64_t>(std::stoull(value), 1);
     else if (option == "--hold") options.hold_ms = std::stoull(value);
     else if (option == "--until") options.until = value;
+    else if (option == "--and") options.until_too.push_back(value);
     else if (option == "--fail") options.fail = value;
     else if (option == "--ms") options.ms = std::stoull(value);
     else if (option == "--analog") options.analog.push_back(parse_wire(value));
@@ -362,8 +370,8 @@ int run(int argc, char** argv) {
     const bool is_time = to_type != options.typed.end() && to_type->first.starts_with('@');
     return is_time ? std::stoull(to_type->first.substr(1)) * 1'000'000 : kNever;
   };
-  // Wires, keys and the console's text are looked at every microsecond of
-  // virtual time that anything happens in.
+  // Wires, keys and the console's text are looked at every microsecond (--wires)
+  // of virtual time that anything happens in.
   Time settled_at = kNever;  // when --steady is over
   uint64_t settled_changes = 0;
   Time let_go = options.hold_ms == 0 ? kNever : options.hold_ms * 1'000'000;
@@ -372,7 +380,7 @@ int run(int argc, char** argv) {
     const Time input_due = next_input == options.inputs.end() ? kNever : next_input->at;
     const Time peer_due = peer && !peer->stopped() ? peer->next_event() : kNever;
     const Time due = std::min({system.next_event(), peer_due, terminal.next_edge(), next_key, input_due, let_go, std::max(type_due(), Time{system.now()}), end});
-    const Time until = std::max(system.now() + 1'000, due);
+    const Time until = std::max(system.now() + options.wires_ns, due);
     system.run(until);
     // run() also returns where a frame was sent
     while (peer && !peer->stopped() && peer->now() < system.now()) peer->run(system.now());
@@ -403,14 +411,15 @@ int run(int argc, char** argv) {
       next_key = typing.empty() ? kNever : system.now() + 1'000'000;
     }
     if (said(options.fail, 0) != std::string::npos) { status = 1; break; }
+    const auto is_said = [&](const std::string& what) { return said(what, 0) != std::string::npos; };
     if (options.steady_ms == 0) {
-      if (said(options.until, 0) != std::string::npos) settled_at = system.now();
+      if (is_said(options.until)) settled_at = system.now();
     } else if (terminal.all_changes != settled_changes) {
       const bool is_last = terminal.last_change.find(options.until) != std::string::npos;
       settled_at = is_last ? system.now() + options.steady_ms * 1'000'000 : kNever;
       settled_changes = terminal.all_changes;
     }
-    if (settled_at <= system.now()) {
+    if (settled_at <= system.now() && std::ranges::all_of(options.until_too, is_said)) {
       status = system.now() < options.no_sooner_ms * 1'000'000 ? 1 : 0;
       break;
     }

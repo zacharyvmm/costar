@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -142,4 +143,24 @@ TEST_CASE("a bus snapshot restores memory and aliases") {
   bus.state(restored);
   CHECK(bus.peek(0x2000'0000, 4) == 42u);
   CHECK(bus.peek(0, 4) == 0xFFFF'FFFFu);
+}
+
+TEST_CASE("a snapshot refuses a flag that is neither set nor clear") {
+  bool flag = true;
+  std::array<bool, 2> flags{false, true};
+  std::optional<bool> maybe = true;
+  StateIo saving;
+  saving(flag, flags, maybe);
+  const std::vector<uint8_t> saved = saving.take();
+  CHECK(saved == std::vector<uint8_t>{1, 0, 1, 1, 1});
+  flag = false, flags = {}, maybe.reset();
+  StateIo restoring(saved);
+  restoring(flag, flags, maybe);
+  CHECK((flag && !flags[0] && flags[1] && maybe == true));
+  for (size_t i = 0; i < saved.size(); ++i) {
+    std::vector<uint8_t> damaged = saved;
+    damaged[i] = 255;
+    StateIo io(damaged);
+    CHECK_THROWS_WITH(io(flag, flags, maybe), "snapshot: damaged");
+  }
 }

@@ -159,7 +159,10 @@ class Otg final : public Model, private UsbController {
         out_(endpoints_) {}
 
   std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Channel}}; }
+  // Without its clock the controller is off the bus (on_clock), and only VBUS gets to it.
   void receive(std::string_view, Frame frame) override {
+    const bool is_vbus = !frame.empty() && frame[0] <= static_cast<uint8_t>(usb::Bus::Power);
+    if (!works() && !is_vbus) return;
     port_.receive(frame);
     update();
   }
@@ -342,8 +345,9 @@ class Otg final : public Model, private UsbController {
     return (config & kDetectVbus) != 0 && port_.powered();
   }
 
-  // Something changed that the pull-up depends on.
+  // Something changed that the pull-up depends on.  Without a clock nothing notices.
   void attach() {
+    if (!works()) return;
     const bool valid = session_valid();
     if (valid != std::exchange(session_, valid)) {
       if (valid) {
@@ -357,8 +361,10 @@ class Otg final : public Model, private UsbController {
     port_.pull_up(on);
   }
 
+  // The host sees it go with the clock, and what was going on with the bus ends there:
+  // there are no deadlines() that could stand still.
   void on_clock() override {
-    clock_hz() == 0 ? port_.pull_up(false) : attach();
+    if (works()) attach(); else port_.pull_up(false);
     update();
   }
 

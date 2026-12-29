@@ -37,6 +37,7 @@ struct Bank {
 };
 
 constexpr uint32_t kG0Ports = 0x60;
+constexpr uint32_t kH7Domain3 = 0x0C;
 
 std::vector<Bank> banks_of(const std::string& layout, const std::string& owner) {
   if (layout == "f1") {
@@ -138,6 +139,15 @@ Registers table(const PeripheralSpec& spec) {
     all.push_back({bank.pending, (split ? "RPR" : "PR") + number, 0, ~0u});
     if (split) all.push_back({bank.pending_falling, "FPR" + number, 0, ~0u});
   }
+  if (layout == "h7") {
+    // Which lines wake the D3 domain by itself.  It never sleeps without the core here, so
+    // these are only kept.
+    for (uint32_t n = 0; n < 3; ++n) {
+      all.push_back({kH7Domain3 + 0x20 * n, std::format("D3PMR{}", n + 1)});
+      all.push_back({kH7Domain3 + 0x20 * n + 4, std::format("D3PCR{}L", n + 1)});
+      all.push_back({kH7Domain3 + 0x20 * n + 8, std::format("D3PCR{}H", n + 1)});
+    }
+  }
   if (layout == "g0") {
     for (uint32_t i = 0; i < 4; ++i) all.push_back({kG0Ports + 4 * i, std::format("EXTICR{}", i + 1)});
   }
@@ -179,7 +189,7 @@ class ExtiV2 final : public Exti, public ExtiPorts {
     reg_(falling_apart ? bank.pending_falling : bank.pending) |= mask;
     if ((reg_(bank.events) & mask) != 0) chip_.send_event();
     update_interrupts();
-    fire(Trigger::ExtiLine, line);
+    fire(Trigger::ExtiLine, kPulse, line);
   }
 
   bool line_active(unsigned line) const override {
@@ -208,6 +218,7 @@ class ExtiV2 final : public Exti, public ExtiPorts {
       reg_(reg) = value;
       return ports_changed();
     }
+    if (register_name(reg).starts_with("D3")) reg_(reg) = value;
     for (size_t n = 0; n < banks_.size(); ++n) {
       const Bank& bank = banks_[n];
       const uint32_t edges = edges_[n];
@@ -220,7 +231,7 @@ class ExtiV2 final : public Exti, public ExtiPorts {
         reg_(bank.pending) |= software_clears_itself_ ? raised : raised & reg_(bank.interrupts);
         if ((raised & reg_(bank.events)) != 0) chip_.send_event();
         for (unsigned line = 0; line < 32; ++line) {
-          if ((raised & bit(line)) != 0) fire(Trigger::ExtiLine, static_cast<unsigned>(32 * n + line));
+          if ((raised & bit(line)) != 0) fire(Trigger::ExtiLine, kPulse, static_cast<unsigned>(32 * n + line));
         }
       } else if (reg == bank.rising_edges || reg == bank.falling_edges) {
         reg_(reg) = value & edges;

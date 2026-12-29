@@ -28,10 +28,12 @@ BOARDS = [pathlib.Path(__file__).resolve().parents[2] / "boards"]  # the source 
 
 # Zephyr's STM32_CLOCK_BUS_* are offsets into the RCC, the same for a series.
 F1_BUSES = {0x14: "ahb1", 0x18: "apb2", 0x1C: "apb1"}
+F4_BUSES = {0x30: "ahb1", 0x34: "ahb2", 0x38: "ahb3", 0x40: "apb1", 0x44: "apb2"}
 L4_BUSES = {0x48: "ahb1", 0x4C: "ahb2", 0x50: "ahb3", 0x58: "apb1", 0x5C: "apb1h", 0x60: "apb2"}
 BUSES = {
     "f0": F1_BUSES, "f1": F1_BUSES, "f3": F1_BUSES,
-    "f4": {0x30: "ahb1", 0x34: "ahb2", 0x38: "ahb3", 0x40: "apb1", 0x44: "apb2"},
+    "f4": F4_BUSES, "f7": F4_BUSES,
+    "h7": {0xD4: "ahb3", 0xD8: "ahb1", 0xDC: "ahb2", 0xE0: "ahb4", 0xE4: "apb3", 0xE8: "apb1", 0xEC: "apb1h", 0xF0: "apb2", 0xF4: "apb4"},
     "g0": {0x34: "iop", 0x38: "ahb1", 0x3C: "apb1", 0x40: "apb2"},
     "l0": {0x2C: "iop", 0x30: "ahb1", 0x34: "apb2", 0x38: "apb1"},
     "l4": L4_BUSES, "g4": L4_BUSES, "wb": L4_BUSES,
@@ -82,6 +84,11 @@ _F1 = {"st,stm32-rcc": "stm32-rcc-f1", "st,stm32f0-rcc": "stm32-rcc-f1", "st,stm
 _L4 = {"st,stm32-rcc": "stm32-rcc-l4", "st,stm32wb-rcc": "stm32-rcc-l4", "st,stm32-pwr": "stm32-pwr-l4",
        "st,stm32-flash-controller": "stm32-flash-l4"}
 SERIES_TYPES = {
+    "f7": _NEWER | {"st,stm32f4-rcc": "stm32-rcc-f7", "st,stm32-pwr": "stm32-pwr-f7", "st,stm32f7-flash-controller": "stm32-flash-f7",
+                    "st,stm32-syscfg": "stm32-syscfg-f7", "st,stm32-adc": "stm32-adc", "st,stm32f4-adc": "stm32-adc"},
+    "h7": _NEWER | {"st,stm32h7-rcc": "stm32-rcc-h7", "st,stm32h7-pwr": "stm32-pwr-h7", "st,stm32h7-flash-controller": "stm32-flash-h7",
+                    "st,stm32-syscfg": "stm32-syscfg-h7", "st,stm32h7-spi": "stm32-spi-v3", "st,stm32h7-fdcan": "stm32-fdcan",
+                    "st,stm32-sdmmc": "stm32-sdmmc-v2", "st,stm32-bdma": "stm32-dma-v1", "st,stm32h7-ethernet": "stm32-eth-v2"},
     "f0": _NEWER | _F1,
     "f1": _F1 | {"st,stm32-exti": "stm32-exti-v2", "st,stm32-gpio": "stm32-gpio-f1", "st,stm32f1-adc": "stm32-adc",
                  "st,stm32-rtc": "stm32-rtc-f1", "st,stm32-crc": "stm32-crc"},
@@ -103,13 +110,14 @@ ABSENT = {"stm32f401": {"gpiof", "gpiog"}, "stm32f411": {"gpiof", "gpiog"}, "stm
 WRONG_FLASH_IRQ = {"f1", "g4"}
 # Lines the devicetree gives to another node than costar does.
 IRQS_ELSEWHERE = {"stm32-exti", "stm32-exti-v2", "stm32-rtc", "stm32-rtc-v3", "stm32-rtc-f1", "stm32-rcc", "stm32-syscfg"}
-# ... and clocks: Zephyr's EXTI node has the clock of SYSCFG, and the flash has one that is always on.
-CLOCKS_ELSEWHERE = {"stm32-exti", "stm32-exti-v2", "stm32-rtc", "stm32-rtc-v3", "stm32-rtc-f1", "stm32-flash-f1", "stm32-flash-l4"}
+# ... and clocks: Zephyr's EXTI node has the clock of SYSCFG, the flash has one that is always on, and either DMA's switches DMAMUX on.
+CLOCKS_ELSEWHERE = {"stm32-exti", "stm32-exti-v2", "stm32-rtc", "stm32-rtc-v3", "stm32-rtc-f1", "stm32-flash-f1", "stm32-flash-l4",
+                    "stm32-dmamux"}
 
 # The types of which a devicetree has every part.
 DESCRIBED = (set(TYPES.values()) | {kind for types in SERIES_TYPES.values() for kind in types.values()}) - {
     "stm32-syscfg", "stm32-exti", "stm32-exti-v2", "stm32-pwr", "stm32-pwr-v1", "stm32-pwr-l4", "stm32-adc", "stm32-adc-v3",
-    "stm32-crc", "stm32-crc-v2", "stm32-sdio"}
+    "stm32-crc", "stm32-crc-v2", "stm32-sdio", "stm32-syscfg-f7", "stm32-syscfg-h7", "stm32-pwr-f7", "stm32-pwr-h7", "stm32-sdmmc-v2"}
 
 # Nordic's: compatible -> (costar's type, the part's name or None for the label's)
 NORDIC = {
@@ -211,6 +219,8 @@ def describe(edt):
         if kind in ("stm32-adc", "stm32-adc-v3") and node.children:  # the block: its converters are inside
             if series != "f1":
                 name = node.labels[0] if series in ("f3", "g4") else "adc_common"
+                if series == "h7" and node.regs[0].addr == 0x58026000:
+                    name = "adc3_common"
                 board["peripheral"][name] = {"type": kind.replace("adc", "adc-common"), "base": node.regs[0].addr + 0x300, "size": 0x100}
             for converter in node.children.values():
                 if converter.regs and converter.labels:
@@ -223,6 +233,8 @@ def describe(edt):
             if kind == "stm32-can" and len(irqs) == 4:
                 names = [irq.name for irq in node.interrupts]
                 irqs = [irqs[names.index(n)] for n in ("TX", "RX0", "RX1", "SCE")]
+            if kind == "stm32-fdcan":
+                irqs = irqs[:2]  # the H7's third is the clock calibration's
             if irqs and kind not in IRQS_ELSEWHERE:
                 part["irqs"] = irqs
             if kind.startswith("stm32-flash") and series in WRONG_FLASH_IRQ:
@@ -230,13 +242,14 @@ def describe(edt):
             clock = gate(node, buses)
             if clock and kind not in CLOCKS_ELSEWHERE:
                 part["clock"] = clock
-            if kind in ("stm32-spi", "stm32-spi-v2") and cs_pins(node):
+            if kind in ("stm32-spi", "stm32-spi-v2", "stm32-spi-v3") and cs_pins(node):
                 part["cs"] = cs_pins(node)
             board["peripheral"][costar_name(kind, node.labels[0], series)] = part
         if "soc-nv-flash" in node.compats and node.regs:
             base, size = node.regs[0].addr, node.regs[0].size
             board["memory"]["flash"] = {"base": base, "size": size, "writable": False, "persistent": True}
-            board["alias"]["boot"] = {"base": 0, "target": base, "size": size}
+            if series not in ("f7", "h7"):  # they have the ITCM at 0
+                board["alias"]["boot"] = {"base": 0, "target": base, "size": size}
             board["peripheral"]["flash_array"] = {"type": "stm32-flash-array", "base": base, "size": size}
     for name in ABSENT.get(chip_name(edt), ()):
         board["peripheral"].pop(name, None)
@@ -246,7 +259,7 @@ def describe(edt):
         # Switched off, it may still be on the board: Zephyr's port doesn't use it.
         if node and node.status == "okay":
             rcc[key] = node.props["clock-frequency"].val
-    names = {"sram0": "sram", "ccm0": "ccm", "backup_sram": "backup_sram"}
+    names = {"sram0": "sram", "ccm0": "ccm", "backup_sram": "backup_sram", "itcm": "itcm", "dtcm": "dtcm", "sram4": "sram4"}
     for label, name in names.items():
         if (node := edt.label2node.get(label)) and node.regs:
             board["memory"][name] = {"base": node.regs[0].addr, "size": sum(r.size for r in node.regs)}
@@ -257,6 +270,8 @@ def describe(edt):
     cpu = next((n for n in edt.nodes if n.path.startswith("/cpus/cpu@")), None)
     core = next((c for c in (cpu.compats if cpu else []) if c.startswith("arm,cortex-m")), "arm,cortex-m4f")
     board["core"] = {"type": core.removeprefix("arm,").removesuffix("f").replace("+", "plus"), "fpu": core.endswith("f")}
+    if board["core"]["type"] == "cortex-m7":  # of which it says nothing
+        del board["core"]["fpu"]
     nvic = next((n for n in edt.nodes if any("nvic" in c for c in n.compats)), None)
     if nvic and "arm,num-irq-priority-bits" in nvic.props:
         board["core"]["priority_bits"] = nvic.props["arm,num-irq-priority-bits"].val

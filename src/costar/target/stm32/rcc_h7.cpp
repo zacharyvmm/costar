@@ -111,7 +111,12 @@ class RccH7 final : public Rcc {
     }
   }
   uint64_t timer_rate(Gate::Bus bus) const override { return bus == Gate::Bus::Apb2 ? rates_.timer2 : rates_.timer1; }
+  const ModeTable& modes() const override { return mode_tables::kOnlySleeps; }
   uint64_t kernel_rate(const Model& part) const override;
+  // Of revision V: the system clock, or half of it if HPRE divides.
+  uint64_t synchronous_adc_rate(const Model&) const override {
+    return ahb_divisor(bits(reg_(D1CFGR), 0, 4)) == 1 ? rates_.system : rates_.system / 2;
+  }
   // The random number generator's; USB and SDMMC choose for themselves.
   uint64_t pll48() const override {
     const std::array<uint64_t, 4> choices{ready_rate(Hsi48), rates_.pll[0].q, running_lse(), running_lsi()};
@@ -155,7 +160,7 @@ class RccH7 final : public Rcc {
     uint64_t p = 0, q = 0, r = 0;
   };
   struct Rates {
-    uint64_t cpu = 0, hclk = 0, pclk1 = 0, pclk2 = 0, pclk3 = 0, pclk4 = 0, timer1 = 0, timer2 = 0, rtc = 0;
+    uint64_t system = 0, cpu = 0, hclk = 0, pclk1 = 0, pclk2 = 0, pclk3 = 0, pclk4 = 0, timer1 = 0, timer2 = 0, rtc = 0;
     std::array<Pll, 3> pll{};
   };
 
@@ -427,7 +432,8 @@ class RccH7 final : public Rcc {
       r.pll[n].r = (enables & 4) != 0 ? frequency / (bits(dividers, 24, 7) + 1) : 0;
     }
     const std::array<uint64_t, 4> system{ready_rate(Hsi), ready_rate(Csi), ready_rate(Hse), r.pll[0].p};
-    r.cpu = system[bits(reg_(CFGR), 3, 2)] / ahb_divisor(bits(reg_(D1CFGR), 8, 4));
+    r.system = system[bits(reg_(CFGR), 3, 2)];
+    r.cpu = r.system / ahb_divisor(bits(reg_(D1CFGR), 8, 4));
     r.hclk = r.cpu / ahb_divisor(bits(reg_(D1CFGR), 0, 4));
     const unsigned divide1 = apb_divisor(bits(reg_(D2CFGR), 4, 3)), divide2 = apb_divisor(bits(reg_(D2CFGR), 8, 3));
     r.pclk1 = r.hclk / divide1;
@@ -456,7 +462,7 @@ class RccH7 final : public Rcc {
     rates_ = compute();
     if (rates_.cpu == 0) {  // PLL1's P output is off
       warn_once(CFGR | 3, "the system runs on a clock that is off");
-      rates_.cpu = rates_.hclk = kCsiHz;
+      rates_.system = rates_.cpu = rates_.hclk = kCsiHz;
     }
     if (rates_.cpu != cpu_before) {
       chip_.set_core_clock(rates_.cpu);

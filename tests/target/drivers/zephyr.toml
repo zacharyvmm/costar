@@ -5,11 +5,13 @@
 #
 #   test      a directory under zephyr/, tests/drivers/ if it has no slash first
 #   board     the board, or a list of them
-#   until     what the console says at the end (default: ztest's success line)
+#   until     what the console says at the end (default: ztest's success line);
+#             a list if it has to say several things, in any order
 #   overlay       a devicetree overlay besides the test's own for the board
 #   test_overlay  one of the test's overlays, as its tests.yaml gives it
 #   fails     the cases that must fail, and why: a fault of the test or driver
 #   timeout   seconds a run may take, if it is long
+#   peer      what a second board like the first runs, with peer_overlay
 
 [[suite]]
 name = "hello"
@@ -609,6 +611,250 @@ board = "nucleo_wb55rg"
 test = "/samples/boards/st/power_mgmt/blinky"
 until = "gpiob.21 = 1 (#4)"
 run = ["--watch", "gpiob.21"]
+
+# ── The Cortex-M7s: STM32F7 and H7 ────────────────────────────────────
+
+[[suite]]
+name = "hello"
+board = ["nucleo_f746zg", "nucleo_f767zi", "nucleo_h743zi", "nucleo_h753zi"]
+test = "/samples/hello_world"
+until = "Hello World!"
+
+[[suite]]
+name = "kernel_common"
+board = ["nucleo_f746zg", "nucleo_f767zi", "nucleo_h743zi", "nucleo_h753zi"]
+test = "/tests/kernel/common"
+
+[[suite]]
+name = "kernel_sched"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "/tests/kernel/sched/schedule_api"
+
+[[suite]]
+name = "kernel_timer"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "/tests/kernel/timer/timer_api"
+
+[[suite]]
+name = "kernel_interrupt"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "/tests/arch/common/interrupt"
+
+[[suite]]
+name = "kernel_fpu"  # threads that share the double-precision registers
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "/tests/kernel/fpu_sharing/generic"
+
+[[suite]]
+name = "kernel_mpu"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "/tests/kernel/mem_protect/mem_protect"
+
+[[suite]]
+name = "kernel_cache"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "/tests/arch/common/cache"
+
+[[suite]]
+name = "clocks"
+board = "nucleo_h743zi"
+test = "clock_control/stm32_clock_configuration/stm32h7_core"
+
+[[suite]]
+name = "uart_basic"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "uart/uart_basic_api"
+run = ["--type", "Please send characters to serial console=hello\r",
+       "--type", "Please send characters to serial console=hello\r",
+       "--type", "Please send characters to serial console=hello\r"]
+
+[[suite]]
+name = "uart_async"
+board = "nucleo_f767zi"
+test = "uart/uart_async_api"
+run = ["--set", "usart6.loopback=true"]
+
+[[suite]]
+name = "uart_async"
+board = "nucleo_h743zi"
+test = "uart/uart_async_api"
+run = ["--set", "usart2.loopback=true"]
+
+[[suite]]
+name = "gpio_basic"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "gpio/gpio_basic_api"
+overlay = """
+/ {
+  resources {
+    compatible = "test-gpio-basic-api";
+    out-gpios = <&gpioc 8 0>;
+    in-gpios = <&gpioc 6 0>;
+  };
+};
+"""
+run = ["--set", "gpioc.jumpers=8:gpioc.6"]
+
+[[suite]]
+name = "dma_loop"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "dma/loop_transfer"
+
+[[suite]]
+name = "dma_blen"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "dma/chan_blen_transfer"
+
+[[suite]]
+name = "spi_loopback"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "spi/spi_loopback"
+run = ["--set", "spi1.loopback=true"]
+
+[[suite]]
+name = "i2c_target"
+board = ["nucleo_f746zg", "nucleo_h753zi"]
+test = "i2c/i2c_target_api"
+config = ["CONFIG_APP_DUAL_ROLE_I2C=y"]
+run = ["--link", "i2c1=i2c2"]
+
+[[suite]]
+name = "counter"
+board = ["nucleo_f746zg", "nucleo_h743zi"]
+test = "counter/counter_basic_api"
+run = ["--ms", "600000"]
+timeout = 900
+
+[[suite]]
+name = "adc"
+board = "nucleo_f767zi"
+test = "adc/adc_api"
+
+[[suite]]
+name = "adc"
+board = "nucleo_h743zi"
+test = "adc/adc_api"
+# Longer sampling, as for stm32f4_disco: two results come within 160 cycles.
+overlay = """
+#include <zephyr/dt-bindings/adc/adc.h>
+&adc1 {
+  channel@c { zephyr,acquisition-time = <ADC_ACQ_TIME_MAX>; };
+  channel@f { zephyr,acquisition-time = <ADC_ACQ_TIME_MAX>; };
+};
+"""
+
+[[suite]]
+name = "adc_dma"
+board = ["nucleo_f746zg", "nucleo_h743zi"]
+test = "adc/adc_api"
+config = ["CONFIG_ADC_STM32_DMA=y", "CONFIG_TEST_USERSPACE=n"]
+
+[[suite]]
+name = "dac"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "dac/dac_api"
+test_overlay = "dac1-channel1.overlay"
+
+[[suite]]
+name = "can_api"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "can/api"
+
+[[suite]]
+name = "can_fd"
+board = "nucleo_h743zi"
+test = "can/api"
+config = ["CONFIG_CAN_FD_MODE=y"]
+
+[[suite]]
+name = "flash"
+board = "nucleo_f767zi"
+test = "flash/common"
+
+[[suite]]
+name = "flash"
+board = "nucleo_h743zi"
+test = "flash/common"
+overlay = """
+&flash0 {
+  partitions {
+    storage_partition: partition@180000 { compatible = "zephyr,mapped-partition"; label = "storage"; reg = <0x180000 0x40000>; };
+  };
+};
+"""
+
+[[suite]]
+name = "watchdog_independent"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "watchdog/wdt_basic_api"
+overlay_file = "boards/stm32_iwdg.overlay"
+
+[[suite]]
+name = "watchdog_window"
+board = "nucleo_f767zi"
+test = "watchdog/wdt_basic_api"
+overlay_file = "boards/stm32_wwdg.overlay"
+
+[[suite]]
+name = "watchdog_window"
+board = "nucleo_h743zi"
+test = "watchdog/wdt_basic_api"
+overlay_file = "boards/stm32_wwdg_h7.overlay"
+
+[[suite]]
+name = "rtc"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "rtc/rtc_api"
+run = ["--ms", "120000"]
+
+[[suite]]
+name = "entropy"
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "entropy/api"
+
+[[suite]]
+name = "pwm_capture"
+board = "nucleo_h743zi"
+test = "pwm/pwm_loopback"
+run = ["--pwm", "tim2.3=tim5.0", "--pwm", "tim5.0=tim2.3", "--ms", "60000"]
+
+[[suite]]
+name = "ethernet"  # TCP over IPv4 and IPv6, with a little UDP, between two boards
+board = ["nucleo_f767zi", "nucleo_h743zi"]
+test = "/samples/net/sockets/echo_client"
+until = ["IPv4 TCP: Exchanged 1000 packets", "IPv6 TCP: Exchanged 1000 packets"]
+peer = "/samples/net/sockets/echo_server"
+peer_overlay = "&mac { local-mac-address = [02 00 00 00 00 02]; };"
+run = ["--link", "eth=peer:eth", "--at", "0:eth-phy.0=1", "--at", "3000:eth-phy.0=0"]  # plugged in once the server listens
+
+[[suite]]
+name = "sd_card"
+board = "nucleo_f767zi"
+test = "disk/disk_access"
+overlay = """
+&sdmmc1 {
+  pinctrl-0 = <&sdmmc1_d0_pc8 &sdmmc1_d1_pc9 &sdmmc1_d2_pc10 &sdmmc1_d3_pc11 &sdmmc1_ck_pc12 &sdmmc1_cmd_pd2>;
+  pinctrl-names = "default";
+  status = "okay";
+};
+"""
+run = ["--set", "sdmmc1.card_mb=64", "--ms", "120000"]
+fails = { test_erase = "the driver gives HAL_SD_Erase the block after the last one, which a card refuses at its end" }
+
+[[suite]]
+name = "sd_card"
+board = "nucleo_h743zi"
+test = "disk/disk_access"
+overlay = """
+&pll { div-q = <20>; };
+&sdmmc1 {
+  pinctrl-0 = <&sdmmc1_d0_pc8 &sdmmc1_d1_pc9 &sdmmc1_d2_pc10 &sdmmc1_d3_pc11 &sdmmc1_ck_pc12 &sdmmc1_cmd_pd2>;
+  pinctrl-names = "default";
+  status = "okay";
+};
+"""
+run = ["--set", "sdmmc1.card_mb=64", "--ms", "120000"]
+fails = { test_erase = "the driver gives HAL_SD_Erase the block after the last one, which a card refuses at its end" }
 
 # ── Nordic's nRF52 ────────────────────────────────────────────────────
 #

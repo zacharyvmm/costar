@@ -139,6 +139,44 @@ TEST_CASE("usb otg: attaches, is reset, and counts frames") {
   CHECK(board.warnings() == 0);
 }
 
+TEST_CASE("usb otg: without its clock it is off the bus, and hears of nothing but VBUS") {
+  Stm32Usb board;
+  board.connect();
+  board.write("usb_otg_fs.GINTSTS", ~0u);
+  board.said();
+  board.stop_clock("usb_otg_fs");
+  CHECK(board.said() == Said{packet(usb::Bus::Detached)});
+  CHECK(board.tell(packet(usb::Bus::Reset)).empty());
+  CHECK(board.tell(packet(usb::Bus::Running, {0x35, 0x01})).empty());
+  CHECK(board.tell(packet(Pid::Setup, {0, 0}, kGetDevice)).empty());
+  board.run_ms(5);
+  board.tell(packet(usb::Bus::Suspended));
+  board.run_ms(5);
+  CHECK_FALSE(board.irq(67));
+  board.clock({"usb_otg_fs"});
+  CHECK(board.said() == Said{packet(usb::Bus::Attached)});
+  CHECK((board.read("usb_otg_fs.GINTSTS") & (1u << 3 | 1u << 11 | 1u << 12 | 1u << 13)) == 0);
+  CHECK((board.read("usb_otg_fs.GRXSTSR")) == 0);
+  board.run_ms(5);
+  CHECK_FALSE(board.irq(67));
+  board.connect();
+  CHECK((board.read("usb_otg_fs.GINTSTS") >> 12 & 3) == 3);
+
+  // With VBUS sensing, the cable is pulled out and in again while the clock is off.
+  board.write("usb_otg_fs.GCCFG", 1u << 16 | 1u << 19);  // VBUSBSEN
+  board.said();
+  board.stop_clock("usb_otg_fs");
+  board.tell(packet(usb::Bus::NoPower));
+  CHECK(board.tell(packet(usb::Bus::Power)).empty());
+  board.clock({"usb_otg_fs"});
+  CHECK(board.said() == Said{packet(usb::Bus::Attached)});
+  board.stop_clock("usb_otg_fs");
+  board.tell(packet(usb::Bus::NoPower));
+  board.clock({"usb_otg_fs"});
+  CHECK(board.said().empty());
+  CHECK((board.read("usb_otg_fs.GOTGINT") & 4) != 0);  // SEDET
+}
+
 TEST_CASE("usb otg: control transfers") {
   Stm32Usb board;
   board.connect();

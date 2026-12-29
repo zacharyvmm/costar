@@ -49,7 +49,10 @@ void Rcc::change_clocks(bool others_too) {
 void Rcc::reset_clients(Gate::Bus bus, uint32_t rising) {
   for (Model* client : clients_) {
     const Gate& gate = client->reset_gate();
-    if (gate.bus == bus && gate.bit >= 0 && (rising & bit(static_cast<unsigned>(gate.bit))) != 0) client->reset();
+    if (gate.bus == bus && gate.bit >= 0 && (rising & bit(static_cast<unsigned>(gate.bit))) != 0) {
+      client->before_reset_alone();
+      client->reset();
+    }
   }
 }
 

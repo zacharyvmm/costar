@@ -224,6 +224,7 @@ class Fdcan final : public Model {
 
   void clocks_changed() override {
     if (kernel_hz() == stamp_clock_.hz) return;
+    stamp_cycles_ = stamp_cycles();
     stamp_clock_ = {chip_.now(), kernel_hz()};
     transmit_next(chip_.now());
     update();
@@ -253,6 +254,8 @@ class Fdcan final : public Model {
   }
 
   bool has_own_clock() const override { return true; }
+  void on_clock() override { clocks_changed(); }  // its enable bit is the bus's
+
   void on_reset() override {
     leave_bus();
     restart_stamps();
@@ -272,7 +275,7 @@ class Fdcan final : public Model {
   void on_state(StateIo& io) override {
     for (Fifo& f : rx_) io(f.fill, f.get, f.put);
     io(events_.fill, events_.get, events_.put, pending_, cancelling_, tx_get_, tx_put_, used_, sending_, done_at_,
-       on_bus_at_, stamp_clock_, wraps_seen_);
+       on_bus_at_, stamp_cycles_, stamp_clock_, wraps_seen_);
   }
 
   // ── Registers, by the H7's names ────────────────────────────────────
@@ -475,15 +478,16 @@ class Fdcan final : public Model {
     return ticks_to_ns(frame.nominal * nominal_cycles() + frame.data * data_cycles(), kernel_hz());
   }
 
+  // Of the kernel clock, since the timestamps began.
+  uint64_t stamp_cycles() const { return stamp_cycles_ + stamp_clock_.ticks(chip_.now()); }
+  uint64_t cycles_per_stamp() const { return nominal_cycles() * (bits(reg_(TSCC), 16, 4) + 1); }
   // Bit times, by TSCC's prescaler.
-  uint64_t stamps() const {
-    if (bits(reg_(TSCC), 0, 2) != 1) return 0;
-    return stamp_clock_.ticks(chip_.now()) / (nominal_cycles() * (bits(reg_(TSCC), 16, 4) + 1));
-  }
+  uint64_t stamps() const { return bits(reg_(TSCC), 0, 2) == 1 ? stamp_cycles() / cycles_per_stamp() : 0; }
   uint32_t timestamp() const { return static_cast<uint32_t>(stamps() & 0xFFFF); }
   uint64_t wraps() const { return stamps() >> 16; }
   void restart_stamps() {
     stamp_clock_ = {chip_.now(), kernel_hz()};
+    stamp_cycles_ = 0;
     wraps_seen_ = 0;
   }
 
@@ -820,8 +824,8 @@ class Fdcan final : public Model {
     // Only a timestamp's wrap comes by itself.
     if (sending_ != kNone || (pending_ != 0 && chip_.now() < on_bus_at_)) return;
     const bool wants_wrap = (reg_(IE) & flag(TimestampWrap)) != 0 && bits(reg_(TSCC), 0, 2) == 1 && wraps() == wraps_seen_;
-    const uint64_t cycles = nominal_cycles() * (bits(reg_(TSCC), 16, 4) + 1);
-    chip_.schedule(*this, wants_wrap ? stamp_clock_.at((wraps() + 1) * 0x1'0000 * cycles) : kNever);
+    const uint64_t wrap = (wraps() + 1) * 0x1'0000 * cycles_per_stamp();
+    chip_.schedule(*this, wants_wrap ? stamp_clock_.at(wrap - stamp_cycles_) : kNever);
   }
 
   const bool g4_;
@@ -838,6 +842,7 @@ class Fdcan final : public Model {
   uint32_t sending_ = kNone;
   Time done_at_ = kNever;
   Time on_bus_at_ = 0;
+  uint64_t stamp_cycles_ = 0;  // until stamp_clock_ started
   TickClock stamp_clock_;
   uint64_t wraps_seen_ = 0;
 };
@@ -847,7 +852,7 @@ class Fdcan final : public Model {
 class ClockCalibration final : public Model {
  public:
   ClockCalibration(Chip& chip, const PeripheralSpec& spec)
-      : Model(chip, spec, {{0x00, "CREL"}, {kConfig, "CCFG", 0x4}, {0x08, "CSTAT", 0x0020'0203}, {0x0C, "CWD"}, {0x10, "IR", 0, 3},
+      : Model(chip, spec, {{0x00, "CREL"}, {kConfig, "CCFG", 0x4}, {0x08, "CSTAT", 0x0203'FFFF}, {0x0C, "CWD"}, {0x10, "IR", 0, 3},
                            {0x14, "IE"}}) {}
 
  private:

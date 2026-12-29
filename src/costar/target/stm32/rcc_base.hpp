@@ -50,7 +50,7 @@ class RccBase : public Rcc {
   void check_flash_speed() override;
 
   // ── For PWR ─────────────────────────────────────────────────────────
-  const ModeTable& modes() const { return family_.modes; }
+  const ModeTable& modes() const override { return family_.modes; }
   // The chip goes into stop mode, standby or shutdown: what doesn't go on in it is off.
   void enter(Mode mode);
   // The core woke: the clocks are those that a stop leaves.

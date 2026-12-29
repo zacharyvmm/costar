@@ -10,6 +10,15 @@
 
 namespace costar::target::stm32 {
 
+// A peripheral that wants to know when the DMA has made the last transfer of its request.
+class DmaUser {
+ public:
+  virtual void dma_done() = 0;
+
+ protected:
+  ~DmaUser() = default;
+};
+
 // What a peripheral's request lines lead to: a DMA controller whose streams
 // serve fixed requests, or a multiplexer (DMAMUX) in front of one.
 class DmaController : public Model {
@@ -27,11 +36,52 @@ class DmaController : public Model {
   virtual void pulse_request(Route route) = 0;
   // Items left if this request's stream is running, else 0.
   virtual uint32_t remaining(Route route) const = 0;
+  // This request's stream goes on by itself after its last item (circular).
+  virtual bool repeats(Route route) const { return (void)route, false; }
   // The peripheral that controls the flow (SDIO) sent its last item.
   virtual void finish(Route route) { (void)route; }
 
+  // From Model::connect(): `user` hears of every transfer that this request completes, right
+  // after its last item is where it goes, but not of one that a bus error ends.
+  void tell_when_done(Route route, DmaUser& user) { users_.push_back({route, &user}); }
+
  protected:
   using Model::Model;
+  void done(Route route) {
+    for (const User& u : users_) {
+      if (u.route.stream == route.stream && u.route.channel == route.channel) u.user->dma_done();
+    }
+  }
+
+ private:
+  struct User {
+    Route route;
+    DmaUser* user;
+  };
+  std::vector<User> users_;
+};
+
+// One request line of a peripheral, connected to the streams that name it.
+class DmaRequest {
+ public:
+  // From Model::connect(): the board's DMA controllers know "usart2_tx".
+  void connect(Chip& chip, std::string_view request, DmaUser* user = nullptr);
+  void set(bool level);
+  void pulse();
+  void finish();
+  uint32_t remaining() const;
+  bool repeats() const;
+  bool level() const { return level_; }
+  void state(StateIo& io) { io(level_); }
+  void reset() { set(false); }
+
+ private:
+  struct Target {
+    DmaController* dma;
+    DmaController::Route route;
+  };
+  std::vector<Target> targets_;
+  bool level_ = false;
 };
 
 // The DMA controller of the F2, F4 and F7 (RM0090 ch. 10): 8 streams, each
@@ -46,7 +96,11 @@ class DmaController : public Model {
 // controller can copy memory (only DMA2 can).  Parameters `stream0` to `stream7`
 // give the request on each channel as in the manual's table, 8 or 16
 // words each: "spi3_rx i2c1_rx tim4_ch1 - ...".  "+" joins requests that share a
-// channel.
+// channel.  `second_port` is what the peripheral port reaches, where that isn't what the memory
+// port does.
+//
+// A stream's transfer-complete flag is a request too, `<name>_stream<n>_tc`: the H7's
+// MDMA goes on from there.
 class Dma final : public DmaController {
  public:
   Dma(Chip& chip, const PeripheralSpec& spec);
@@ -55,6 +109,7 @@ class Dma final : public DmaController {
   void set_request(Route route, bool level) override;
   void pulse_request(Route route) override;
   uint32_t remaining(Route route) const override;
+  bool repeats(Route route) const override;
   void finish(Route route) override;
 
  private:
@@ -71,6 +126,7 @@ class Dma final : public DmaController {
   };
   static constexpr unsigned kCyclesPerFifo = 16;
 
+  void connect() override;
   uint32_t value(uint32_t reg) const override;
   void on_write(uint32_t reg, uint32_t value) override;
   void on_reset() override;
@@ -83,6 +139,7 @@ class Dma final : public DmaController {
     for (Stream& s : streams_) {
       io(s.reload, s.peripheral, s.memory, s.fifo, s.fill, s.requested, s.pulsed, s.moved, s.last_item);
     }
+    for (DmaRequest& done : done_) done.state(io);
     io(next_copy_);
   }
 
@@ -117,30 +174,9 @@ class Dma final : public DmaController {
   std::array<std::vector<std::string>, 8> requests_;  // by stream, then channel
   unsigned channel_bits_ = 3;
   std::array<Stream, 8> streams_{};
+  std::array<DmaRequest, 8> done_;
   Time next_copy_ = kNever;
   bool serving_ = false;  // within serve(): requests that change now are seen by its loop
-};
-
-// One request line of a peripheral, connected to the streams that name it.
-class DmaRequest {
- public:
-  // From Model::connect(): the board's DMA controllers know "usart2_tx".
-  void connect(Chip& chip, std::string_view request);
-  void set(bool level);
-  void pulse();
-  void finish();
-  uint32_t remaining() const;
-  bool level() const { return level_; }
-  void state(StateIo& io) { io(level_); }
-  void reset() { set(false); }
-
- private:
-  struct Target {
-    DmaController* dma;
-    DmaController::Route route;
-  };
-  std::vector<Target> targets_;
-  bool level_ = false;
 };
 
 }  // namespace costar::target::stm32

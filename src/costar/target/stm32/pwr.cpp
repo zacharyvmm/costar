@@ -1,9 +1,16 @@
 #include "costar/target/stm32/pwr.hpp"
 
+#include <format>
+
 #include "costar/target/stm32/rcc.hpp"
 #include "costar/target/stm32/types.hpp"
 
 namespace costar::target::stm32 {
+
+void Pwr::ask_for_standby(uint32_t reg, const char* field) {
+  const bool only_sleeps = rcc() == nullptr || in(rcc()->modes(), Mode::Standby).has_power();
+  if (only_sleeps) warn_once(reg | 1, std::format("standby mode ({}) is not modelled: the chip will only sleep", field));
+}
 
 namespace {
 enum : uint32_t { CR = 0x00, CSR = 0x04 };
@@ -56,9 +63,7 @@ void PwrF4::on_write(uint32_t reg, uint32_t value) {
   }
   if ((value & kClearWakeup) != 0) reg_(CSR) &= ~kWakeup;
   if ((value & kClearStandby) != 0) reg_(CSR) &= ~kStandby;
-  if ((value & kPowerDown) != 0) {
-    warn_once(CR | 1, "standby mode (PWR_CR.PDDS) is not modelled: the chip will only sleep");
-  }
+  if ((value & kPowerDown) != 0) ask_for_standby(CR, "PWR_CR.PDDS");
   reg_(CR) = value & ~(kClearWakeup | kClearStandby);
 }
 
@@ -87,9 +92,7 @@ class PwrF7 final : public Pwr {
   void on_write(uint32_t reg, uint32_t value) override {
     switch (reg) {
       case CR1:
-        if ((value & kPowerDown) != 0) {
-          warn_once(CR1 | 1, "standby mode (PWR_CR1.PDDS) is not modelled: the chip will only sleep");
-        }
+        if ((value & kPowerDown) != 0) ask_for_standby(CR1, "PWR_CR1.PDDS");
         reg_(CR1) = value & ~(kClearStandby | kClearWakeup);
         return;
       case CSR1: reg_(CSR1) = value & (kWakeupPin | kBackupRegulator); return;  // EIWUP, BRE

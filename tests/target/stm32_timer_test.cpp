@@ -1,6 +1,11 @@
 // STM32 parts that measure time: timers, watchdogs, RTC, ADC and DAC.
 #include <doctest/doctest.h>
 
+#include <compare>
+#include <set>
+#include <string>
+#include <vector>
+
 #include "stm32_board.hpp"
 
 using namespace costar;
@@ -409,6 +414,77 @@ TEST_CASE("stm32 tim: centre-aligned with ARR below the counter turns round at t
     board.write(timer + ".CR1", kOn);
     board.run_us(2);
     CHECK(board.read(timer + ".CNT") <= 100);
+  }
+}
+
+TEST_CASE("stm32 tim: the three centre-aligned modes, with every kind of compare value on every channel") {
+  // RM0410 figure 226 and SR.CCxIF, and the same in the other manuals; DIR has turned at both ends.
+  constexpr uint32_t kTop = 8, kInside = 3;
+  struct Match {
+    uint32_t count;
+    bool down;
+    auto operator<=>(const Match&) const = default;
+  };
+  constexpr Match kAtTop{kTop, true}, kAtBottom{0, false}, kGoingUp{kInside, false}, kGoingDown{kInside, true};
+  struct Case {
+    uint32_t mode, compare;
+    std::set<Match> matches;  // of each period
+  };
+  const std::vector<Case> cases = {
+      {1, 0, {}},          {1, kInside, {kGoingDown}},           {1, kTop, {kAtTop}}, {1, kTop + 4, {kAtTop}},
+      {2, 0, {kAtBottom}}, {2, kInside, {kGoingUp}},             {2, kTop, {}},       {2, kTop + 4, {kAtTop}},
+      {3, 0, {kAtBottom}}, {3, kInside, {kGoingUp, kGoingDown}}, {3, kTop, {kAtTop}}, {3, kTop + 4, {kAtTop}},
+  };
+  struct Timers {
+    const char* board;
+    std::vector<std::string> names;
+    unsigned channels;
+  };
+  const Timers timers[] = {{"stm32f4_disco", {"tim1", "tim3"}, 4}, {"nucleo_f746zg", {"tim1", "tim8"}, 6},
+                           {"nucleo_f767zi", {"tim1", "tim2"}, 6}, {"nucleo_h743zi", {"tim1", "tim8"}, 6},
+                           {"nucleo_g474re", {"tim1", "tim3"}, 6}, {"nucleo_l476rg", {"tim1", "tim8"}, 6},
+                           {"nucleo_f103rb", {"tim1", "tim2"}, 4}};
+  const auto flag = [](unsigned channel) { return channel < 4 ? 2u << channel : 1u << (12 + channel); };
+  for (const auto& [name, names, channels] : timers) {
+    for (const std::string& timer : names) {
+      for (const auto& [mode, compare, matches] : cases) {
+        CAPTURE(name);
+        CAPTURE(timer);
+        CAPTURE(mode);
+        CAPTURE(compare);
+        TestBoard board(name);
+        board.clock({timer});
+        const std::string tim = timer + ".";
+        const unsigned count = board.has(tim + "CCR5") ? channels : 4;
+        uint32_t flags = 0;
+        for (unsigned channel = 0; channel < count; ++channel) {
+          flags |= flag(channel);
+          board.write(tim + "CCR" + std::to_string(channel + 1), compare);
+        }
+        board.write(tim + "PSC", 999);
+        board.write(tim + "ARR", kTop);
+        board.write(tim + "EGR", 1);
+        board.write(tim + "CR1", mode << 5);
+        board.write(tim + "CR1", mode << 5 | kOn);
+        const Time tick = 1'000'000'000'000 / board.core_hz();
+        board.run_ns(tick * 2 * kTop);
+        board.write(tim + "SR", 0);
+        std::set<Match> seen;
+        const Time end = board.now() + tick * 2 * kTop;
+        while (board.now() < end) {
+          board.run_ns(tick / 4);
+          const uint32_t set = board.read(tim + "SR") & flags;
+          if (set == 0) continue;
+          CHECK(set == flags);  // the channels do it alike
+          seen.insert({board.read(tim + "CNT"), (board.read(tim + "CR1") & 1u << 4) != 0});
+          board.write(tim + "SR", 0);
+        }
+        CHECK((seen == matches));
+        // However long nobody looks.
+        board.run_ns(100 * tick * kTop);
+        CHECK((board.read(tim + "SR") & flags) == (matches.empty() ? 0 : flags));
+      }
+    }
   }
 }
 

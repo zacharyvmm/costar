@@ -50,7 +50,7 @@ void SpiBus::connect() {
 
 void SpiBus::on_reset() {
   if (opened_) release(*opened_);
-  shifting_ = awaiting_ = false;
+  shifting_ = awaiting_ = pausing_ = false;
   done_at_ = left_ = kNever;
   miso_ = ~0u;
   mosi_ = 0;
@@ -60,7 +60,7 @@ void SpiBus::on_reset() {
 }
 
 void SpiBus::on_state(StateIo& io) {
-  io(selected_, opened_, tag_, awaiting_, shifting_, done_at_, left_, miso_, mosi_, request_, reply_, position_);
+  io(selected_, opened_, tag_, awaiting_, shifting_, pausing_, done_at_, left_, miso_, mosi_, request_, reply_, position_);
 }
 
 // ── Chip selects ──────────────────────────────────────────────────────
@@ -126,9 +126,15 @@ void SpiBus::shift_out(uint32_t data, Time at, Time duration) {
   chip_.schedule(*this, done_at_);
 }
 
+void SpiBus::pause(Time at, Time duration) {
+  pausing_ = true;
+  done_at_ = time_add(at, duration);
+  chip_.schedule(*this, done_at_);
+}
+
 void SpiBus::stop_shifting() {
-  shifting_ = awaiting_ = false;
-  done_at_ = kNever;
+  shifting_ = awaiting_ = pausing_ = false;
+  done_at_ = left_ = kNever;
   chip_.schedule(*this, kNever);
   if (!request_.empty()) answer_master();  // which reads 1s from here on
 }
@@ -180,6 +186,7 @@ void SpiBus::serve_master(Frame request) {
       request_.clear();
       reply_.clear();
       stop_shifting();
+      update();
     }
     return chip_.send(name(), {request[0], request[1], COSTAR_SPI_OK});
   }
@@ -224,6 +231,8 @@ void SpiBus::next_slave_frame() {
   if (!slave_frame_left()) answer_master();
 }
 
+// The master clocks its frame to the end whatever happens here.  What comes in is taken over
+// at the end, and lost without a clock then.
 void SpiBus::slave_frame_done() {
   shifting_ = false;
   done_at_ = kNever;
@@ -244,7 +253,9 @@ void SpiBus::answer_master() {
 // ── Time ──────────────────────────────────────────────────────────────
 
 void SpiBus::on_time() {
-  if (master()) {
+  if (std::exchange(pausing_, false)) {
+    pause_over(std::exchange(done_at_, kNever));
+  } else if (master()) {
     const Time end = std::exchange(done_at_, kNever);
     shifting_ = awaiting_ = false;
     frame_done(miso_ & frame_mask(data_bits()), end);
@@ -256,12 +267,11 @@ void SpiBus::on_time() {
 
 // A master's data frame stands still while the clock is off.
 void SpiBus::on_clock() {
-  const bool runs = input_hz() != 0;
-  if (!runs && master() && done_at_ != kNever) {
+  if (!works() && master() && done_at_ != kNever) {
     left_ = std::max(done_at_, chip_.now()) - chip_.now();
     done_at_ = kNever;
     chip_.schedule(*this, kNever);
-  } else if (runs && left_ != kNever) {
+  } else if (works() && left_ != kNever) {
     done_at_ = time_add(chip_.now(), std::exchange(left_, kNever));
     chip_.schedule(*this, done_at_);
   }

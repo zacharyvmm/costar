@@ -4,8 +4,8 @@
 // watchdog, with real conversion times.
 //
 // Each is the registers device `adcN`: register c is the voltage on its
-// channel c in millivolts, set from outside, and sampled when a conversion of
-// the channel starts.  Unless set, the internal channels read 1210 mV (VREFINT),
+// channel c in millivolts, set from outside, and measured at the end of the sampling
+// phase of a conversion.  Unless set, the internal channels read 1210 mV (VREFINT),
 // 760 mV (the temperature sensor at 25 degrees) and 3300 mV over the VBAT
 // divider.  Where the temperature sensor shares channel 18 with VBAT, its
 // voltage is register 19.
@@ -21,6 +21,7 @@
 //   temperature_channel     16 or 18
 //   vbat_divider            2 or 4
 //   f1                      it is the F1's
+//   f7                      it is the F7's, with other triggers
 // and of the common part:
 //   single                  the chip has one converter, so no CDR
 #include <algorithm>
@@ -91,20 +92,17 @@ class AdcCommon final : public Model {
     }
     return all;
   }
-  void on_write(uint32_t reg, uint32_t value) override {
-    if (reg != CCR) return;
-    if (bits(value, 0, 5) != 0) return unsupported("dual and triple modes (CCR.MULTI)");
-    reg_(CCR) = value;
-  }
+  void on_write(uint32_t reg, uint32_t value) override;
 };
 
-class Adc final : public Model, public TriggerListener {
+class Adc final : public Model, public TriggerListener, public DmaUser {
  public:
   Adc(Chip& chip, const PeripheralSpec& spec)
       : Model(chip, spec, table()),
         vref_(static_cast<uint32_t>(std::max<int64_t>(int_param(spec, "vref_mv", 3300), 1))),
         temperature_channel_(static_cast<unsigned>(int_param(spec, "temperature_channel", 16))),
-        is_f1_(flag_param(spec, "f1", false)) {
+        is_f1_(flag_param(spec, "f1", false)),
+        is_f7_(flag_param(spec, "f7", false)) {
     inputs_[17] = is_f1_ ? 1200 : 1210;
     inputs_[18] = static_cast<uint32_t>(3300 / std::max<int64_t>(int_param(spec, "vbat_divider", 2), 1));
     inputs_[temperature_channel_ == 18 ? kSharedTemperature : 16] = is_f1_ ? 1430 : 760;
@@ -112,6 +110,7 @@ class Adc final : public Model, public TriggerListener {
 
   std::vector<DeviceSpec> devices() const override { return {{.name = name(), .kind = DeviceKind::Registers}}; }
   void input(std::string_view, uint32_t reg, uint32_t value) override {
+    measure();
     if (reg < inputs_.size()) inputs_[reg] = value;
   }
 
@@ -119,10 +118,27 @@ class Adc final : public Model, public TriggerListener {
     return regular_trigger_is(source, what, line) || injected_trigger_is(source, what, line);
   }
 
-  void triggered(const TriggerSource& source, Trigger what, unsigned line) override {
+  void triggered(const TriggerSource& source, Trigger what, unsigned line, Edges edges) override {
     if ((reg_(CR2) & kOn) == 0) return;
-    if (injected_trigger_is(source, what, line)) start_injected();
-    if (regular_trigger_is(source, what, line)) start_regular();
+    // EXTEN and JEXTEN.  The F1 knows rising edges alone.
+    const uint32_t wanted = is_f1_ ? uint32_t{kRisingEdge} : bits(reg_(CR2), 28, 2);
+    const uint32_t injected_wanted = is_f1_ ? uint32_t{kRisingEdge} : bits(reg_(CR2), 20, 2);
+    if ((edges & injected_wanted) != 0 && injected_trigger_is(source, what, line)) start_injected();
+    if ((edges & wanted) != 0 && regular_trigger_is(source, what, line)) start_regular();
+    update();
+  }
+
+  // Measure the input, if the sampling phase is over: something is about to change it, or needs
+  // the sample.
+  void measure() {
+    if (sampled_at_ > chip_.now()) return;
+    sampled_at_ = kNever;
+    sample_ = convert(channel_);
+  }
+
+  // The DMA's last item: no more requests, unless DDS says otherwise.
+  void dma_done() override {
+    if (!is_f1_ && (reg_(CR2) & (kDmaOn | kDmaGoesOn)) == kDmaOn) dma_over_ = true;
     update();
   }
 
@@ -150,8 +166,8 @@ class Adc final : public Model, public TriggerListener {
 
   void connect() override {
     common_ = part<AdcCommon>("adc_common");
-    dma_.connect(chip_, name());
-    for (const char* timer : {"tim1", "tim2", "tim3", "tim4", "tim5", "tim8"}) {
+    dma_.connect(chip_, name(), this);
+    for (const char* timer : {"tim1", "tim2", "tim3", "tim4", "tim5", "tim6", "tim8"}) {
       if (Timer* t = part<Timer>(timer)) t->add_listener(*this);
     }
     if (Exti* exti = part<Exti>("exti")) exti->add_listener(*this);
@@ -162,15 +178,15 @@ class Adc final : public Model, public TriggerListener {
     regular_ = injected_ = {};
     converting_ = false;
     converting_injected_ = false;
-    sample_ = 0;
+    channel_ = sample_ = 0;
     unread_ = false;
     dma_over_ = false;
-    done_at_ = calibrated_at_ = kNever;
+    sampled_at_ = done_at_ = calibrated_at_ = kNever;
     dma_.reset();
   }
 
   void on_state(StateIo& io) override {
-    io(inputs_, regular_.active, regular_.position, injected_.active, injected_.position, converting_, converting_injected_, sample_, unread_, dma_over_, done_at_, calibrated_at_);
+    io(inputs_, regular_.active, regular_.position, injected_.active, injected_.position, converting_, converting_injected_, channel_, sample_, unread_, dma_over_, sampled_at_, done_at_, calibrated_at_);
     dma_.state(io);
   }
 
@@ -181,15 +197,13 @@ class Adc final : public Model, public TriggerListener {
     if (reg == DR) {
       reg_(SR) &= ~kDone;
       unread_ = false;
-      // The DMA's last item: no more requests, unless DDS says otherwise.
-      const bool by_last_dma = (reg_(CR2) & (kDmaOn | kDmaGoesOn)) == kDmaOn && !is_f1_ && dma_.remaining() == 1;
-      if (by_last_dma) dma_over_ = true;
       update();
     }
     return result;
   }
 
   void on_write(uint32_t reg, uint32_t value) override {
+    measure();
     if (reg == CR2) tell_timers(&Timer::listeners_change);
     switch (reg) {
       case SR: reg_(SR) &= value; break;
@@ -255,7 +269,7 @@ class Adc final : public Model, public TriggerListener {
   void stop() {
     regular_ = injected_ = {};
     converting_ = false;
-    done_at_ = kNever;
+    sampled_at_ = done_at_ = kNever;
     schedule_next();
   }
 
@@ -282,6 +296,11 @@ class Adc final : public Model, public TriggerListener {
         {"tim2", Trigger::Capture3}, {"tim2", Trigger::Capture4}, {"tim2", Trigger::Output},   {"tim3", Trigger::Capture1},
         {"tim3", Trigger::Output},   {"tim4", Trigger::Capture4}, {"tim5", Trigger::Capture1}, {"tim5", Trigger::Capture2},
         {"tim5", Trigger::Capture3}, {"tim8", Trigger::Capture1}, {"tim8", Trigger::Output},   {"exti", Trigger::ExtiLine, 11}};
+    static constexpr Selection kF7Sources[16] = {
+        {"tim1", Trigger::Capture1}, {"tim1", Trigger::Capture2}, {"tim1", Trigger::Capture3}, {"tim2", Trigger::Capture2},
+        {"tim5", Trigger::Output},   {"tim4", Trigger::Capture4}, {"tim3", Trigger::Capture4}, {"tim8", Trigger::Output},
+        {"tim8", Trigger::Output2},  {"tim1", Trigger::Output},   {"tim1", Trigger::Output2},  {"tim2", Trigger::Output},
+        {"tim4", Trigger::Output},   {"tim6", Trigger::Output},   {"-", Trigger::Output},      {"exti", Trigger::ExtiLine, 11}};
     static constexpr Selection kF1Sources[7] = {
         {"tim1", Trigger::Capture1}, {"tim1", Trigger::Capture2}, {"tim1", Trigger::Capture3}, {"tim2", Trigger::Capture2},
         {"tim3", Trigger::Output},   {"tim4", Trigger::Capture4}, {"exti", Trigger::ExtiLine, 11}};
@@ -289,7 +308,8 @@ class Adc final : public Model, public TriggerListener {
       const uint32_t selected = bits(reg_(CR2), 17, 3);
       return (reg_(CR2) & kTriggerOn) != 0 && selected < 7 && is(source, what, line, kF1Sources[selected]);
     }
-    return bits(reg_(CR2), 28, 2) != 0 && is(source, what, line, kSources[bits(reg_(CR2), 24, 4)]);
+    const Selection* sources = is_f7_ ? kF7Sources : kSources;
+    return bits(reg_(CR2), 28, 2) != 0 && is(source, what, line, sources[bits(reg_(CR2), 24, 4)]);
   }
 
   bool injected_trigger_is(const TriggerSource& source, Trigger what, unsigned line) const {
@@ -298,6 +318,11 @@ class Adc final : public Model, public TriggerListener {
         {"tim3", Trigger::Capture2}, {"tim3", Trigger::Capture4}, {"tim4", Trigger::Capture1}, {"tim4", Trigger::Capture2},
         {"tim4", Trigger::Capture3}, {"tim4", Trigger::Output},   {"tim5", Trigger::Capture4}, {"tim5", Trigger::Output},
         {"tim8", Trigger::Capture2}, {"tim8", Trigger::Capture3}, {"tim8", Trigger::Capture4}, {"exti", Trigger::ExtiLine, 15}};
+    static constexpr Selection kF7Sources[16] = {
+        {"tim1", Trigger::Output},   {"tim1", Trigger::Capture4}, {"tim2", Trigger::Output},   {"tim2", Trigger::Capture1},
+        {"tim3", Trigger::Capture4}, {"tim4", Trigger::Output},   {"-", Trigger::Output},      {"tim8", Trigger::Capture4},
+        {"tim1", Trigger::Output2},  {"tim8", Trigger::Output},   {"tim8", Trigger::Output2},  {"tim3", Trigger::Capture3},
+        {"tim5", Trigger::Output},   {"tim3", Trigger::Capture1}, {"tim6", Trigger::Output},   {"-", Trigger::Output}};
     static constexpr Selection kF1Sources[7] = {
         {"tim1", Trigger::Output},   {"tim1", Trigger::Capture4}, {"tim2", Trigger::Output},   {"tim2", Trigger::Capture1},
         {"tim3", Trigger::Capture4}, {"tim4", Trigger::Output},   {"exti", Trigger::ExtiLine, 15}};
@@ -305,7 +330,8 @@ class Adc final : public Model, public TriggerListener {
       const uint32_t selected = bits(reg_(CR2), 12, 3);
       return (reg_(CR2) & kInjectedTriggerOn) != 0 && selected < 7 && is(source, what, line, kF1Sources[selected]);
     }
-    return bits(reg_(CR2), 20, 2) != 0 && is(source, what, line, kSources[bits(reg_(CR2), 16, 4)]);
+    const Selection* sources = is_f7_ ? kF7Sources : kSources;
+    return bits(reg_(CR2), 20, 2) != 0 && is(source, what, line, sources[bits(reg_(CR2), 16, 4)]);
   }
 
   static bool is(const TriggerSource& source, Trigger what, unsigned line, const Selection& selection) {
@@ -314,7 +340,7 @@ class Adc final : public Model, public TriggerListener {
   }
 
   void tell_timers(void (Timer::*what)()) {
-    for (const char* timer : {"tim1", "tim2", "tim3", "tim4", "tim5", "tim8"}) {
+    for (const char* timer : {"tim1", "tim2", "tim3", "tim4", "tim5", "tim6", "tim8"}) {
       if (Timer* t = part<Timer>(timer)) (t->*what)();
     }
   }
@@ -348,24 +374,30 @@ class Adc final : public Model, public TriggerListener {
     injected_.active = true;
     if ((reg_(CR1) & kInjectedDiscontinuous) == 0) injected_.position = 0;
     // A regular conversion that is running is given up, and done again after.
-    if (!converting_ || !converting_injected_) convert_next(chip_.now());
+    if (converting_ && (converting_injected_ || done_at_ <= chip_.now())) return;
+    convert_next(chip_.now());
   }
 
   void convert_next(Time at) {
     converting_ = injected_.active || regular_.active;
     converting_injected_ = injected_.active;
     if (!converting_) {
-      done_at_ = kNever;
+      sampled_at_ = done_at_ = kNever;
       return schedule_next();
     }
     const unsigned channel = converting_injected_ ? injected_channel(injected_.position) : regular_channel(regular_.position);
+    channel_ = channel;
     static constexpr unsigned kSampling[] = {3, 15, 28, 56, 84, 112, 144, 480};
     const uint32_t time = channel >= kChannels ? 0  // convert() warns
                           : channel >= 10 ? bits(reg_(SMPR1), 3 * (channel - 10), 3) : bits(reg_(SMPR2), 3 * channel, 3);
     static constexpr unsigned kF1HalfCycles[] = {3, 15, 27, 57, 83, 111, 143, 479};
-    const uint64_t cycles = kSampling[time] + resolution();
-    sample_ = convert(channel);
-    done_at_ = time_add(at, is_f1_ ? adc_time(kF1HalfCycles[time] + 25) : ticks_to_ns(cycles * prescaler(), std::max<uint64_t>(clock_hz(), 1)));
+    const uint64_t sampling = is_f1_ ? kF1HalfCycles[time] : 2 * uint64_t{kSampling[time]};
+    const auto after = [&](uint64_t half_cycles) {
+      if (is_f1_) return time_add(at, adc_time(half_cycles));
+      return time_add(at, ticks_to_ns(half_cycles * prescaler(), 2 * std::max<uint64_t>(clock_hz(), 1)));
+    };
+    sampled_at_ = after(sampling);
+    done_at_ = after(sampling + (is_f1_ ? 25 : 2 * resolution()));
     schedule_next();
   }
 
@@ -400,6 +432,7 @@ class Adc final : public Model, public TriggerListener {
     }
     if (done_at_ > chip_.now()) return schedule_next();
     const Time end = done_at_;
+    measure();
     if (converting_injected_) injected_done(); else regular_done();
     convert_next(end);
     update();
@@ -461,7 +494,10 @@ class Adc final : public Model, public TriggerListener {
     if (level > bits(reg_(HTR), 0, 12) || level < bits(reg_(LTR), 0, 12)) reg_(SR) |= kWatchdog;
   }
 
-  std::vector<Time*> deadlines() override { return {&done_at_, &calibrated_at_}; }
+  std::vector<Time*> deadlines() override {
+    measure();  // a sampling phase that is over doesn't wait for the clock
+    return {&sampled_at_, &done_at_, &calibrated_at_};
+  }
   void deadlines_moved() override { schedule_next(); }
 
   void update() {
@@ -475,7 +511,7 @@ class Adc final : public Model, public TriggerListener {
 
   const uint32_t vref_;
   const unsigned temperature_channel_;
-  const bool is_f1_;
+  const bool is_f1_, is_f7_;
   AdcCommon* common_ = nullptr;
   DmaRequest dma_;
 
@@ -483,11 +519,22 @@ class Adc final : public Model, public TriggerListener {
   Sequence regular_, injected_;
   bool converting_ = false;
   bool converting_injected_ = false;
+  unsigned channel_ = 0;  // the one being converted
   uint32_t sample_ = 0;
   bool unread_ = false;    // DR holds a result nobody has read
   bool dma_over_ = false;
+  Time sampled_at_ = kNever;  // the end of the sampling phase, until sample_ is taken
   Time done_at_ = kNever, calibrated_at_ = kNever;
 };
+
+void AdcCommon::on_write(uint32_t reg, uint32_t value) {
+  if (reg != CCR) return;
+  if (bits(value, 0, 5) != 0) return unsupported("dual and triple modes (CCR.MULTI)");
+  for (const char* name : {"adc1", "adc2", "adc3"}) {
+    if (Adc* adc = part<Adc>(name)) adc->measure();
+  }
+  reg_(CCR) = value;
+}
 
 }  // namespace
 

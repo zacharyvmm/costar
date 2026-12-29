@@ -57,7 +57,9 @@ TEST_CASE("stm32 usart: receiving, overrun and idle") {
   CHECK((board.read("usart2.SR") & 0x20) != 0);
   CHECK(board.read("usart2.DR") == 'x');
   CHECK_FALSE(board.irq(38));
-  board.run_us(150);
+  board.run_us(190);
+  CHECK_FALSE(board.irq(38));  // the byte, and nearly another
+  board.run_us(15);
   CHECK(board.irq(38));
   CHECK((board.read("usart2.SR") & 0x10) != 0);  // IDLE, cleared by reading SR, then DR
   board.read("usart2.DR");
@@ -636,6 +638,7 @@ TEST_CASE("stm32 usart: what is wrong with a byte is in SR beside it") {
   board.write("usart2.CR1", 1u << 13 | 1u << 2);
   const auto received = [&](uint32_t flags) {
     board.receive("usart2", {0x41}, flags);
+    if (flags == COSTAR_UART_BREAK) board.run_us(100);  // a frame at 115200 baud, and more
     const uint32_t status = board.read("usart2.SR") & 0x2F;  // but for IDLE
     board.read("usart2.DR");
     board.run_us(200);
@@ -669,6 +672,7 @@ TEST_CASE("stm32 usart: breaks, and LIN mode's detection of them") {
   CHECK(board.sent("usart2").back().frame == Frame{0});
 
   board.receive("usart2", {0}, COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(10));
+  board.run_us(550);
   CHECK((board.read("usart2.SR") & 0x100) != 0);
   CHECK(board.irq(38));
   board.write("usart2.SR", ~0x100u);
@@ -677,5 +681,6 @@ TEST_CASE("stm32 usart: breaks, and LIN mode's detection of them") {
   board.set("usart2.CR2", 1u << 5);  // LBDL: 11 bits
   board.run_ms(1);
   board.receive("usart2", {0}, COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(10));
+  board.run_ms(2);
   CHECK((board.read("usart2.SR") & 0x100) == 0);
 }

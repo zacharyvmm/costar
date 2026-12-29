@@ -150,6 +150,7 @@ class DmaV1 final : public DmaController, public RemappedDma {
   }
 
   uint32_t remaining(Route route) const override { return running(route) ? reg_(at(route.stream, CNDTR)) : 0; }
+  bool repeats(Route route) const override { return running(route) && (control(route.stream) & kCircular) != 0; }
 
   void requests_moved() override { serve(); }
 
@@ -326,6 +327,11 @@ class DmaV1 final : public DmaController, public RemappedDma {
       c.memory = reg_(at(channel, CMAR));
     }
     set_flags(channel, flags(channel) | kDone);  // EN stays, and does nothing more
+    if ((control & kMemoryToMemory) != 0) return;
+    const uint32_t requests = connected(channel);
+    for (unsigned i = 0; i < 32; ++i) {
+      if ((requests & bit(i)) != 0) done({channel, i});
+    }
   }
 
   void bus_error(unsigned channel) {
@@ -375,8 +381,9 @@ class DmaV1 final : public DmaController, public RemappedDma {
 // Board: `irqs` = the overrun interrupt.  Parameters:
 //   outputs    the channels behind it, in order: "dma1:7 dma2:5"
 //   requests   the peripherals' numbers in the manual's table: "5:adc1 10:i2c1_rx"
+//   generators      how many there are (4)
+//   signals    of the generators, by number, if they aren't the 16 EXTI lines: "- - exti0"
 enum : uint32_t { kStatus = 0x80, kClear = 0x84, kGenerators = 0x100, kGeneratorStatus = 0x140, kGeneratorClear = 0x144 };
-constexpr unsigned kGeneratorCount = 4;
 constexpr uint32_t kGeneratorOn = bit(16), kGeneratorOverrunIe = bit(8), kSynchronised = bit(16);
 
 struct Output {
@@ -396,12 +403,30 @@ std::vector<Output> outputs_of(const PeripheralSpec& spec) {
   return all;
 }
 
+uint32_t generator_count(const PeripheralSpec& spec) {
+  const int64_t count = int_param(spec, "generators", 4);
+  if (count < 0 || count > 8) throw std::invalid_argument(spec.name + ": at most 8 generators");
+  return static_cast<uint32_t>(count);
+}
+
+// The EXTI line that each signal of the generators is; kOther: something else.
+constexpr unsigned kOther = ~0u;
+std::vector<unsigned> signals_of(const PeripheralSpec& spec) {
+  static constexpr const char* kLines = "exti0 exti1 exti2 exti3 exti4 exti5 exti6 exti7 exti8 exti9 exti10 exti11 exti12 exti13 exti14 exti15";
+  std::vector<unsigned> all;
+  for (const std::string& text : words(text_param(spec, "signals", kLines))) {
+    if (text != "-" && !text.starts_with("exti")) throw std::invalid_argument(spec.name + ": signals are written \"- - exti0\"");
+    all.push_back(text == "-" ? kOther : static_cast<unsigned>(std::stoul(text.substr(4))));
+  }
+  return all;
+}
+
 Registers mux_table(const PeripheralSpec& spec) {
   Registers all;
   for (uint32_t i = 0; i < outputs_of(spec).size(); ++i) all.push_back({4 * i, std::format("C{}CR", i)});
   all.push_back({kStatus, "CSR"});
   all.push_back({kClear, "CFR"});
-  for (uint32_t i = 0; i < kGeneratorCount; ++i) all.push_back({kGenerators + 4 * i, std::format("RG{}CR", i)});
+  for (uint32_t i = 0; i < generator_count(spec); ++i) all.push_back({kGenerators + 4 * i, std::format("RG{}CR", i)});
   all.push_back({kGeneratorStatus, "RGSR"});
   all.push_back({kGeneratorClear, "RGCFR"});
   return all;
@@ -409,7 +434,7 @@ Registers mux_table(const PeripheralSpec& spec) {
 
 class DmaMux final : public DmaController, public TriggerListener {
  public:
-  DmaMux(Chip& chip, const PeripheralSpec& spec) : DmaController(chip, spec, mux_table(spec)), outputs_(outputs_of(spec)) {
+  DmaMux(Chip& chip, const PeripheralSpec& spec) : DmaController(chip, spec, mux_table(spec)), outputs_(outputs_of(spec)), signals_(signals_of(spec)), generators_(generator_count(spec)) {
     for (const std::string& text : words(text_param(spec, "requests", ""))) {
       const size_t colon = text.find(':');
       if (colon == std::string::npos) throw std::invalid_argument(name() + ": requests are written \"5:adc1 10:i2c1_rx\"");
@@ -449,27 +474,47 @@ class DmaMux final : public DmaController, public TriggerListener {
     }
     return most;
   }
-
-  bool listens(const TriggerSource&, Trigger what, unsigned line) const override {
-    if (what != Trigger::ExtiLine) return false;
-    for (uint32_t i = 0; i < kGeneratorCount; ++i) {
-      const uint32_t control = reg_(kGenerators + 4 * i);
-      if ((control & kGeneratorOn) != 0 && bits(control, 17, 2) != 0 && bits(control, 0, 5) == line) return true;
+  bool repeats(Route route) const override {
+    for (size_t i = 0; i < outputs_.size(); ++i) {
+      if (selected(i) != route.channel || controllers_[i] == nullptr) continue;
+      if (controllers_[i]->repeats({outputs_[i].channel, 0})) return true;
     }
     return false;
   }
 
-  void triggered(const TriggerSource&, Trigger, unsigned line) override {
-    for (uint32_t i = 0; i < kGeneratorCount; ++i) {
+  bool listens(const TriggerSource&, Trigger what, unsigned line) const override {
+    if (what != Trigger::ExtiLine) return false;
+    for (uint32_t i = 0; i < generators_; ++i) {
       const uint32_t control = reg_(kGenerators + 4 * i);
-      if ((control & kGeneratorOn) == 0 || bits(control, 17, 2) == 0 || bits(control, 0, 5) != line) continue;
+      if ((control & kGeneratorOn) != 0 && bits(control, 17, 2) != 0 && signal(control) == line) return true;
+    }
+    return false;
+  }
+
+  void triggered(const TriggerSource&, Trigger, unsigned line, Edges) override {
+    for (uint32_t i = 0; i < generators_; ++i) {
+      const uint32_t control = reg_(kGenerators + 4 * i);
+      if ((control & kGeneratorOn) == 0 || bits(control, 17, 2) == 0 || signal(control) != line) continue;
       for (uint32_t n = 0; n <= bits(control, 19, 5); ++n) pulse_request({0, i + 1});
     }
   }
 
  private:
+  // An output's channel has made its last transfer: that of the request that is selected there.
+  struct Forward final : DmaUser {
+    Forward() = default;
+    Forward(DmaMux* mux, size_t output) : mux(mux), output(output) {}
+    void dma_done() override { mux->done({0, mux->selected(output)}); }
+    DmaMux* mux = nullptr;
+    size_t output = 0;
+  };
+
   void connect() override {
     for (const Output& output : outputs_) controllers_.push_back(part<DmaController>(output.controller));
+    for (size_t i = 0; i < outputs_.size(); ++i) {
+      forwards_[i] = {this, i};
+      if (controllers_[i] != nullptr) controllers_[i]->tell_when_done({outputs_[i].channel, 0}, forwards_[i]);
+    }
     if (Exti* exti = part<Exti>("exti")) exti->add_listener(*this);
   }
 
@@ -477,6 +522,12 @@ class DmaMux final : public DmaController, public TriggerListener {
     for (size_t i = 0; i < outputs_.size(); ++i) connect_output(i);
   }
   void on_state(StateIo& io) override { io(levels_); }
+
+  // The EXTI line that starts a generator.
+  unsigned signal(uint32_t control) const {
+    const uint32_t number = bits(control, 0, 5);
+    return number < signals_.size() ? signals_[number] : kOther;
+  }
 
   uint32_t selected(size_t output) const { return reg_(static_cast<uint32_t>(4 * output)) & 0xFF; }
   bool level(uint32_t request) const { return request != 0 && (levels_[request / 32] & bit(request % 32)) != 0; }
@@ -490,8 +541,8 @@ class DmaMux final : public DmaController, public TriggerListener {
   }
 
   void on_write(uint32_t reg, uint32_t value) override {
-    if (reg >= kGenerators && reg < kGenerators + 4 * kGeneratorCount) {
-      const bool other_signal = (value & kGeneratorOn) != 0 && bits(value, 17, 2) != 0 && bits(value, 0, 5) > 15;
+    if (reg >= kGenerators && reg < kGenerators + 4 * generators_) {
+      const bool other_signal = (value & kGeneratorOn) != 0 && bits(value, 17, 2) != 0 && signal(value) == kOther;
       if (other_signal) return unsupported(std::format("a request generator with signal {}: only EXTI lines", bits(value, 0, 5)));
       reg_(reg) = value;
       return;
@@ -511,8 +562,11 @@ class DmaMux final : public DmaController, public TriggerListener {
   }
 
   const std::vector<Output> outputs_;
+  const std::vector<unsigned> signals_;  // of the generators
+  const uint32_t generators_;
   std::vector<std::pair<std::string, unsigned>> requests_;
   std::vector<DmaController*> controllers_;  // of each output
+  std::array<Forward, 16> forwards_;         // of each output
   std::array<uint32_t, 8> levels_{};         // of the requests, by number
 };
 

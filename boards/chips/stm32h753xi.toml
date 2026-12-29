@@ -1,0 +1,13 @@
+# STM32H753xI (RM0433): the H743 with cryptographic accelerators
+include = "stm32h743xi.toml"
+name = "stm32h753xi"
+
+[peripheral.cryp]
+type = "stm32-not-modelled"
+base = 0x48021000
+size = 0x400
+
+[peripheral.hash]
+type = "stm32-not-modelled"
+base = 0x48021400
+size = 0x400

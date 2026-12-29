@@ -1,14 +1,14 @@
 """Run other people's firmware for STM32, nRF52 and RP2040 boards on costar: Zephyr's
-driver tests, or the examples of ST's STM32Cube packages (F4, L4, G0, F1) or of
-Raspberry Pi, all unmodified.
+driver tests, or the examples of ST's STM32Cube packages (F4, F7, H7, L4, G0, F1) or
+of Raspberry Pi, all unmodified.
 
     run_suites.py zephyr ZEPHYR   RUN_BOARD WORK [NAME...] [options]
     run_suites.py cube   CUBE     RUN_BOARD WORK [NAME...] [options]
     run_suites.py pico   EXAMPLES RUN_BOARD WORK [NAME...] [options]
 
 ZEPHYR is a Zephyr tree whose west modules are installed; the compiler is the
-one ZEPHYR_TOOLCHAIN_VARIANT names.  CUBE is a clone of STM32CubeF4, L4, G0 or F1 with its
-submodules; the compiler is arm-none-eabi-gcc.  EXAMPLES is a clone of
+one ZEPHYR_TOOLCHAIN_VARIANT names.  CUBE is a clone of STM32CubeF4 or another
+of these with its submodules; the compiler is arm-none-eabi-gcc.  EXAMPLES is a clone of
 pico-examples; PICO_SDK_PATH says where the SDK is.  RUN_BOARD is the built
 costar_run_board, WORK a directory for the builds, which are kept.  NAME is part
 of a suite's name.  --only build and --only run do one half of the work.
@@ -48,7 +48,8 @@ def check(command, log, **options):
 
 
 class ZephyrTest:
-    CONSOLES = {"nucleo_g474re": "lpuart1", "nucleo_wb55rg": "usart1", "stm32_min_dev": "usart1"}
+    CONSOLES = {"nucleo_g474re": "lpuart1", "nucleo_wb55rg": "usart1", "stm32_min_dev": "usart1", "nucleo_f746zg": "usart3",
+                "nucleo_f767zi": "usart3", "nucleo_h743zi": "usart3", "nucleo_h753zi": "usart3"}
 
     @staticmethod
     def variants(suite, args):
@@ -60,18 +61,24 @@ class ZephyrTest:
         self.suite, self.args, self.board = suite, args, suite["board"].split("/")[0]
         self.name = f"{suite['name']}@{self.board}"
         self.work = args.work / f"{suite['name']}-{self.board}"
-        self.elf = self.work / "build/zephyr/zephyr.elf"
-        self.until = suite.get("until", SUCCESS)
+        self.elf, self.peer = self.work / "build/zephyr/zephyr.elf", self.work / "peer/zephyr/zephyr.elf"
+        until = suite.get("until", SUCCESS)
+        self.until = until if isinstance(until, list) else [until]
 
     def build(self):
-        suite, args, work = self.suite, self.args, self.work
+        if "peer" in self.suite:
+            self.build_app({"test": self.suite["peer"], "board": self.suite["board"], "overlay": self.suite["peer_overlay"]}, "peer")
+        self.build_app(self.suite, "build")
+
+    def build_app(self, suite, directory):
+        args, work = self.args, self.work
         test = suite["test"]
         source = args.source / test[1:] if test.startswith("/") else args.source / "tests/drivers" / test
         options = [f"-DBOARD={suite['board']}", *args.cmake]
         overlays = [suite["test_overlay"]] if "test_overlay" in suite else []
         if "overlay" in suite:
-            (work / "costar.overlay").write_text(suite["overlay"])
-            overlays.append(str(work / "costar.overlay"))
+            (work / f"{directory}.overlay").write_text(suite["overlay"])
+            overlays.append(str(work / f"{directory}.overlay"))
         if overlays:
             options.append(f"-DEXTRA_DTC_OVERLAY_FILE={';'.join(overlays)}")
         if "overlay_file" in suite:
@@ -82,12 +89,15 @@ class ZephyrTest:
             (work / "costar.conf").write_text("\n".join(suite["config"]) + "\n")
             options.append(f"-DEXTRA_CONF_FILE={work / 'costar.conf'}")
         env = dict(os.environ, ZEPHYR_BASE=str(args.source))
-        check(["cmake", "-GNinja", "-S", source, "-B", work / "build", *options], work / "configure.log", env=env)
-        check([*shlex.split(args.wrapper), "ninja", f"-j{args.threads}", "-C", work / "build"], work / "build.log", env=env)
+        check(["cmake", "-GNinja", "-S", source, "-B", work / directory, *options], work / f"{directory}-configure.log", env=env)
+        check([*shlex.split(args.wrapper), "ninja", f"-j{args.threads}", "-C", work / directory], work / f"{directory}.log", env=env)
 
     def options(self):
         console = ["--console", self.CONSOLES[self.board]] if self.board in self.CONSOLES else []
-        return ["--until", self.until, "--fail", FAILURE, "--ms", "60000", *console, *self.suite.get("run", [])]
+        peer = ["--peer", str(self.peer)] if "peer" in self.suite else []
+        until, *too = self.until
+        until = ["--until", until, *(option for text in too for option in ("--and", text))]
+        return [*until, "--fail", FAILURE, "--ms", "60000", *console, *peer, *self.suite.get("run", [])]
 
 
 class CubeExample:
@@ -108,9 +118,12 @@ class CubeExample:
         "NUCLEO-L476RG": ("nucleo_l476rg", "gpioa.21", ("gpioc.29", 0)),
         "NUCLEO-G071RB": ("nucleo_g071rb", "gpioa.21", ("gpioc.29", 0)),
         "STM32F103RB-Nucleo": ("nucleo_f103rb", "gpioa.21", ("gpioc.29", 0)),
+        "STM32F767ZI-Nucleo": ("nucleo_f767zi", "gpiob.16", ("gpioc.29", 1)),
+        "NUCLEO-H743ZI": ("nucleo_h743zi", "gpiob.16", ("gpioc.29", 1)),
     }
-    CPUS = {"nucleo_g071rb": ["-mcpu=cortex-m0plus"], "nucleo_f103rb": ["-mcpu=cortex-m3"]}
-    CONSOLES = {"nucleo_f429zi": "usart3"}
+    M7 = ["-mcpu=cortex-m7", "-mfpu=fpv5-d16", "-mfloat-abi=hard"]
+    CPUS = {"nucleo_g071rb": ["-mcpu=cortex-m0plus"], "nucleo_f103rb": ["-mcpu=cortex-m3"], "nucleo_f767zi": M7, "nucleo_h743zi": M7}
+    CONSOLES = {"nucleo_f429zi": "usart3", "nucleo_f767zi": "usart3", "nucleo_h743zi": "usart3"}
 
     def __init__(self, suite, args):
         self.suite, self.args = suite, args
@@ -287,6 +300,8 @@ RENODE_PLATFORMS = {
     "nucleo_g071rb": "cpus/stm32g0.repl",
     "nucleo_f072rb": "cpus/stm32f072.repl",
     "nucleo_l073rz": "cpus/stm32l072.repl",
+    "nucleo_f767zi": "boards/nucleo_f767zi.repl",
+    "nucleo_h743zi": "boards/nucleo_h753zi.repl",  # the same chip but for its cryptography
 }
 
 
@@ -294,9 +309,10 @@ def run_on_renode(test, args):
     log = test.work / "renode.log"
     log.unlink(missing_ok=True)
     script = test.work / "costar.resc"
+    console = test.CONSOLES.get(test.board, "usart2")
     script.write_text(f"""mach create
 machine LoadPlatformDescription @platforms/{RENODE_PLATFORMS[test.board]}
-sysbus.usart2 CreateFileBackend @{log} true
+sysbus.{console} CreateFileBackend @{log} true
 sysbus LoadELF @{test.elf}
 emulation RunFor "60"
 quit
@@ -308,7 +324,7 @@ quit
         except subprocess.TimeoutExpired:
             pass
     console = log.read_text(errors="replace") if log.exists() else ""
-    result = "pass" if test.until in console else "FAIL" if FAILURE in console else "NO END"
+    result = "pass" if all(text in console for text in test.until) else "FAIL" if FAILURE in console else "NO END"
     return result + cases(console)
 
 

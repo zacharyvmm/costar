@@ -342,9 +342,9 @@ class SpiV2 final : public SpiBus {
                    ((status & kReceived) != 0 && (control & kReceivedIe) != 0) ||
                    ((status & (kCrcError | kModeFault | kOverrun)) != 0 && (control & kErrorIe) != 0));
     transmit_dma_.set(on() && (control & kDmaTransmit) != 0 && (status & kEmpty) != 0);
-    // The last of an odd number of frames that DMA reads in pairs comes alone.
+    // The other DMA channel may have emptied the FIFO by now.  The last of an odd number
+    // of frames that DMA reads in pairs comes alone.
     const bool single = (control & kLastDmaReceive) != 0 && !receive_.empty() && receive_dma_.remaining() == 1;
-    // The status again: the DMA that wrote DR just now may have read it as well.
     receive_dma_.set((control & kDmaReceive) != 0 && ((this->status() & kReceived) != 0 || single));
   }
 

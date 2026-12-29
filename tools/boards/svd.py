@@ -80,7 +80,7 @@ KNOWN_IN = [
      "of the high-density chips (RM0008: the others have 10)"),
     (r"F[01]", r"can1", r"MCR|MSR|TSR|FMR",
      "zero in the SVDs; the manuals' values are bxCAN's in all families"),
-    (r".*", r"can1", r"F(1[4-9]|2\d)R\d",
+    (r"(F[013]|G|L|WB)", r"can1", r"F(1[4-9]|2\d)R\d",
      "of the chips with CAN2: the others have 14 filter banks"),
     (r"F0", r"crc", r"INIT|POL",
      "at another offset in the SVDs; POL is missing"),
@@ -108,7 +108,7 @@ KNOWN_IN = [
      "missing in the SVD"),
     (r"G", r"fdcan[23]", r"(FDCAN_)?CKDIV",
      "one register for all, in FDCAN1"),
-    (r".*", r"flash", r"OBR|OPTR|WRP.*|PCROP.*|SEC[12]?R|ECC2R",
+    (r"(F[013]|G|L|WB)", r"flash", r"OBR|OPTR|WRP.*|PCROP.*|SEC[12]?R|ECC2R",
      "option bytes as shipped; the SVDs give other bits or names"),
     (r"L0", r"flash", r"SR",
      "RM0367: ENDHV and READY are set"),
@@ -144,14 +144,57 @@ KNOWN_IN = [
      "RM0444 and ST's header have it"),
     (r"G0B1", r"rtc", r"TR",
      "RM0444: 0"),
-    (r".*", r"spi\d", r"CR[12]",
+    (r"(F[013]|G|L|WB)", r"spi\d", r"CR[12]",
      "CR2 starts with 8 bits a frame (0x700), which the SVDs leave out or have in CR1"),
     (r"L4", r"spi\d", r"I2SCFGR",
      "these have no I2S; it stays zero"),
-    (r".*", r"syscfg", r"CFGR\d|(COMP|OPAMP)\d_CSR|VREFBUF_.*|ITLINE\d+",
+    (r"(F[013]|G|L|WB)", r"syscfg", r"CFGR\d|(COMP|OPAMP)\d_CSR|VREFBUF_.*|ITLINE\d+",
      "the comparators, amplifiers and VREFBUF are parts of their own; some registers are missing"),
     (r"(F3|G|L4)", r"tim\d+", r"(TIM\d+_)?(AF[12]|OR[123]?|TISEL|DTR2|CCR[2-6]|CCMR3.*|SMCR|RCR|BDTR)",
      "copied from timers of another kind; the break input is on after reset (BKINE)"),
+    (r"F7x.", r"exti", r"(IMR|EMR|RTSR|FTSR|SWIER|PR)1", "without the 1, as there is one bank"),
+    (r"F7x.", r"gpio.", r"BRR", "a port has none, by the manual and ST's header"),
+    (r"F7x.", r"gpio.", r"OSPEEDR", "called GPIOB_OSPEEDR for all ports"),
+    (r"F7x.", r"rcc", r"DCKCFGR[12]", "RM0410: 0, the SVD repeats PLLI2SCFGR's value"),
+    (r"(F7x.|H7)", r"tim[18]", r"CCR6", "CRR6 is a typing error"),
+    (r"F7x7", r"tim[18]", r"AF[12]", "RM0410: BKINE is 1 after a reset"),
+    (r"F7x.", r"tim[23]", r"OR[12]", "RM0410: TIM2 has one option register, OR, and TIM3 none"),
+    (r"F7x.", r"tim5", r"OR", "missing in the SVD"),
+    (r"F7x.", r"tim1[034]", r"OR", "RM0410: only TIM11 has one"),
+    (r"F7x.", r"tim1[0134]", r"SMCR", "RM0410: these timers of one channel have none"),
+    (r"F7x.", r"iwdg", r"WINR", "RM0410: 0xFFF"),
+    (r"F7x.", r"crc", r"INIT|POL", "RM0410: at 0x10 and 0x14, and neither is 0 after a reset"),
+    (r"F7x.", r"sdmmc\d", r"FIFO", "one register in the SVD, 32 addresses in the manual"),
+    (r"F7x.", r"can3", r"BTR|F(1[4-9]|2\d)R[12]", "14 filters, and RM0410: 0x01230000"),
+    (r"F7x7", r"syscfg", r"CBR", "missing"),
+    (r"F7x.", r"eth", r"MACRWUFFE?R", "a typing error"),
+    (r"H7", r"rcc", r"HSICFGR|CSICFGR", "one register, ICSCR, in revision Y; the models are of revision V"),
+    (r"H7", r"flash", r"ACR_?|CR[12]|OPTCR_?|OPTSR_(CUR|PRG)_?|(PRAR|SCAR|WPSN)_(CUR|PRG)[12]|BOOT_(CUR|PRG)",
+     "RM0433: locked, with the option bytes as shipped; 0 in the SVD"),
+    (r"H7", r"flash", r"CRC[SE]ADD[12]|CRCDATA|ECC_FA[12]", "CRCSADD1R and so on in the SVD"),
+    (r"H7", r"syscfg", r"PMCR", "RM0433: 0x0F000000, the analog switches are closed"),
+    (r"H7", r"exti", r"(IMR|EMR|PR)[123]", "CPUIMR1 in the SVD, and RM0433 has the direct lines on after a reset"),
+    (r"H7", r"gpioa", r"PUPDR", "RM0433: 0x64000000"),
+    (r"H7", r"gpio[b-k]", r"MODER|OSPEEDR|PUPDR", "the SVD gives port A's for all"),
+    (r"H7", r"tim([18]|1[567])", r"AF1", "RM0433: BKINE is 1 after a reset"),
+    (r"H7", r"tim[18]", r"AF2", "RM0433: BK2INE is 1 after a reset"),
+    (r"H7", r"tim12", r"CCMR2_Output|CCR[34]|DCR|DMAR|AF1", "the SVD gives it another timer's registers"),
+    (r"H7", r"tim1[34]", r"CR2|SMCR|CCMR2_Output|CCR[234]|DCR|DMAR|AF1", "the SVD gives them another timer's registers"),
+    (r"H7", r"adc\d", r"CR|CFGR|LTR1|HTR[123]", "of the F3's ADC in the SVD; the values are RM0433's"),
+    (r"H7", r"adc3?_common", r"CDR2", "of dual mode, which isn't modelled"),
+    (r"H7", r"crc", r"INIT|POL", "at 0x10 and 0x14 in RM0433, and not 0 after a reset"),
+    (r"H7", r"iwdg", r"WINR", "RM0433: 0xFFF"),
+    (r"H7", r"fdcan\d", r"(FD)?CAN_T(T\w+|UR(CF|NA))", "time-triggered CAN isn't modelled"),
+    (r"H7", r"fdcan\d", r"CREL|ENDN|DBTP|CCCR|NBTP|TOCC|TOCV|PSR|XIDAM", "0 in the SVD, RM0433 has values"),
+    (r"H7", r"fdcan_ccu", r"CCFG|CSTAT", "0 in the SVD, RM0433 has values"),
+    (r"H7", r"sdmmc\d", r"FIFO|VER|ID", "one FIFO register in the SVD, 16 addresses in the manual, which has no ID"),
+    (r"H7", r"sdmmc\d", r"RESPCMD", "RM0433: 0"),
+    (r"H7", r"eth", r"MACHWF0R|MACARPAR|DMACSFCSR", "missing or elsewhere: these are where ST's header has them"),
+    (r"F7x7", r"adc_common", r"", "missing in the SVD"),
+    (r"F7x.", r"rcc", r"PLLSAICFGR", "RM0410: 0x24003000"),
+    (r"H7", r"lpuart1", r"GTPR|RTOR", "of a USART: an LPUART has neither"),
+    (r"H7", r"exti", r"D3PCR3L", "in ST's header, not in the SVD"),
+    (r"(F7x7|H7)", r"dbgmcu", r"", "missing in the SVD"),
 ]
 # The same register under another name.
 SAME_NAME = [
@@ -173,6 +216,12 @@ SAME_NAME = [
     (r"^SETUP\[\d\]$|^BMREQUESTTYPE$|^BREQUEST$|^W(VALUE|INDEX|LENGTH)[LH]$", "SETUP"),
     (r"^EP(IN|OUT)(\.\w+)\[8\]$", r"ISO\1\2"),
     (r"^PSEL\.IO\[(\d)\]$", r"PSEL.IO\1"),
+    (r"^(MDMA|HSEM)_", ""),
+    (r"^(ARG|CMD|RESP\d|ACKTIME|DLEN|MASK|STA|IDMABASE\d|IDMABSIZE|IDMACTRL)R$", r"\1"),  # SDMMC's
+    (r"^DCNTR$", "DCOUNT"),
+    (r"^C1(ICR|IER|ISR|MISR)$", r"\1"),  # HSEM's for the first core
+    (r"^(MACL3A\d0)R$", r"\1"),
+    (r"^CGFR$", "I2SCFGR"),
 ]
 
 
@@ -255,8 +304,7 @@ def plain(name):
 def known(chip, part, register):
     """Whether KNOWN or KNOWN_IN tells of the difference; `chip` is the SVD's name."""
     rules = [(p, r) for p, r, _ in KNOWN]
-    if not re.match(r"STM32F[247]", chip):
-        rules += [(p, r) for chips, p, r, _ in KNOWN_IN if re.match(f"STM32{chips}", chip)]
+    rules += [(p, r) for chips, p, r, _ in KNOWN_IN if re.match(f"STM32{chips}", chip)]
     return any(re.fullmatch(p, part) and re.fullmatch(r, register) for p, r in rules)
 
 

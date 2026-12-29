@@ -246,6 +246,35 @@ TEST_CASE("stm32 flash: an erase or a program that reaches no flash fails, and s
     CHECK((board.read("flash.SR") & (kOperationError | 1u << 16)) == kOperationError);
     CHECK(board.warnings("a bank that this chip doesn't have") == 1);
   }
+  SUBCASE("an H7") {
+    constexpr uint32_t kSecond = kFlash + 0x10'0000, kNothingThere = 1u << 22;
+    TestBoard board("nucleo_h743zi", with_flash(2048, {{kFlash, 0x10'0000}}));
+    board.write("flash.KEYR2", 0x4567'0123);
+    board.write("flash.KEYR2", 0xCDEF'89AB);
+    const auto fails = [&] {
+      CHECK((board.read("flash.SR2") & (kNothingThere | 7)) == kNothingThere);  // nor is it busy
+      CHECK(board.irq(4));
+      board.write("flash.CCR2", kNothingThere);
+      board.run_ms(20'000);
+      CHECK(board.read("flash.SR2") == 0);  // no end either
+      CHECK_FALSE(board.irq(4));
+    };
+    constexpr uint32_t kInterrupts = kNothingThere | 1u << 16;
+    board.write("flash.CR2", 1u << 2 | 3u << 8 | kInterrupts);
+    board.set("flash.CR2", 1u << 7);
+    fails();
+    CHECK(board.warnings("where the board has no flash") == 1);
+    board.write("flash.CR2", 1u << 3 | kInterrupts);
+    board.set("flash.CR2", 1u << 7);
+    fails();
+    board.write("flash.CR2", 1u << 1 | kInterrupts);
+    auto& flash = dynamic_cast<stm32::Flash&>(*board.system().find("flash"));
+    for (uint32_t i = 0; i < 32; i += 4) flash.program(kSecond + i, i, 4);
+    fails();
+    // The first bank is there.
+    CHECK(board.read("flash.SR1") == 0);
+    CHECK(board.read(kFlash) == kErased);
+  }
 }
 
 // ── Whether a double word is programmed ───────────────────────────────

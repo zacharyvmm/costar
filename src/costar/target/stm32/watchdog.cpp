@@ -111,11 +111,13 @@ class Iwdg final : public Model {
 };
 
 // ── Window watchdog ───────────────────────────────────────────────────
+//
+// Board parameter `divides_by_128`: the prescaler has three bits (G0, G4, H7, WB), not two.
 
 class Wwdg final : public Model {
  public:
   Wwdg(Chip& chip, const PeripheralSpec& spec)
-      : Model(chip, spec, {{CR, "CR", 0x7F}, {CFR, "CFR", 0x7F}, {SR, "SR"}}) {}
+      : Model(chip, spec, {{CR, "CR", 0x7F}, {CFR, "CFR", 0x7F}, {SR, "SR"}}), divides_by_128_(flag_param(spec, "divides_by_128", false)) {}
 
  private:
   enum : uint32_t { CR = 0x00, CFR = 0x04, SR = 0x08 };
@@ -123,16 +125,21 @@ class Wwdg final : public Model {
 
   void on_reset() override {
     count_from_ = 0x7F;
+    counted_ = 0;
     clock_ = {};
     warned_early_ = false;
   }
-  void on_state(StateIo& io) override { io(clock_, count_from_, warned_early_); }
+  void on_state(StateIo& io) override { io(clock_, counted_, count_from_, warned_early_); }
 
   bool on() const { return (reg_(CR) & kOn) != 0; }
-  uint64_t clocks_per_count() const { return uint64_t{4096} << bits(reg_(CFR), 7, 2); }
+  uint64_t clocks_per_count() const {
+    return uint64_t{4096} << (divides_by_128_ ? bits(reg_(CFR), 11, 3) : bits(reg_(CFR), 7, 2));
+  }
 
+  // Of its clock, since it began to count from count_from_.
+  uint64_t ticks() const { return counted_ + clock_.ticks(chip_.now()); }
   uint32_t count() const {
-    const uint64_t passed = on() ? clock_.ticks(chip_.now()) / clocks_per_count() : 0;
+    const uint64_t passed = on() ? ticks() / clocks_per_count() : 0;
     return passed >= count_from_ ? 0 : static_cast<uint32_t>(count_from_ - passed);
   }
 
@@ -148,7 +155,7 @@ class Wwdg final : public Model {
       restart(value & 0x7F);
     } else if (reg == CFR) {
       const uint32_t now = count();
-      reg_(CFR) = (value & 0x3FF) | (reg_(CFR) & kInterrupt);
+      reg_(CFR) = (value & (divides_by_128_ ? 0x3A7F : 0x3FF)) | (reg_(CFR) & kInterrupt);
       restart(now);
     } else {
       reg_(SR) &= value;
@@ -156,10 +163,16 @@ class Wwdg final : public Model {
     update();
   }
 
-  void on_clock() override { restart(count()); }
+  // What is over of a count stays so.
+  void on_clock() override {
+    counted_ = ticks();
+    clock_ = {chip_.now(), clock_hz()};
+    schedule_next();
+  }
 
   void restart(uint32_t from) {
     count_from_ = from;
+    counted_ = 0;
     clock_ = {chip_.now(), clock_hz()};
     warned_early_ = from == kLastCount;
     schedule_next();
@@ -168,8 +181,8 @@ class Wwdg final : public Model {
   // At 0x40 it gives early warning; one count later it resets the chip.
   void schedule_next() {
     if (!on() || count_from_ < kLastCount) return chip_.schedule(*this, kNever);
-    const uint64_t counts = count_from_ - kLastCount + (warned_early_ ? 1 : 0);
-    chip_.schedule(*this, clock_.at(counts * clocks_per_count()));
+    const uint64_t due = (count_from_ - kLastCount + (warned_early_ ? 1 : 0)) * clocks_per_count();
+    chip_.schedule(*this, clock_.at(due - std::min(counted_, due)));
   }
 
   void on_time() override {
@@ -188,6 +201,8 @@ class Wwdg final : public Model {
     rcc()->reset_chip(Rcc::ResetCause::WindowWatchdog);
   }
 
+  const bool divides_by_128_;  // CFR.WDGTB is three bits, at another place
+  uint64_t counted_ = 0;  // cycles of its clock since count_from_, until clock_ started
   TickClock clock_;
   uint32_t count_from_ = 0x7F;
   bool warned_early_ = false;
