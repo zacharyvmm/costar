@@ -27,6 +27,7 @@ std::unique_ptr<Peripheral> make_syscfg_h7(Chip& chip, const PeripheralSpec& spe
 std::unique_ptr<Peripheral> make_mdma(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_lptim(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_crc_v2(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_ipcc(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_hsem(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_usart(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_spi(Chip& chip, const PeripheralSpec& spec);

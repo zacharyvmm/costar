@@ -411,10 +411,12 @@ type = "stm32-not-modelled"
 base = 0x50060000
 size = 0x400
 
-[peripheral.ipcc]
-type = "stm32-not-modelled"
+[peripheral.ipcc]  # nothing answers: the second core isn't there
+type = "stm32-ipcc"
 base = 0x58000C00
 size = 0x400
+irqs = [44, 45]
+clock = "ahb3:20"
 
 [peripheral.hsem]
 type = "stm32-hsem"

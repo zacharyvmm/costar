@@ -167,6 +167,7 @@ add_library(costar
   src/costar/target/stm32/gpio.cpp
   src/costar/target/stm32/gpio_f1.cpp
   src/costar/target/stm32/hsem.cpp
+  src/costar/target/stm32/ipcc.cpp
   src/costar/target/stm32/i2c.cpp
   src/costar/target/stm32/i2c_v2.cpp
   src/costar/target/stm32/lptim.cpp
