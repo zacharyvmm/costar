@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -77,6 +78,17 @@ class StateIo {
   void field(T& value) {
     static_assert(std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>, "name the fields of this type one by one");
     raw(&value, sizeof value);
+  }
+  // Any other byte than 0 or 1 isn't a bool, and undefined to read as one.
+  void field(bool& value) {
+    uint8_t byte = value ? 1 : 0;
+    raw(&byte, 1);
+    if (byte > 1) throw std::runtime_error("snapshot: damaged");
+    value = byte == 1;
+  }
+  template <size_t N>
+  void field(std::array<bool, N>& items) {
+    for (bool& item : items) field(item);
   }
   // An empty one's value is indeterminate: equal states must save equal bytes.
   template <class T>

@@ -194,7 +194,7 @@ TEST_CASE("every shipped board can be built, and nothing misbehaves in reset") {
     CHECK(board.take_traces().empty());
     CHECK(board.core().lines.empty());
   }
-  CHECK(boards == 22);
+  CHECK(boards == 26);
 }
 
 TEST_CASE("a misspelt parameter is refused when the board is built") {

@@ -221,8 +221,9 @@ struct CrcBoard {
   bool v2;
   unsigned data_bits;
   bool crc16 = data_bits == 16;  // the old one's CRC is as wide as its data
-  TestBoard board{"stm32f4_disco", [this](BoardSpec& b) {
-                    if (v2) with("spi1", "stm32-spi-v2")(b);
+  std::string name = "stm32f4_disco";
+  TestBoard board{name, [this](BoardSpec& b) {
+                    if (v2 && name == "stm32f4_disco") with("spi1", "stm32-spi-v2")(b);
                     part_of(b, "spi1").params["cs"] = std::string("low");
                   }};
 
@@ -334,6 +335,31 @@ TEST_CASE("stm32 spi: a master's CRC follows the last data that DMA writes") {
       CHECK((spi.board.read("spi1.SR") & 0x80) == 0);
       spi.has_crc(spi.crc(kIn) ^ (spoilt ? 1 : 0), spoilt);
       CHECK(spi.board.warnings() == 0);
+    }
+  }
+}
+
+TEST_CASE("stm32f7 spi: DMA2 and the F7's own SPI send and check a CRC without CRCNEXT, as a master and as a slave") {
+  for (const auto& [v2, data_bits, crc16] : kCrcCases) {
+    if (!v2) continue;
+    for (const char* name : {"nucleo_f746zg", "nucleo_f767zi"}) {
+      for (const bool is_master : {true, false}) {
+        CAPTURE(name);
+        CAPTURE(data_bits);
+        CAPTURE(crc16);
+        CAPTURE(is_master);
+        CrcBoard spi{v2, data_bits, crc16, name};
+        spi.board.clock({"spi1", "dma2"});
+        if (is_master) spi.part_sends(spi.on_wire(kIn));
+        spi.receive(kIn.size());
+        spi.send(kOut);
+        spi.start(is_master ? kMaster : 0, 3);
+        const Frame sent = is_master ? (spi.board.run_us(100), spi.sent()) : spi.exchange(spi.on_wire(kIn));
+        CHECK(sent == spi.on_wire(kOut));
+        CHECK(spi.received(kIn.size()) == kIn);
+        spi.has_crc(spi.crc(kIn));
+        CHECK(spi.board.warnings() == 0);
+      }
     }
   }
 }
@@ -813,6 +839,39 @@ TEST_CASE("stm32 adc v3: calibration, a conversion and its time") {
   CHECK((board.read("adc1.ISR") & 4) == 0);
 }
 
+TEST_CASE("stm32 adc v3: the small ones' discontinuous mode and triggered oversampling, by software") {
+  constexpr uint32_t kDiscontinuous = 1u << 16, kDone = 4, kSequenceDone = 8;
+  for (const std::string layout : {"f0", "l0", "g0"}) {
+    CAPTURE(layout);
+    AdcBoard board(layout, true);
+    switch_on_adc(board);
+    board.input("adc1", 2, 1650);
+    board.input("adc1", 5, 825);
+    board.write("adc1.CHSELR", 1u << 2 | 1u << 5);
+    const auto start = [&](uint32_t flags) {
+      board.set("adc1.CR", kAdcStart);
+      board.wait("adc1.CR", kAdcStart, 0, 100);
+      CHECK((board.read("adc1.ISR") & (kDone | kSequenceDone)) == flags);
+      board.write("adc1.ISR", kDone | kSequenceDone);
+      return board.read("adc1.DR");
+    };
+    board.write("adc1.CFGR1", kDiscontinuous);
+    for (int i = 0; i < 2; ++i) {
+      CHECK(start(kDone) == 2048);
+      CHECK(start(kDone | kSequenceDone) == 1024);
+    }
+    if (layout == "f0") continue;
+    board.write("adc1.CFGR1", 0);
+    board.set("adc1.CFGR2", 1 | 1u << 9);  // twice, and TOVS
+    for (int i = 0; i < 2; ++i) {
+      start(0);
+      CHECK(start(kDone) == 4096);
+      start(0);
+      CHECK(start(kDone | kSequenceDone) == 2048);
+    }
+  }
+}
+
 TEST_CASE("stm32 adc v3: a conversion before ADEN, or a calibration after it, is a mistake") {
   AdcBoard board("l4", false);
   board.set("adc1.CR", kAdcStart);
@@ -1015,10 +1074,15 @@ TEST_CASE("stm32 tim, later layouts: an oscillator on TI1 is measured") {
   CHECK(board.read("tim2.CCR1") - first == doctest::Approx(8 * 16'000'000 / 32'000).epsilon(0.001));
 }
 
-TEST_CASE("stm32 tim, later layouts: channels 5 and 6 stop the machine") {
+TEST_CASE("stm32 tim, later layouts: what channels 5 and 6 do to other parts and outputs stops the machine") {
   TimerBoard board("tim1", "g4");
-  board.write("tim1.CCER", 1u << 16);
-  CHECK(board.unsupported("channels 5 and 6"));
+  board.write("tim1.CCER", 1u << 16);  // on, but it has no pin
+  CHECK_FALSE(board.unsupported(""));
+  board.write("tim1.CR2", 8u << 20);
+  CHECK(board.unsupported("CR2.MMS2"));
+  TimerBoard combined("tim1", "g4");
+  combined.write("tim1.CCR5", 1u << 29);
+  CHECK(combined.unsupported("CCR5.GC5C1"));
 }
 
 // ── DAC ───────────────────────────────────────────────────────────────

@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include "costar_i2c.h"
+#include "costar_uart.h"
 #include "i2c_part.hpp"
 #include "stm32_board.hpp"
 
@@ -77,7 +78,9 @@ TEST_CASE("stm32 usart v2: receiving, overrun, idle, and flags cleared through I
   CHECK((board.read("usart2.ISR") & kReceived) != 0);
   CHECK(board.read("usart2.RDR") == 'x');
   CHECK_FALSE(board.irq(38));
-  board.run_us(150);
+  board.run_us(190);
+  CHECK_FALSE(board.irq(38));  // the byte, and nearly another
+  board.run_us(15);
   CHECK(board.irq(38));
   board.write("usart2.ICR", kIdle);
   CHECK_FALSE(board.irq(38));
@@ -140,7 +143,7 @@ TEST_CASE("stm32 usart v2: receiver time-out, character match, mute mode") {
     board.write("usart2.CR2", 1u << 23);
     board.write("usart2.CR1", kOn | kReceiver | 1u << 26);
     board.receive("usart2", {'a', 'b'});
-    board.run_us(440);
+    board.run_us(540);
     CHECK((board.read("usart2.ISR") & kTimeout) == 0);
     board.run_us(20);
     CHECK((board.read("usart2.ISR") & kTimeout) != 0);
@@ -202,8 +205,102 @@ TEST_CASE("stm32 usart v2: what firmware does wrong, and what isn't modelled") {
   CHECK(board.read("usart2.BRR") == 160);
   CHECK(board.warnings("BRR's configuration is written while the USART is on") == 1);
   board.write("usart2.CR1", 0);
-  board.write("usart2.CR2", 1u << 14);
-  CHECK(board.unsupported("LIN mode"));
+  board.write("usart2.CR2", 1u << 20);
+  CHECK(board.unsupported("automatic baud rate"));
+}
+
+TEST_CASE("stm32 usart v2: a break is sent after the byte on the line and before those that wait, and LIN mode makes it longer") {
+  constexpr uint32_t kBreakWanted = 1u << 18, kSendBreak = 1u << 1, kLin = 1u << 14;
+  struct Case {
+    uint32_t control1, control2;
+    unsigned low;  // bits
+  };
+  for (const auto& [control1, control2, low] : {Case{0, 0, 10}, Case{1u << 12 | 1u << 10, 0, 11}, Case{1u << 28, 0, 9}, Case{0, kLin, 13}}) {
+    CAPTURE(control1);
+    CAPTURE(control2);
+    NewerParts board;
+    board.write("usart2.BRR", 160);  // 10 us a bit
+    board.write("usart2.CR2", control2);
+    board.write("usart2.CR1", kOn | kTransmitter | control1);
+    board.write("usart2.TDR", 0x11);
+    board.write("usart2.TDR", 0x22);
+    board.write("usart2.RQR", kSendBreak);
+    CHECK((board.read("usart2.ISR") & (kBreakWanted | kComplete)) == kBreakWanted);
+    board.run_ms(1);
+    CHECK((board.read("usart2.ISR") & (kBreakWanted | kComplete)) == kComplete);
+    const std::vector<TestBoard::Sent>& sent = board.sent("usart2");
+    REQUIRE(sent.size() == 3);
+    CHECK(sent[0].frame == Frame{0x11});
+    CHECK(sent[1].frame == Frame{0});
+    CHECK(board.sent_flags("usart2")[1] == (COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(low)));
+    CHECK(sent[2].frame == Frame{0x22});
+    CHECK(sent[2].at - sent[1].at == 10'000 * (low + 2));  // with two high bits
+  }
+
+  // A saved state in the middle of a break has it end when it would have, for the one who sends it too.
+  for (const bool restored : {false, true}) {
+    CAPTURE(restored);
+    NewerParts before({{"loopback", true}}), after({{"loopback", true}});
+    before.write("usart2.BRR", 160);
+    before.write("usart2.CR1", kOn | kTransmitter | kReceiver);
+    before.write("usart2.RQR", kSendBreak);
+    before.run_us(50);
+    if (restored) after.system().restore(before.system().save());
+    NewerParts& board = restored ? after : before;
+    CHECK(board.wait("usart2.ISR", kBreakWanted, 0) == doctest::Approx(70'000).epsilon(0.02));
+    CHECK((board.read("usart2.ISR") & (kReceived | 1u << 1)) == (kReceived | 1u << 1));  // FE
+  }
+
+  // A break that is asked for while the transmitter is off waits for it.
+  NewerParts board;
+  board.write("usart2.BRR", 160);
+  board.write("usart2.CR1", kOn);
+  board.write("usart2.RQR", kSendBreak);
+  board.run_ms(1);
+  CHECK(board.sent("usart2").empty());
+  board.set("usart2.CR1", kTransmitter);
+  CHECK(board.sent("usart2").size() == 1);
+}
+
+TEST_CASE("stm32 usart v2: what the line says about a byte comes with it, and LIN mode detects long breaks") {
+  constexpr uint32_t kFraming = 1u << 1, kNoise = 1u << 2, kLinBreak = 1u << 8, kShown = 0x12F;
+  NewerParts board;
+  board.write("usart2.BRR", 160);
+  const auto receives = [&](uint8_t byte, uint32_t flags) {
+    board.receive("usart2", {byte}, flags);
+    if ((flags & COSTAR_UART_BREAK) != 0) board.run_us(115);  // it is over
+    const uint32_t shown = board.read("usart2.ISR") & kShown;
+    if ((shown & kReceived) != 0) CHECK(board.read("usart2.RDR") == byte);
+    board.write("usart2.ICR", kShown & ~kReceived);
+    board.run_ms(1);
+    return shown;
+  };
+  constexpr uint32_t kBreak10 = COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(10), kBreak11 = COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(11);
+  board.write("usart2.CR1", kOn | kReceiver);
+  CHECK(receives(0x41, COSTAR_UART_FRAMING) == (kReceived | kFraming));
+  CHECK(receives(0x42, COSTAR_UART_NOISE) == (kReceived | kNoise));
+  CHECK(receives(0x43, COSTAR_UART_PARITY) == kReceived);  // it has no parity to compare
+  CHECK(receives(0x44, COSTAR_UART_OVERRUN) == kOverrun);
+  CHECK(receives(0, kBreak11) == (kReceived | kFraming));
+
+  board.write("usart2.CR1", 0);
+  board.write("usart2.CR2", 1u << 14 | 1u << 6);  // LINEN, LBDIE
+  board.write("usart2.CR1", kOn | kReceiver);
+  CHECK(receives(0, kBreak10) == (kReceived | kFraming | kLinBreak));
+  board.receive("usart2", {0}, COSTAR_UART_BREAK);  // of a length that nobody knows
+  board.run_us(105);
+  CHECK(board.irq(38));
+  CHECK(board.read("usart2.RDR") == 0);
+  board.write("usart2.ICR", kLinBreak);
+  CHECK_FALSE(board.irq(38));
+  board.write("usart2.ICR", kFraming);
+  board.run_ms(1);
+
+  board.write("usart2.CR1", 0);
+  board.write("usart2.CR2", 1u << 14 | 1u << 5);  // LBDL
+  board.write("usart2.CR1", kOn | kReceiver);
+  CHECK(receives(0, kBreak10) == (kReceived | kFraming));
+  CHECK(receives(0, kBreak11) == (kReceived | kFraming | kLinBreak));
 }
 
 TEST_CASE("stm32 usart v2: sends and receives by DMA") {

@@ -38,6 +38,9 @@ add_executable(costar_target_tests ../main.cpp
   stm32_bus_test.cpp
   stm32_core_test.cpp
   stm32_f1_test.cpp
+  stm32_f7_h7_test.cpp
+  stm32_h7_flow_test.cpp
+  stm32_events_test.cpp
   stm32_families_test.cpp
   stm32_models_test.cpp
   stm32_clocks_test.cpp
@@ -281,13 +284,18 @@ costar_instrument(costar_dump_registers)
 add_executable(costar_run_board run_board.cpp)
 target_link_libraries(costar_run_board PRIVATE costar)
 costar_instrument(costar_run_board)
+if(Python3_FOUND)
+  add_test(NAME run_board COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/run_board_test.py
+    $<TARGET_FILE:costar_run_board> ${CMAKE_CURRENT_BINARY_DIR}/run_board)
+endif()
 set(COSTAR_SVD_DIR "" CACHE PATH "Directory of the chips' SVD files, to check the models against")
 if(COSTAR_SVD_DIR AND Python3_FOUND)
   foreach(board IN ITEMS stm32f4_disco:STM32F407 nucleo_f401re:STM32F401 nucleo_f411re:STM32F411
                          nucleo_f429zi:STM32F429 nucleo_f446re:STM32F446 nucleo_f072rb:STM32F072x
                          nucleo_f091rc:STM32F091x nucleo_f103rb:STM32F103xx nucleo_f303re:STM32F303 nucleo_g071rb:STM32G071
                          nucleo_g0b1re:STM32G0B1 nucleo_g474re:STM32G474xx nucleo_l073rz:STM32L0x3 nucleo_l432kc:STM32L4x2
-                         nucleo_l476rg:STM32L4x6 nrf52840dk:nrf52840 rpi_pico:RP2040)
+                         nucleo_l476rg:STM32L4x6 nucleo_f746zg:STM32F7x6 nucleo_f767zi:STM32F7x7
+                         nucleo_h743zi:STM32H743x nucleo_h753zi:STM32H753x nrf52840dk:nrf52840 rpi_pico:RP2040)
     string(REPLACE ":" ";" board ${board})
     list(GET board 0 name)
     list(GET board 1 chip)
@@ -299,7 +307,7 @@ endif()
 # Other people's firmware on the boards (drivers/run_suites.py).  Off by default:
 # they are some 200 Zephyr builds and hundreds of ST's examples.
 option(COSTAR_STM32_DRIVER_TESTS "Test the STM32 boards with Zephyr's driver tests and ST's examples" OFF)
-foreach(family IN ITEMS F4 L4 G0 F1)
+foreach(family IN ITEMS F4 L4 G0 F1 F7 H7)
   set(COSTAR_CUBE_${family} "" CACHE PATH "A clone of STM32Cube${family} with its submodules, for its examples")
 endforeach()
 set(COSTAR_PICO_EXAMPLES "" CACHE PATH "A clone of Raspberry Pi's pico-examples, to run them")
@@ -311,7 +319,7 @@ if(COSTAR_STM32_DRIVER_TESTS)
     add_test(NAME stm32_zephyr_drivers COMMAND ${COSTAR_ZEPHYR_PYTHON} ${run_suites} zephyr
       ${COSTAR_ZEPHYR_BASE} $<TARGET_FILE:costar_run_board> ${suites_dir}/zephyr)
   endif()
-  foreach(family IN ITEMS F4 L4 G0 F1)
+  foreach(family IN ITEMS F4 L4 G0 F1 F7 H7)
     if(COSTAR_CUBE_${family} AND Python3_FOUND)
       add_test(NAME stm32_cube_examples_${family} COMMAND ${Python3_EXECUTABLE} ${run_suites} cube
         ${COSTAR_CUBE_${family}} $<TARGET_FILE:costar_run_board> ${suites_dir}/cube)
@@ -322,8 +330,8 @@ if(COSTAR_STM32_DRIVER_TESTS)
       ${Python3_EXECUTABLE} ${run_suites} pico ${COSTAR_PICO_EXAMPLES} $<TARGET_FILE:costar_run_board>
       ${suites_dir}/pico)
   endif()
-  foreach(test IN ITEMS stm32_zephyr_drivers stm32_cube_examples_F4 stm32_cube_examples_L4 stm32_cube_examples_G0
-                        stm32_cube_examples_F1 pico_examples)
+  foreach(test IN ITEMS stm32_zephyr_drivers stm32_cube_examples_F4 stm32_cube_examples_L4 stm32_cube_examples_G0 stm32_cube_examples_F1
+                         stm32_cube_examples_F7 stm32_cube_examples_H7 pico_examples)
     if(TEST ${test})
       set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77 LABELS stm32-drivers TIMEOUT 7200)
     endif()

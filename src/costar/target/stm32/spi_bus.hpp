@@ -65,7 +65,11 @@ class SpiBus : public Model, public PinListener {
   // Clock a data frame out as a master: it begins at `at` and lasts `duration`.
   void shift_out(uint32_t data, Time at, Time duration);
   bool shifting() const { return shifting_; }
-  // Give up the data frame that is being clocked.
+  // Leave the bus idle from `at` on; pause_over() follows.
+  void pause(Time at, Time duration);
+  bool pausing() const { return pausing_; }
+  virtual void pause_over(Time end) { (void)end; }
+  // Give up the data frame that is being clocked, or the pause.
   void stop_shifting();
   // The NSS output is active.
   void drive_nss(bool active);
@@ -103,8 +107,9 @@ class SpiBus : public Model, public PinListener {
   uint8_t tag_ = 0;
   bool awaiting_ = false;
   bool shifting_ = false;
+  bool pausing_ = false;
   Time done_at_ = kNever;
-  Time left_ = kNever;  // of a data frame, when the clock went off during it
+  Time left_ = kNever;  // of a data frame or pause, when the clock went off during it
   uint32_t miso_ = ~0u;  // the data of this frame on MISO, a part's
   uint32_t mosi_ = 0;    // and as a slave, the master's
   Frame request_, reply_;  // a master's, as a slave

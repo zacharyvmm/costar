@@ -123,6 +123,7 @@ Model::Model(Chip& chip, const PeripheralSpec& spec, Registers registers)
       irqs_(spec.irqs),
       trace_registers_(flag_param(spec, "trace_registers", false)),
       out_of_reach_(parse_ranges(spec, "out_of_reach")),
+      second_port_(parse_ranges(spec, "second_port")),
       values_(index_.size(), 0),
       hz_(clock_gate_.bit < 0 ? kUngatedHz : 0),
       works_(hz_ != 0) {
@@ -146,19 +147,20 @@ std::vector<Model::Range> Model::parse_ranges(const PeripheralSpec& spec, std::s
   return ranges;
 }
 
-bool Model::in_reach(uint32_t address) {
-  for (const Range& range : out_of_reach_) {
-    if (address < range.first || address > range.last) continue;
-    warn_once(2, std::format("accesses 0x{:08x}, which no bus connects it to", address));
-    return false;
-  }
-  return true;
+bool Model::in_reach(uint32_t address, Port port) {
+  const auto in = [address](const Range& range) { return address >= range.first && address <= range.last; };
+  const bool second = port == Port::Second && !second_port_.empty();
+  if (second ? std::ranges::any_of(second_port_, in) : std::ranges::none_of(out_of_reach_, in)) return true;
+  warn_once(second ? 3 : 2, std::format("accesses 0x{:08x}, which no bus connects {} to", address, second ? "this port" : "it"));
+  return false;
 }
 
-bool Model::bus_read(uint32_t address, std::span<uint8_t> to) { return in_reach(address) && chip_.dma_read(address, to); }
+bool Model::bus_read(uint32_t address, std::span<uint8_t> to, Port port) {
+  return in_reach(address, port) && chip_.dma_read(address, to);
+}
 
-bool Model::bus_write(uint32_t address, std::span<const uint8_t> from) {
-  return in_reach(address) && chip_.dma_write(address, from);
+bool Model::bus_write(uint32_t address, std::span<const uint8_t> from, Port port) {
+  return in_reach(address, port) && chip_.dma_write(address, from);
 }
 
 bool Model::accessible(uint32_t offset, const char* what) {

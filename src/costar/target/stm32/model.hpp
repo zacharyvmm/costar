@@ -106,6 +106,9 @@ class Model : public Peripheral {
   virtual void clocks_settled() {}
   // The clock of this part alone may have stopped or started: see works().
   void follow_clock();
+  // Software is about to reset this part and not the chip (RCC's reset registers): the parts that go
+  // on see its outputs change.
+  virtual void before_reset_alone() {}
   // RCC_BDCR.BDRST: only for the parts in the backup domain.
   virtual void backup_domain_reset() {}
 
@@ -171,10 +174,13 @@ class Model : public Peripheral {
   void warn_once(uint32_t key, std::string text);
   void unsupported(const std::string& what) { chip_.unsupported(name() + ": " + what); }
 
-  // Bus accesses by a part that is a master itself, of the memories that the
-  // chip's bus matrix lets it reach (`out_of_reach`).  False on a bus error.
-  bool bus_read(uint32_t address, std::span<uint8_t> to);
-  bool bus_write(uint32_t address, std::span<const uint8_t> from);
+  // Bus accesses by a part that is a master itself, of what the chip's bus matrix lets it
+  // reach.  False on a bus error.  The board gives the main port's `out_of_reach`.  A part may
+  // have a second port, which gets to nothing but `second_port`; without that key, it is
+  // connected as the main one.
+  enum class Port : uint8_t { Main, Second };
+  bool bus_read(uint32_t address, std::span<uint8_t> to, Port port = Port::Main);
+  bool bus_write(uint32_t address, std::span<const uint8_t> from, Port port = Port::Main);
 
   // The part `name`, if the board has one of this class.
   template <class T>
@@ -194,7 +200,7 @@ class Model : public Peripheral {
 
   bool accessible(uint32_t offset, const char* what);
   bool window_open(uint32_t offset);
-  bool in_reach(uint32_t address);
+  bool in_reach(uint32_t address, Port port);
 
   struct Range {
     uint32_t first;
@@ -210,6 +216,7 @@ class Model : public Peripheral {
   const std::vector<unsigned> irqs_;
   const bool trace_registers_;
   const std::vector<Range> out_of_reach_;
+  const std::vector<Range> second_port_;
 
   Rcc* rcc_ = nullptr;
   bool connected_ = false;

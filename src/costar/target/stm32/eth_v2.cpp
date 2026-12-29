@@ -8,10 +8,10 @@
 // FIFO, and is lost when that is full.
 //
 // Modelled: descriptor rings with their tail pointers, address filters, checksum
-// offload, IEEE 1588 time (coarse and fine) with time stamps of sent and received
+// offload, source address insertion, IEEE 1588 time (coarse and fine) with time stamps of sent and received
 // frames, magic-packet wake-up, MMC counters.  Unsupported: half duplex, pause and
-// ARP frames that the MAC sends by itself, segmentation offload, VLAN and
-// source address insertion, filters for VLANs and ports, wake-up frame filters, and
+// ARP frames that the MAC sends by itself, segmentation offload, VLAN tag
+// insertion, filters for VLANs and ports, wake-up frame filters, and
 // the outputs and inputs of the 1588 clock.
 //
 // Board: `irqs` = the interrupt (the wake-up goes to EXTI line 86).  Parameters:
@@ -91,7 +91,7 @@ Registers table() {
       {MACRFCR, "MACRxFCR"}, {MACISR, "MACISR"}, {MACIER, "MACIER"}, {MACRXTXSR, "MACRxTxSR"}, {MACPCSR, "MACPCSR"},
       {MACRWKPFR, "MACRWKPFR"}, {MACLCSR, "MACLCSR"}, {MACLTCR, "MACLTCR", 0x03E8'0000}, {MACLETR, "MACLETR"},
       {MAC1USTCR, "MAC1USTCR"}, {MACVR, "MACVR", 0x3041}, {MACDR, "MACDR"}, {MACHWF0R, "MACHWF0R", 0x0A0D'73F7},
-      {MACHWF1R, "MACHWF1R", 0x1104'1904}, {MACHWF2R, "MACHWF2R", 0x4100'0000}, {MACMDIOAR, "MACMDIOAR"},
+      {MACHWF1R, "MACHWF1R", 0x1184'1904}, {MACHWF2R, "MACHWF2R", 0x4100'0000}, {MACMDIOAR, "MACMDIOAR"},
       {MACMDIODR, "MACMDIODR"}, {MACARPAR, "MACARPAR"}, {MMCCR, "MMC_CONTROL"}, {MMCRIR, "MMC_RX_INTERRUPT"},
       {MMCTIR, "MMC_TX_INTERRUPT"}, {MMCRIMR, "MMC_RX_INTERRUPT_MASK"}, {MMCTIMR, "MMC_TX_INTERRUPT_MASK"},
       {MMCTSCGPR, "TX_SINGLE_COLLISION_GOOD_PACKETS"}, {MMCTMCGPR, "TX_MULTIPLE_COLLISION_GOOD_PACKETS"},
@@ -139,7 +139,7 @@ class EthV2 final : public Model {
   }
 
   void receive(std::string_view, Frame frame) override {
-    if (!phy_.link(chip_.now()) || clock_hz() == 0) return;
+    if (!phy_.link(chip_.now()) || !works()) return;
     accept(std::move(frame));
     update();
   }
@@ -158,6 +158,7 @@ class EthV2 final : public Model {
     first_words_ = {};
     sent_at_ = delayed_interrupt_at_ = mdio_done_at_ = kNever;
     transmit_ = receive_ = Engine::Stopped;
+    tail_moved_ = false;
     fifo_.clear();
     seconds_ = subseconds_ = 0;
     addend_ = 0;
@@ -166,9 +167,8 @@ class EthV2 final : public Model {
 
   void on_state(StateIo& io) override {
     io(frame_, sending_.address, sending_.words, first_words_, sent_at_, delayed_interrupt_at_, mdio_done_at_, transmit_, receive_,
-       seconds_, subseconds_, addend_, clock_);
-    uint64_t waiting = fifo_.size();
-    io(waiting);
+       tail_moved_, seconds_, subseconds_, addend_, clock_);
+    const size_t waiting = io.count(fifo_.size());
     if (io.restoring()) fifo_.assign(waiting, {});
     for (Frame& frame : fifo_) io(frame);
     phy_.state(io);
@@ -215,7 +215,6 @@ class EthV2 final : public Model {
     switch (reg) {
       case MACCR:
         if ((value & kAnswersArp) != 0) return unsupported("answering ARP requests (MACCR.ARP)");
-        if (bits(value, 28, 3) != 0) return unsupported("inserting source addresses (MACCR.SARC)");
         reg_(MACCR) = value;
         break;
       case MACPFR:
@@ -386,7 +385,6 @@ class EthV2 final : public Model {
       }
       if ((control & kFirst) != 0) {
         if ((control & kTxSegmentation) != 0) return unsupported("segmentation offload (TDES3.TSE)");
-        if (bits(control, 23, 3) != 0) return unsupported("inserting source addresses (TDES3.SAIC)");
         frame_.clear();
         first_words_ = descriptor->words;
       }
@@ -415,6 +413,7 @@ class EthV2 final : public Model {
 
   void send_frame(const Descriptor& last) {
     sending_ = last;
+    put_source_address();
     const uint64_t on_wire = 8 + std::max<uint64_t>(frame_.size() + 4, 64) + 12;
     const uint64_t rate = (reg_(MACCR) & kFast) != 0 ? 100'000'000 : 10'000'000;
     sent_at_ = time_add(chip_.now(), ticks_to_ns(8 * on_wire, rate));
@@ -423,6 +422,20 @@ class EthV2 final : public Model {
     if ((reg_(MACCR) & kLoopback) != 0) return accept(frame_);
     if ((reg_(MACCR) & kFullDuplex) == 0) warn_once(MACCR | 3, "half duplex (MACCR.DM): no collisions happen here");
     if (phy_.link(chip_.now())) chip_.send(name(), frame_);
+  }
+
+  // MACCR.SARC says it for every frame, or else a frame's first descriptor for
+  // that one (TDES3.SAIC, whose two codes are one lower).
+  void put_source_address() {
+    const uint32_t for_all = bits(reg_(MACCR), 28, 3), for_this = bits(first_words_[3], 23, 3);
+    const bool all = (for_all & 2) != 0;
+    const bool inserts = all ? (for_all & 3) == 2 : (for_this & 3) == 1;
+    const bool replaces = all ? (for_all & 3) == 3 : (for_this & 3) == 2;
+    if (!inserts && !replaces) return;
+    if (frame_.size() < (inserts ? 6 : 12)) return;
+    if (inserts) frame_.insert(frame_.begin() + 6, 6, 0);
+    const uint64_t source = address(((all ? for_all : for_this) & 4) != 0 ? 1 : 0);
+    for (unsigned byte = 0; byte < 6; ++byte) frame_[6 + byte] = static_cast<uint8_t>(source >> 8 * byte);
   }
 
   void offload_checksums() {
@@ -728,7 +741,7 @@ class EthV2 final : public Model {
   Time mdio_done_at_ = kNever;
   Engine transmit_ = Engine::Stopped;
   Engine receive_ = Engine::Stopped;
-  bool tail_moved_ = false;                  // within a write of the tail pointer
+  bool tail_moved_ = false;                  // it was written since the DMA last looked at it
   std::deque<Frame> fifo_;                   // received, waiting for descriptors
   uint32_t last_received_ = 0;               // the descriptor used last, within store_frame()
 

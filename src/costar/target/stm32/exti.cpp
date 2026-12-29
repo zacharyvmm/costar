@@ -139,7 +139,7 @@ void ExtiF4::set_line(unsigned line, bool level) {
   reg_(PR) |= mask;
   if ((reg_(EMR) & mask) != 0) chip_.send_event();
   update_interrupts();
-  fire(Trigger::ExtiLine, line);
+  fire(Trigger::ExtiLine, kPulse, line);
 }
 
 void ExtiF4::on_write(uint32_t reg, uint32_t value) {
@@ -155,7 +155,7 @@ void ExtiF4::on_write(uint32_t reg, uint32_t value) {
       reg_(PR) |= raised & reg_(IMR);
       if ((raised & reg_(EMR)) != 0) chip_.send_event();
       for (unsigned line = 0; line < kLines; ++line) {
-        if ((raised & bit(line)) != 0) fire(Trigger::ExtiLine, line);
+        if ((raised & bit(line)) != 0) fire(Trigger::ExtiLine, kPulse, line);
       }
       break;
     }

@@ -45,9 +45,7 @@ class PwrH7 final : public Pwr {
         reg_(CR3) = value & 0x0300'0307;
         return;
       case CPUCR:
-        if ((value & kStandby) == kStandby) {
-          warn_once(CPUCR | 1, "standby mode (PWR_CPUCR.PDDS) is not modelled: the chip will only sleep");
-        }
+        if ((value & kStandby) == kStandby) ask_for_standby(CPUCR, "PWR_CPUCR.PDDS");
         reg_(CPUCR) = value & ~kClearFlags;
         return;
       case D3CR: reg_(D3CR) = value & kScale; return;

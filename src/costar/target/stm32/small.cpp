@@ -189,7 +189,8 @@ class CrcV2 final : public Model {
 // ── DBGMCU (RM0090 ch. 38): which chip this is ────────────────────────
 //
 // Board parameters: idcode, and freeze = the names of the registers after CR
-// ("APB1_FZ APB2_FZ"), which follow it or start at freeze_at.  The freeze bits are kept and have no effect: costar stops the
+// ("APB1_FZ APB2_FZ"), which follow it, start at freeze_at, or have an offset of their
+// own ("APB3FZ1@0x34").  The freeze bits are kept and have no effect: costar stops the
 // whole machine under a debugger.
 class Dbgmcu final : public Model {
  public:
@@ -200,8 +201,10 @@ class Dbgmcu final : public Model {
   static Registers table(const PeripheralSpec& spec) {
     Registers all = {{IDCODE, "IDCODE", static_cast<uint32_t>(int_param(spec, "idcode", 0x1007'6413))}, {CR, "CR"}};
     uint32_t at = static_cast<uint32_t>(int_param(spec, "freeze_at", 0x08));
-    for (const std::string& name : words(text_param(spec, "freeze", "APB1_FZ APB2_FZ"))) {
-      all.push_back({at, name});
+    for (const std::string& text : words(text_param(spec, "freeze", "APB1_FZ APB2_FZ"))) {
+      const size_t mark = text.find('@');
+      if (mark != std::string::npos) at = static_cast<uint32_t>(std::stoul(text.substr(mark + 1), nullptr, 0));
+      all.push_back({at, text.substr(0, mark)});
       at += 4;
     }
     return all;
@@ -255,6 +258,41 @@ class DeviceInfo final : public Peripheral {
   std::vector<uint8_t> bytes_;
 };
 
+// ── The H7's external memory controller, switched off (RM0433 ch. 22) ──
+//
+// ST's startup code closes its first bank, which is open after a reset, so that the CPU
+// doesn't speculate into it.  The registers keep what is written; switching the
+// controller, a NAND bank or an SDRAM on stops the machine, as no memory is there.
+class Fmc final : public Model {
+ public:
+  Fmc(Chip& chip, const PeripheralSpec& spec) : Model(chip, spec, table()) {}
+
+ private:
+  enum : uint32_t { BCR1 = 0x00, BWTR1 = 0x104, PCR = 0x80, SR = 0x84, PMEM = 0x88, PATT = 0x8C, ECCR = 0x94,
+                    SDCR1 = 0x140, SDTR1 = 0x148, SDCMR = 0x150, SDRTR = 0x154, SDSR = 0x158 };
+  static constexpr uint32_t kOn = bit(31), kNandOn = bit(2);
+
+  static Registers table() {
+    Registers all = {{PCR, "PCR", 0x18}, {SR, "SR", 0x40}, {PMEM, "PMEM", 0xFCFC'FCFC}, {PATT, "PATT", 0xFCFC'FCFC},
+                     {ECCR, "ECCR"}, {SDCMR, "SDCMR"}, {SDRTR, "SDRTR"}, {SDSR, "SDSR"}};
+    for (uint32_t n = 0; n < 4; ++n) {
+      all.push_back({BCR1 + 8 * n, std::format("BCR{}", n + 1), n == 0 ? 0x30DBu : 0x30D2u});
+      all.push_back({BCR1 + 8 * n + 4, std::format("BTR{}", n + 1), 0x0FFF'FFFF});
+      all.push_back({BWTR1 + 8 * n, std::format("BWTR{}", n + 1), 0x0FFF'FFFF});
+    }
+    for (uint32_t n = 0; n < 2; ++n) {
+      all.push_back({SDCR1 + 4 * n, std::format("SDCR{}", n + 1), 0x2D0});
+      all.push_back({SDTR1 + 4 * n, std::format("SDTR{}", n + 1), 0x0FFF'FFFF});
+    }
+    return all;
+  }
+  void on_write(uint32_t reg, uint32_t value) override {
+    const bool switches_on = (reg == BCR1 && (value & kOn) != 0) || (reg == PCR && (value & kNandOn) != 0) || reg == SDCMR;
+    if (switches_on) return unsupported("external memory (" + register_name(reg) + ")");
+    if (reg != ECCR && reg != SDSR) reg_(reg) = value;
+  }
+};
+
 // ── Parts of the chip that costar doesn't model ───────────────────────
 //
 // They exist, so that touching one stops the machine with its name rather than
@@ -282,6 +320,7 @@ std::unique_ptr<Peripheral> make_dbgmcu(Chip& chip, const PeripheralSpec& spec) 
 std::unique_ptr<Peripheral> make_device_info(Chip& chip, const PeripheralSpec& spec) {
   return std::make_unique<DeviceInfo>(chip, spec);
 }
+std::unique_ptr<Peripheral> make_fmc(Chip& chip, const PeripheralSpec& spec) { return std::make_unique<Fmc>(chip, spec); }
 std::unique_ptr<Peripheral> make_not_modelled(Chip& chip, const PeripheralSpec& spec) {
   return std::make_unique<NotModelled>(chip, spec.name);
 }

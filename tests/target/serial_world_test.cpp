@@ -1,7 +1,7 @@
 // Two boards that are joined by SPI, a UART or I2C: each a Raspberry Pi Pico, a
-// NUCLEO-F401RE, or for SPI and I2C one with the newer parts, a NUCLEO-G071RB or a
-// NUCLEO-G474RE.  The firmware uses them as the Pico SDK does, and polled as ST's HAL
-// does.  arm/programs/links.c says what it does.
+// NUCLEO-F401RE, or one with the newer parts: a NUCLEO-G071RB, G474RE, F767ZI or
+// H743ZI.  The firmware uses them as the Pico SDK does, and polled as ST's HAL does.
+// arm/programs/links.c says what it does.
 #include <doctest/doctest.h>
 
 #include <algorithm>
@@ -29,7 +29,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-enum class Chip : uint8_t { Rp2040, Stm32, G071, G474 };
+enum class Chip : uint8_t { Rp2040, Stm32, G071, G474, F767, H743 };
 enum class Link : uint8_t { Spi, Uart, I2c };
 
 struct Setup {
@@ -55,6 +55,8 @@ std::string board_file(Chip chip) {
     case Chip::Stm32: return COSTAR_BOARDS_DIR "/nucleo_f401re.toml";
     case Chip::G071: return COSTAR_BOARDS_DIR "/nucleo_g071rb.toml";
     case Chip::G474: return COSTAR_BOARDS_DIR "/nucleo_g474re.toml";
+    case Chip::F767: return COSTAR_BOARDS_DIR "/nucleo_f767zi.toml";
+    case Chip::H743: return COSTAR_BOARDS_DIR "/nucleo_h743zi.toml";
   }
   return "";
 }
@@ -65,6 +67,8 @@ const char* image_of(Chip chip) {
     case Chip::Stm32: return "links-stm32.elf";
     case Chip::G071:
     case Chip::G474: return "links-stm32g.elf";
+    case Chip::F767: return "links-stm32f7.elf";
+    case Chip::H743: return "links-stm32h7.elf";
   }
   return "";
 }
@@ -123,7 +127,7 @@ Outcome run(const Setup& setup) {
     for (; read < records.size(); ++read) {
       const TraceRecord& r = records[read];
       const std::string text = *r.text;
-      const bool is_console = text.starts_with("uart1 ") || text.starts_with("usart2 ");
+      const bool is_console = text.starts_with("uart1 ") || text.starts_with("usart2 ") || text.starts_with("usart3 ");
       if (r.label == "tx" && is_console) {
         std::string& console = r.machine == leader ? out.leader : out.follower;
         for (size_t at = text.find(' ') + 1; at + 1 < text.size(); at += 3) {
@@ -158,17 +162,18 @@ void check(const Setup& setup) {
       for (uint32_t i = 0; i < setup.count; ++i) leader += from_slave(i), follower += from_master(i);
       break;
     case Link::Uart: {
-      // The break is one item: on the Pico with BE and FE beside it, on the STM32 FE and LBD.
-      const std::string broken = setup.follows == Chip::Rp2040 ? "500 " : "1200 ";
+      // The break is one item: on the Pico with BE and FE beside it, on an STM32 with FE.  It is longer
+      // than a frame, so LBD comes when that is read already, and is seen with the next byte, a 1.
+      const std::string broken = setup.follows == Chip::Rp2040 ? "500 1 " : "200 1001 ";
+      const uint32_t half = setup.count / 2;
       for (uint32_t i = 0; i < setup.count; ++i) leader += "0 ";
-      for (uint32_t half = 0; half < 2; ++half) {
-        for (uint32_t i = 0; i < setup.count / 2; ++i) follower += from_master(i);
-        if (half == 0) follower += broken;
-      }
+      for (uint32_t i = 0; i < half; ++i) follower += from_master(i);
+      follower += broken;
+      for (uint32_t i = 1; i < half; ++i) follower += from_master(i);
       break;
     }
     case Link::I2c:
-      // Nobody has the first address; what was written at 1 and up is read from there.  The STM32
+      // Nobody has the first address; what was written at 1 and up is read from there.  An STM32
       // has the byte after the last in DR by the time that the master wants no more.
       leader = "0 1 1 ";
       follower = std::format("{:x} {:x} 0 ", setup.count + 1, setup.count - (setup.follows == Chip::Rp2040 ? 1 : 0));
@@ -185,10 +190,12 @@ void check(const Setup& setup) {
 constexpr std::array<std::array<Chip, 2>, 4> kPairs = {
     {{Chip::Rp2040, Chip::Rp2040}, {Chip::Rp2040, Chip::Stm32}, {Chip::Stm32, Chip::Rp2040}, {Chip::Stm32, Chip::Stm32}}};
 
-// With the SPI and the I2C of the newer STM32s.
-constexpr std::array<std::array<Chip, 2>, 8> kNewerPairs = {
+// With the parts of the newer STM32s.
+constexpr std::array<std::array<Chip, 2>, 16> kNewerPairs = {
     {{Chip::G071, Chip::G474}, {Chip::G474, Chip::G071}, {Chip::G071, Chip::Rp2040}, {Chip::Rp2040, Chip::G071},
-     {Chip::G474, Chip::Rp2040}, {Chip::Rp2040, Chip::G474}, {Chip::G071, Chip::Stm32}, {Chip::Stm32, Chip::G474}}};
+     {Chip::G474, Chip::Rp2040}, {Chip::Rp2040, Chip::G474}, {Chip::G071, Chip::Stm32}, {Chip::Stm32, Chip::G474},
+     {Chip::F767, Chip::Stm32}, {Chip::Stm32, Chip::F767}, {Chip::F767, Chip::Rp2040}, {Chip::Rp2040, Chip::F767},
+     {Chip::H743, Chip::G474}, {Chip::G474, Chip::H743}, {Chip::H743, Chip::Rp2040}, {Chip::Rp2040, Chip::H743}}};
 
 }  // namespace
 
@@ -256,13 +263,26 @@ TEST_CASE("two boards: an I2C master writes a slave's memory and reads it again"
   }
 }
 
-TEST_CASE("two boards: SPI and I2C reach the newer STM32s' parts and come from them") {
+TEST_CASE("two boards: SPI reaches the newer STM32s' parts and comes from them, polled and by DMA") {
   for (const auto& [leads, follows] : kNewerPairs) {
     for (const bool first : {true, false}) {
       for (const bool dma : {false, true}) {
         check({.link = Link::Spi, .leads = leads, .follows = follows, .hz = dma ? 8'000'000u : 500'000u, .leader_dma = dma,
                .follower_dma = dma, .leader_first = first});
       }
+    }
+  }
+}
+
+TEST_CASE("two boards: a UART's bytes and its break reach the newer STM32s' parts and come from them") {
+  for (const auto& [leads, follows] : kNewerPairs) {
+    for (const bool first : {true, false}) check({.link = Link::Uart, .leads = leads, .follows = follows, .hz = 115'200, .leader_first = first});
+  }
+}
+
+TEST_CASE("two boards: I2C reaches the newer STM32s' parts and comes from them") {
+  for (const auto& [leads, follows] : kNewerPairs) {
+    for (const bool first : {true, false}) {
       for (const uint32_t hz : {100'000, 400'000}) {
         check({.link = Link::I2c, .leads = leads, .follows = follows, .hz = hz, .leader_first = first});
       }

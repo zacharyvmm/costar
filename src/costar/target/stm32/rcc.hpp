@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "costar/target/stm32/model.hpp"
+#include "costar/target/stm32/modes.hpp"
 
 namespace costar::target::stm32 {
 
@@ -19,6 +20,9 @@ class Rcc : public Model {
   // Whether any part drives this interrupt line of the core.
   bool any_drives(unsigned line) const;
 
+  // What goes on in each of the chip's modes.
+  virtual const ModeTable& modes() const = 0;
+
   virtual uint64_t bus_rate(Gate::Bus bus) const = 0;
   // The timers' clock on an APB bus: twice the bus's when that is divided.
   virtual uint64_t timer_rate(Gate::Bus bus) const = 0;
@@ -30,6 +34,8 @@ class Rcc : public Model {
   // The same, and 0 while the part's enable bit is off.  It may run while the
   // bus is stopped: such a part goes on working through stop mode.
   virtual uint64_t running_kernel(const Model& part) const { return gate_open(part.clock_gate()) ? kernel_rate(part) : 0; }
+  // What an ADC counts with its synchronous clock mode: its bus's clock, except on the H7.
+  virtual uint64_t synchronous_adc_rate(const Model& part) const { return bus_rate(part.clock_gate().bus); }
   // Whether `part` could count a clock that comes from outside the chip: its enable bit is on,
   // and the chip's mode lets it work.
   virtual bool counts_outside(const Model& part) const { return gate_open(part.clock_gate()); }

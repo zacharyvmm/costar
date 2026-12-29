@@ -74,6 +74,7 @@ class TestBoard : private Outside {
 
   explicit TestBoard(const std::string& name = "stm32f4_disco", const Change& change = {})
       : spec_(changed(shipped_board(name), change)), system_(spec_, ElfImage{}, *this, 0, types()) {}
+  virtual ~TestBoard() = default;
 
   System& system() { return system_; }
   SleepingCore& core() { return dynamic_cast<SleepingCore&>(system_.core()); }
@@ -207,6 +208,7 @@ class TestBoard : private Outside {
   }
   uint32_t medium = 0;  // what its channels are on
   uint32_t output(const std::string& device, uint32_t reg) { return outputs_[{device, reg}]; }
+  void outputs_like(const TestBoard& other) { outputs_ = other.outputs_; }  // the world outside isn't in a snapshot
   // What a GPIO port does to its pins, as machines wired to it are told.
   PinDrive drive(const std::string& port) { return drives_[port]; }
   // Called with each frame as it is sent; what it returns is received after
@@ -238,7 +240,7 @@ class TestBoard : private Outside {
   static const Catalog& types() {
     static const Catalog all = [] {
       Catalog types = catalog();
-      for (const char* core : {"cortex-m0", "cortex-m0plus", "cortex-m3", "cortex-m4", "rv32", "rv32imac"}) {
+      for (const char* core : {"cortex-m0", "cortex-m0plus", "cortex-m3", "cortex-m4", "cortex-m7", "rv32", "rv32imac"}) {
         types.cores[core] = [](Chip&, Bus&, const CoreSpec&) { return std::make_unique<SleepingCore>(); };
       }
       return types;

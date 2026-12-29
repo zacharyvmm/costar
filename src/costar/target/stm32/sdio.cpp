@@ -333,6 +333,7 @@ class Sdio final : public Model {
     reg_(STA) |= flags;
     data_ = Data::Off;
     data_at_ = timeout_at_ = kNever;
+    if (v2_) reg_(DCTRL) &= ~kDataOn;  // the first version leaves it to firmware
     reschedule();
   }
 

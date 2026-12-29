@@ -481,6 +481,7 @@ base = 0x40002C00
 size = 0x400
 irqs = [0]
 clock = "apb1:11"
+divides_by_128 = true
 
 [peripheral.iwdg]
 type = "stm32-iwdg"

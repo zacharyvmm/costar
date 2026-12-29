@@ -56,7 +56,7 @@ std::vector<uint8_t> SdCard::stored(uint32_t block) const {
 
 void SdCard::send_data(std::vector<uint8_t> data, Time now) {
   data_ = std::move(data);
-  data_at_ = now + times_.access;
+  data_at_ = time_add(now, times_.access);
   state_ = Sending;
 }
 
@@ -155,7 +155,9 @@ std::optional<SdCard::Response> SdCard::command(unsigned index, uint32_t argumen
     }
     case 16: {
       if (state_ != Transfer) return illegal();
-      if (argument != 512) errors_ |= kBlockLength;
+      // It counts for no command of a high-capacity card, but ST's HAL sends 64 and 8 before
+      // it reads the card's status and configuration.
+      if (argument > 512) errors_ |= kBlockLength;
       return status_response(index);
     }
     case 17:
@@ -188,7 +190,7 @@ std::optional<SdCard::Response> SdCard::command(unsigned index, uint32_t argumen
       if (erase_to_ < erase_from_) errors_ |= kEraseSequence;
       const Response response = status_response(index);
       contents_.erase(contents_.lower_bound(erase_from_), contents_.upper_bound(std::max(erase_from_, erase_to_)));
-      busy_until_ = now + times_.program;
+      busy_until_ = time_add(now, times_.program);
       state_ = Programming;
       return response;
     }
@@ -257,7 +259,7 @@ bool SdCard::receive_block(const std::vector<uint8_t>& block, Time now) {
     return false;
   }
   std::ranges::copy(block, contents_[block_++].begin());
-  busy_until_ = now + times_.program;
+  busy_until_ = time_add(now, times_.program);
   if (!several_) state_ = Programming;
   return true;
 }

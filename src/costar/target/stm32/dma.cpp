@@ -103,7 +103,12 @@ uint32_t Dma::value(uint32_t reg) const {
   return reg_(reg);
 }
 
+void Dma::connect() {
+  for (unsigned s = 0; s < 8; ++s) done_[s].connect(chip_, std::format("{}_stream{}_tc", name(), s));
+}
+
 void Dma::on_reset() {
+  for (DmaRequest& done : done_) done.reset();
   for (Stream& s : streams_) s = {.requested = s.requested & ~s.pulsed};
   next_copy_ = kNever;
 }
@@ -171,6 +176,7 @@ void Dma::update_interrupt(unsigned stream) {
   const bool fifo_error = (raised & kFifoError) != 0 && (reg_(at(stream, SFCR)) & kFifoErrorIe) != 0;
   set_irq(stream, active(kDone, kDoneIe) || active(kHalf, kHalfIe) || active(kError, kErrorIe) ||
                       active(kDirectError, kDirectErrorIe) || fifo_error);
+  done_[stream].set((raised & kDone) != 0);
 }
 
 // ── Streams ───────────────────────────────────────────────────────────
@@ -260,6 +266,10 @@ bool Dma::running(Route route) const {
 
 uint32_t Dma::remaining(Route route) const { return running(route) ? reg_(at(route.stream, SNDTR)) : 0; }
 
+bool Dma::repeats(Route route) const {
+  return running(route) && (control(route.stream) & (kCircular | kDoubleBuffer)) != 0;
+}
+
 void Dma::finish(Route route) {
   if (!running(route) || (control(route.stream) & kPeripheralFlow) == 0) return;
   // Within serve(), it is the item being moved that is the last one.
@@ -313,7 +323,7 @@ bool Dma::move_item(unsigned stream) {
 bool Dma::from_peripheral(unsigned stream) {
   Stream& s = streams_[stream];
   const uint32_t size = peripheral_size(control(stream));
-  if (!bus_read(s.peripheral, std::span(s.fifo).subspan(s.fill, size))) return false;
+  if (!bus_read(s.peripheral, std::span(s.fifo).subspan(s.fill, size), Port::Second)) return false;
   s.fill += size;
   const uint32_t fifo_control = reg_(at(stream, SFCR));
   const uint32_t threshold = (fifo_control & kFifoMode) != 0 ? 4 * (bits(fifo_control, 0, 2) + 1) : size;
@@ -328,7 +338,7 @@ bool Dma::to_peripheral(unsigned stream) {
   std::copy_n(s.fifo.begin(), size, item.begin());
   std::copy(s.fifo.begin() + size, s.fifo.end(), s.fifo.begin());
   s.fill -= size;
-  return bus_write(s.peripheral, std::span(item).first(size));
+  return bus_write(s.peripheral, std::span(item).first(size), Port::Second);
 }
 
 // Empty the FIFO into memory, in units of the memory's size; `everything`
@@ -384,6 +394,7 @@ void Dma::finish_block(unsigned stream) {
   if (direction(control(stream)) != kToPeripheral && !write_memory(stream, true)) return bus_error(stream);
   s.fill = 0;
   uint32_t& control = this->control(stream);
+  const Route request{stream, channel_of(control)};
   if ((control & kDoubleBuffer) != 0) {
     control ^= kSecondBuffer;
     s.memory = reg_(at(stream, (control & kSecondBuffer) != 0 ? SM1AR : SM0AR));
@@ -398,6 +409,7 @@ void Dma::finish_block(unsigned stream) {
   }
   s.last_item = false;
   raise(stream, kDone);
+  if (direction(control) != kMemoryToMemory) done(request);
 }
 
 void Dma::bus_error(unsigned stream) {
@@ -440,11 +452,14 @@ void Dma::copy_chunk(unsigned stream) {
 
 // ── Request lines ─────────────────────────────────────────────────────
 
-void DmaRequest::connect(Chip& chip, std::string_view request) {
-  for (const char* controller : {"dma1", "dma2", "dmamux1", "dmamux2"}) {
+void DmaRequest::connect(Chip& chip, std::string_view request, DmaUser* user) {
+  for (const char* controller : {"dma1", "dma2", "dmamux1", "dmamux2", "mdma"}) {
     auto* dma = dynamic_cast<DmaController*>(chip.find(controller));
     if (dma == nullptr) continue;
-    for (const DmaController::Route route : dma->routes(request)) targets_.push_back({dma, route});
+    for (const DmaController::Route route : dma->routes(request)) {
+      targets_.push_back({dma, route});
+      if (user != nullptr) dma->tell_when_done(route, *user);
+    }
   }
 }
 
@@ -466,6 +481,10 @@ uint32_t DmaRequest::remaining() const {
   uint32_t most = 0;
   for (const Target& t : targets_) most = std::max(most, t.dma->remaining(t.route));
   return most;
+}
+
+bool DmaRequest::repeats() const {
+  return std::ranges::any_of(targets_, [](const Target& t) { return t.dma->repeats(t.route); });
 }
 
 }  // namespace costar::target::stm32

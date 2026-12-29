@@ -30,8 +30,10 @@ namespace costar::target::stm32 {
 //             encoder there in one step, without edges on TI1 and TI2
 //
 // Input filters and prescalers other than the capture prescaler have no effect,
-// as edges are clean.  Unsupported: OCREF clear, and of the later timers channels
-// 5 and 6, the output modes above PWM 2 and the slave modes above reset + trigger.
+// as edges are clean.  Channels 5 and 6 of the later timers set their flags, which is all
+// they do: they have no pins, interrupts or DMA requests.  Unsupported: what else they are for
+// (TRGO2, and combined PWM on channels 1 to 3), OCREF clear, and of the later timers the
+// output modes above PWM 2 and the slave modes above reset + trigger.
 //
 // Board: `irqs` = the interrupt; of an advanced timer also: capture/compare apart from the
 // rest (two), or break, update, trigger and commutation, capture/compare (four).
@@ -40,7 +42,7 @@ namespace costar::target::stm32 {
 //   bits       16 or 32
 //   advanced   dead time, break, repetition and complementary outputs
 //   triggers   the timers behind ITR0 on: "tim1 tim8 tim3 tim4"; "-" for something else
-//   layout     f4 (also the F0's and F1's), l0, f3, l4, wb, g0, g4 or h7 (also the F7's)
+//   layout     f4 (also the F0's and F1's), l0, f3, l4, wb, g0, g4, f746, f767 or h7
 //   clock_inputs      the oscillators that TISEL or OR connects to TI1: "1:lsi 2:lse 4:msi 5:hse"
 //                     (hse: divided as for the RTC)
 //   clock_input_bit   where OR has that field (0)
@@ -52,14 +54,15 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   void input(std::string_view device, uint32_t reg, uint32_t value) override;
 
   bool listens(const TriggerSource& source, Trigger what, unsigned line) const override;
-  void triggered(const TriggerSource& source, Trigger what, unsigned line) override;
+  void triggered(const TriggerSource& source, Trigger what, unsigned line, Edges edges) override;
   void listeners_change() override { sync(); }
+  void before_reset_alone() override;
   void listeners_changed() override;
 
  private:
-  // What advancing the counter can cause: bit 0 for an update, bit c + 1 for
-  // a match of channel c.
-  static constexpr uint32_t kAllEvents = 0x1F;
+  // What advancing the counter can cause, as the flags in SR: an update, and a match of
+  // channels 1 to 4 and 5 and 6.
+  static constexpr uint32_t kAllEvents = 0x3'001F;
 
   struct Output {
     uint32_t period = 0, pulse = 0, flags = 0;
@@ -94,6 +97,7 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   bool counts_clock() const;
   void sync();
   void restart_clock();
+  bool flags_matches() const;
   void step(uint64_t counts);
   void advance(uint64_t counts);
   uint64_t counts_to(uint32_t events) const;
@@ -104,7 +108,9 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   // ── Events ──────────────────────────────────────────────────────────
   void end_of_count();
   void update_event(bool by_software);
-  void match(unsigned channel);
+  void compare(unsigned channel, bool unreached);
+  void drive_reference(unsigned channel);
+  void compare_event(unsigned channel);
   void raise(uint32_t flags);
   void update_interrupts();
   void request_dma(unsigned line);
@@ -112,7 +118,8 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   void start_again();
   void trigger_input();
   void set_gate(bool open);
-  void follow_references();
+  void follow_trigger_levels();
+  void set_trigger_level(unsigned trigger_output, bool level);
   uint32_t master_mode(unsigned trigger_output) const;
   void fire_outputs(uint32_t mode);
   void break_outputs();
@@ -138,6 +145,7 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   bool commutation_preloaded() const;
   uint32_t output_enables(unsigned channel) const;
   uint32_t output_mode(unsigned channel) const;
+  uint32_t mode_byte(unsigned channel) const;
   uint32_t register_mode(unsigned channel) const;
   bool compare_preloaded(unsigned channel) const;
   bool settled() const;
@@ -147,11 +155,14 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   void show_outputs();
 
   const unsigned channels_;
+  const unsigned compares_;  // channels that compare: also 5 and 6, which have no pins
   const uint32_t max_;
   const bool advanced_;
   const std::string remap_;
   // What the families after the F4 add, and where they have it.
   const bool selects_inputs_, extended_, long_triggers_;
+  const uint32_t ccmr3_;
+  const std::array<uint32_t, 6> ccr_;  // the channels' compare registers
   const uint32_t dcr_, dmar_, selection_;  // selection_: the register that chooses inputs
   const unsigned selection_bit_;
   std::array<std::string, 8> clock_inputs_;
@@ -167,7 +178,7 @@ class Timer final : public Model, public TriggerSource, public TriggerListener {
   // The values in use, where the registers hold those for the next update.
   uint32_t prescaler_ = 0;
   uint32_t reload_ = 0;
-  std::array<uint32_t, 4> compare_{};
+  std::array<uint32_t, 6> compare_{};
   uint32_t repetitions_ = 0;  // ends of count to pass before the next update
 
   uint32_t references_ = 0;   // OCxREF of the set, clear, toggle and frozen modes

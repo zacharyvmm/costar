@@ -98,6 +98,7 @@ class RccF4 final : public Rcc {
 
   uint64_t bus_rate(Gate::Bus bus) const override;
   uint64_t timer_rate(Gate::Bus bus) const override;
+  const ModeTable& modes() const override { return mode_tables::kOnlySleeps; }
   uint64_t kernel_rate(const Model& part) const override;
   uint64_t pll48() const override { return rates_.pll48; }
   uint64_t rtc_clock() const override { return rates_.rtc; }

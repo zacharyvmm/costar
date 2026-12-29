@@ -11,12 +11,18 @@ namespace costar::target::stm32 {
 // DACs inside the chip.
 enum class Trigger : unsigned { Output, Capture1, Capture2, Capture3, Capture4, ExtiLine, Output2 };
 
+// What a trigger output does.  A level changes one way at a time; an event is a pulse, which
+// is over before anything else happens and so has both edges.  The values are those of
+// EXTEN and JEXTEN in the ADCs.
+enum Edges : unsigned { kRisingEdge = 1, kFallingEdge = 2, kPulse = kRisingEdge | kFallingEdge };
+
 class TriggerListener {
  public:
   // Whether the listener's registers have it react to this.  Sources ask, so that a timer
   // needs to be scheduled only for triggers that do something.
   virtual bool listens(const TriggerSource& source, Trigger what, unsigned line) const = 0;
-  virtual void triggered(const TriggerSource& source, Trigger what, unsigned line) = 0;
+  // The listener picks the edges that it reacts to.
+  virtual void triggered(const TriggerSource& source, Trigger what, unsigned line, Edges edges) = 0;
 
  protected:
   ~TriggerListener() = default;
@@ -41,9 +47,9 @@ class TriggerSource {
   bool heard(Trigger what, unsigned line = 0) const {
     return std::ranges::any_of(listeners_, [&](const Listener& to) { return hears(to, what, line); });
   }
-  void fire(Trigger what, unsigned line = 0) {
+  void fire(Trigger what, Edges edges, unsigned line = 0) {
     for (const Listener& to : listeners_) {
-      if (hears(to, what, line)) to.listener->triggered(*this, what, line);
+      if (hears(to, what, line)) to.listener->triggered(*this, what, line, edges);
     }
   }
 

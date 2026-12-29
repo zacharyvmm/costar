@@ -586,7 +586,8 @@ TEST_CASE("a machine's damaged state asks for no more memory than it has bytes, 
     try {
       again.restore(damaged, {});
     } catch (const std::runtime_error& error) {
-      CHECK(std::string(error.what()).find("too short") != std::string::npos);
+      const std::string why = error.what();
+      CHECK((why.find("too short") != std::string::npos || why == "snapshot: damaged"));
       ++refused;
     }
   }

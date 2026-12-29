@@ -22,7 +22,7 @@ TOOL = ROOT / "tools/boards/from_devicetree.py"
 BOARDS = {name: f"st/{name}/{name}.dts" for name in (
     "stm32f4_disco", "nucleo_f401re", "nucleo_f411re", "nucleo_f429zi", "nucleo_f446re", "nucleo_f072rb", "nucleo_f091rc",
     "nucleo_f103rb", "nucleo_f303re", "nucleo_g071rb", "nucleo_g0b1re", "nucleo_g474re", "nucleo_l073rz", "nucleo_l432kc",
-    "nucleo_l476rg", "nucleo_wb55rg")} | {"stm32_min_dev": "others/stm32_min_dev/stm32_min_dev.dts"}
+    "nucleo_l476rg", "nucleo_wb55rg", "nucleo_f746zg", "nucleo_f767zi", "nucleo_h743zi", "nucleo_h753zi")} | {"stm32_min_dev": "others/stm32_min_dev/stm32_min_dev.dts"}
 # Of chips without a file, one a series.
 OTHERS = {name: f"st/{name}/{name}.dts" for name in (
     "nucleo_f030r8", "nucleo_f302r8", "nucleo_g031k8", "nucleo_g431rb", "nucleo_l053r8", "nucleo_l452re", "nucleo_l496zg")}

@@ -1,0 +1,887 @@
+# STM32H743xI (RM0433), revision V: one Cortex-M7 at up to 480 MHz, three domains.
+#
+# Peripheral bases, interrupts and RCC bits are the reference manual's; the DMA requests are
+# DMAMUX's input numbers.  `out_of_reach` is what a part's own DMA can't get to by the manual's
+# table 3 (bus interconnect): the TCMs, for all but MDMA's second port; the other domains for BDMA and
+# SDMMC1; the peripherals of D2 for Ethernet and SDMMC2; and all of D3 for Ethernet, as AN4891 (rev. 7,
+# 2.4.3 and table 4) says, where RM0433 has the backup SRAM and D3's peripherals in its reach.
+# Parts of the type stm32-not-modelled stop the machine when firmware touches them.
+name = "stm32h743xi"
+
+[core]
+type = "cortex-m7"
+cpuid = 0x411FC271
+hz = 64_000_000
+irq_lines = 150
+fpu = "dp"
+vtor = 0x08000000  # BOOT_CM7_ADD0 as shipped
+mpu_regions = 16
+priority_bits = 4
+icache_kb = 16
+dcache_kb = 16
+itcm_kb = 64
+dtcm_kb = 128
+
+[memory.flash]
+base = 0x08000000
+size = 0x200000
+writable = false
+persistent = true
+
+[memory.itcm]
+base = 0x00000000
+size = 0x10000
+
+[memory.dtcm]
+base = 0x20000000
+size = 0x20000
+
+[memory.sram]  # on the AXI bus, in D1
+base = 0x24000000
+size = 0x80000
+
+[memory.d2_sram]  # SRAM1 and SRAM2 of 128 KB each, SRAM3 of 32 KB
+base = 0x30000000
+size = 0x48000
+
+[memory.sram4]
+base = 0x38000000
+size = 0x10000
+
+[memory.backup_sram]
+base = 0x38800000
+size = 0x1000
+persistent = true
+
+[memory.can_ram]
+base = 0x4000AC00
+size = 0x2800
+
+[alias.d2_sram_code]  # where the core fetches it through another bus port
+base = 0x10000000
+target = 0x30000000
+size = 0x48000
+
+[peripheral.rcc]
+type = "stm32-rcc-h7"
+base = 0x58024400
+size = 0x400
+irqs = [5]
+hse_hz = 0
+lse_hz = 0
+max_cpu_mhz = 480
+
+[peripheral.pwr]
+type = "stm32-pwr-h7"
+base = 0x58024800
+size = 0x400
+
+[peripheral.flash]
+type = "stm32-flash-h7"
+base = 0x52002000
+size = 0x400
+irqs = [4]
+size_kb = 2048
+
+[peripheral.flash_array]
+type = "stm32-flash-array"
+base = 0x08000000
+size = 0x200000
+
+[peripheral.syscfg]
+type = "stm32-syscfg-h7"
+base = 0x58000400
+size = 0x400
+clock = "apb4:1"
+
+[peripheral.exti]
+type = "stm32-exti-v2"
+base = 0x58000000
+size = 0x400
+irqs = [6, 7, 8, 9, 10, 23, 40, 1, 41, 2, 3, 137, 62]
+layout = "h7"
+lines = "0 1 2 3 4 5-9 10-15 16 17 18 19 20-21 86"
+edges1 = 0x003FFFFF
+edges2 = 0x000A0000
+edges3 = 0x00740000
+reset_IMR1 = 0xFFC00000
+reset_IMR2 = 0xFFF5FFFF
+reset_IMR3 = 0x018BFFFF
+
+[peripheral.gpioa]
+type = "stm32-gpio"
+base = 0x58020000
+size = 0x400
+clock = "ahb4:0"
+reset_MODER = 0xABFFFFFF
+reset_OSPEEDR = 0x0C000000
+reset_PUPDR = 0x64000000
+
+[peripheral.gpiob]
+type = "stm32-gpio"
+base = 0x58020400
+size = 0x400
+clock = "ahb4:1"
+reset_MODER = 0xFFFFFEBF
+reset_OSPEEDR = 0x000000C0
+reset_PUPDR = 0x00000100
+
+[peripheral.gpioc]
+type = "stm32-gpio"
+base = 0x58020800
+size = 0x400
+clock = "ahb4:2"
+reset_MODER = 0xFFFFFFFF
+
+[peripheral.gpiod]
+type = "stm32-gpio"
+base = 0x58020C00
+size = 0x400
+clock = "ahb4:3"
+reset_MODER = 0xFFFFFFFF
+
+[peripheral.gpioe]
+type = "stm32-gpio"
+base = 0x58021000
+size = 0x400
+clock = "ahb4:4"
+reset_MODER = 0xFFFFFFFF
+
+[peripheral.gpiof]
+type = "stm32-gpio"
+base = 0x58021400
+size = 0x400
+clock = "ahb4:5"
+reset_MODER = 0xFFFFFFFF
+
+[peripheral.gpiog]
+type = "stm32-gpio"
+base = 0x58021800
+size = 0x400
+clock = "ahb4:6"
+reset_MODER = 0xFFFFFFFF
+
+[peripheral.gpioh]
+type = "stm32-gpio"
+base = 0x58021C00
+size = 0x400
+clock = "ahb4:7"
+reset_MODER = 0xFFFFFFFF
+
+[peripheral.gpioi]
+type = "stm32-gpio"
+base = 0x58022000
+size = 0x400
+clock = "ahb4:8"
+reset_MODER = 0xFFFFFFFF
+
+[peripheral.gpioj]
+type = "stm32-gpio"
+base = 0x58022400
+size = 0x400
+clock = "ahb4:9"
+reset_MODER = 0xFFFFFFFF
+
+[peripheral.gpiok]
+type = "stm32-gpio"
+base = 0x58022800
+size = 0x400
+clock = "ahb4:10"
+reset_MODER = 0xFFFFFFFF
+
+[peripheral.dma1]
+type = "stm32-dma"
+base = 0x40020000
+size = 0x400
+irqs = [11, 12, 13, 14, 15, 16, 17, 47]
+clock = "ahb1:0"
+memory_to_memory = true
+out_of_reach = "0x0-0xffff 0x20000000-0x2001ffff"
+
+[peripheral.dma2]
+type = "stm32-dma"
+base = 0x40020400
+size = 0x400
+irqs = [56, 57, 58, 59, 60, 68, 69, 70]
+clock = "ahb1:1"
+memory_to_memory = true
+out_of_reach = "0x0-0xffff 0x20000000-0x2001ffff"
+
+[peripheral.dmamux1]
+type = "stm32-dmamux"
+base = 0x40020800
+size = 0x400
+irqs = [102]
+outputs = "dma1:8 dma2:8"
+generators = 8
+signals = "- - - - - - exti0 -"
+requests = "9:adc1 10:adc2 11:tim1_ch1 12:tim1_ch2 13:tim1_ch3 14:tim1_ch4 15:tim1_up 16:tim1_trig 17:tim1_com 18:tim2_ch1 19:tim2_ch2 20:tim2_ch3 21:tim2_ch4 22:tim2_up 23:tim3_ch1 24:tim3_ch2 25:tim3_ch3 26:tim3_ch4 27:tim3_up 28:tim3_trig 29:tim4_ch1 30:tim4_ch2 31:tim4_ch3 32:tim4_up 33:i2c1_rx 34:i2c1_tx 35:i2c2_rx 36:i2c2_tx 37:spi1_rx 38:spi1_tx 39:spi2_rx 40:spi2_tx 41:usart1_rx 42:usart1_tx 43:usart2_rx 44:usart2_tx 45:usart3_rx 46:usart3_tx 47:tim8_ch1 48:tim8_ch2 49:tim8_ch3 50:tim8_ch4 51:tim8_up 52:tim8_trig 53:tim8_com 55:tim5_ch1 56:tim5_ch2 57:tim5_ch3 58:tim5_ch4 59:tim5_up 60:tim5_trig 61:spi3_rx 62:spi3_tx 63:uart4_rx 64:uart4_tx 65:uart5_rx 66:uart5_tx 67:dac1_ch1 68:dac1_ch2 69:tim6_up 70:tim7_up 71:usart6_rx 72:usart6_tx 73:i2c3_rx 74:i2c3_tx 79:uart7_rx 80:uart7_tx 81:uart8_rx 82:uart8_tx 83:spi4_rx 84:spi4_tx 85:spi5_rx 86:spi5_tx 105:tim15_ch1 106:tim15_up 107:tim15_trig 108:tim15_com 109:tim16_ch1 110:tim16_up 111:tim17_ch1 112:tim17_up 115:adc3"
+
+[peripheral.bdma1]
+type = "stm32-dma-v1"
+base = 0x58025400
+size = 0x400
+irqs = [129, 130, 131, 132, 133, 134, 135, 136]
+clock = "ahb4:21"
+channels = 8
+out_of_reach = "0x0-0x37ffffff 0x40000000-0x57ffffff 0x60000000-0xffffffff"
+
+[peripheral.dmamux2]
+type = "stm32-dmamux"
+base = 0x58025800
+size = 0x400
+irqs = [128]
+outputs = "bdma1:8"
+generators = 8
+signals = "- - - - - - - - - - - - - - - - - - - - exti0 exti2"
+requests = "9:lpuart1_rx 10:lpuart1_tx 11:spi6_rx 12:spi6_tx 13:i2c4_rx 14:i2c4_tx 17:adc3"
+
+[peripheral.mdma]
+type = "stm32-mdma"
+base = 0x52000000
+size = 0x1000
+irqs = [122]
+clock = "ahb3:0"
+out_of_reach = "0x0-0xffff 0x20000000-0x2001ffff 0x48000000-0x4fffffff"
+second_port = "0x0-0xffff 0x20000000-0x2001ffff"
+requests = "dma1_stream0_tc dma1_stream1_tc dma1_stream2_tc dma1_stream3_tc dma1_stream4_tc dma1_stream5_tc dma1_stream6_tc dma1_stream7_tc dma2_stream0_tc dma2_stream1_tc dma2_stream2_tc dma2_stream3_tc dma2_stream4_tc dma2_stream5_tc dma2_stream6_tc dma2_stream7_tc - - - - - - quadspi quadspi_tc - - - - - - - -"
+
+[peripheral.tim1]
+type = "stm32-timer"
+base = 0x40010000
+size = 0x400
+layout = "h7"
+irqs = [24, 25, 26, 27]
+clock = "apb2:0"
+advanced = true
+triggers = "tim15 tim2 tim3 tim4"
+
+[peripheral.tim2]
+type = "stm32-timer"
+base = 0x40000000
+size = 0x400
+layout = "h7"
+irqs = [28]
+clock = "apb1:0"
+bits = 32
+triggers = "tim1 tim8 tim3 tim4"
+
+[peripheral.tim3]
+type = "stm32-timer"
+base = 0x40000400
+size = 0x400
+layout = "h7"
+irqs = [29]
+clock = "apb1:1"
+triggers = "tim1 tim2 tim15 tim4"
+
+[peripheral.tim4]
+type = "stm32-timer"
+base = 0x40000800
+size = 0x400
+layout = "h7"
+irqs = [30]
+clock = "apb1:2"
+triggers = "tim1 tim2 tim3 tim8"
+
+[peripheral.tim5]
+type = "stm32-timer"
+base = 0x40000C00
+size = 0x400
+layout = "h7"
+irqs = [50]
+clock = "apb1:3"
+bits = 32
+triggers = "tim1 tim8 tim3 tim4"
+
+[peripheral.tim6]
+type = "stm32-timer"
+base = 0x40001000
+size = 0x400
+layout = "h7"
+irqs = [54]
+clock = "apb1:4"
+channels = 0
+
+[peripheral.tim7]
+type = "stm32-timer"
+base = 0x40001400
+size = 0x400
+layout = "h7"
+irqs = [55]
+clock = "apb1:5"
+channels = 0
+
+[peripheral.tim8]
+type = "stm32-timer"
+base = 0x40010400
+size = 0x400
+layout = "h7"
+irqs = [43, 44, 45, 46]
+clock = "apb2:1"
+advanced = true
+triggers = "tim1 tim2 tim4 tim5"
+
+[peripheral.tim12]
+type = "stm32-timer"
+base = 0x40001800
+size = 0x400
+layout = "h7"
+irqs = [43]
+clock = "apb1:6"
+channels = 2
+triggers = "tim4 tim5 tim13 tim14"
+
+[peripheral.tim13]
+type = "stm32-timer"
+base = 0x40001C00
+size = 0x400
+layout = "h7"
+irqs = [44]
+clock = "apb1:7"
+channels = 1
+
+[peripheral.tim14]
+type = "stm32-timer"
+base = 0x40002000
+size = 0x400
+layout = "h7"
+irqs = [45]
+clock = "apb1:8"
+channels = 1
+
+[peripheral.tim15]
+type = "stm32-timer"
+base = 0x40014000
+size = 0x400
+layout = "h7"
+irqs = [116]
+clock = "apb2:16"
+channels = 2
+advanced = true
+triggers = "tim1 tim3 tim16 tim17"
+clock_inputs = "4:lse"
+
+[peripheral.tim16]
+type = "stm32-timer"
+base = 0x40014400
+size = 0x400
+layout = "h7"
+irqs = [117]
+clock = "apb2:17"
+channels = 1
+advanced = true
+clock_inputs = "1:lsi 2:lse"
+
+[peripheral.tim17]
+type = "stm32-timer"
+base = 0x40014800
+size = 0x400
+layout = "h7"
+irqs = [118]
+clock = "apb2:18"
+channels = 1
+advanced = true
+clock_inputs = "2:hse"
+
+[peripheral.lptim1]
+type = "stm32-lptim"
+base = 0x40002400
+size = 0x400
+irqs = [93]
+clock = "apb1:9"
+reset_counter = true
+
+[peripheral.lptim2]
+type = "stm32-lptim"
+base = 0x58002400
+size = 0x400
+irqs = [138]
+clock = "apb4:9"
+reset_counter = true
+
+[peripheral.lptim3]
+type = "stm32-lptim"
+base = 0x58002800
+size = 0x400
+irqs = [139]
+clock = "apb4:10"
+reset_counter = true
+
+[peripheral.lptim4]
+type = "stm32-lptim"
+base = 0x58002C00
+size = 0x400
+irqs = [140]
+clock = "apb4:11"
+reset_counter = true
+
+[peripheral.lptim5]
+type = "stm32-lptim"
+base = 0x58003000
+size = 0x400
+irqs = [141]
+clock = "apb4:12"
+reset_counter = true
+
+[peripheral.usart1]
+type = "stm32-usart-v2"
+base = 0x40011000
+size = 0x400
+irqs = [37]
+clock = "apb2:4"
+fifo = 16
+
+[peripheral.usart2]
+type = "stm32-usart-v2"
+base = 0x40004400
+size = 0x400
+irqs = [38]
+clock = "apb1:17"
+fifo = 16
+
+[peripheral.usart3]
+type = "stm32-usart-v2"
+base = 0x40004800
+size = 0x400
+irqs = [39]
+clock = "apb1:18"
+fifo = 16
+
+[peripheral.uart4]
+type = "stm32-usart-v2"
+base = 0x40004C00
+size = 0x400
+irqs = [52]
+clock = "apb1:19"
+fifo = 16
+
+[peripheral.uart5]
+type = "stm32-usart-v2"
+base = 0x40005000
+size = 0x400
+irqs = [53]
+clock = "apb1:20"
+fifo = 16
+
+[peripheral.usart6]
+type = "stm32-usart-v2"
+base = 0x40011400
+size = 0x400
+irqs = [71]
+clock = "apb2:5"
+fifo = 16
+
+[peripheral.uart7]
+type = "stm32-usart-v2"
+base = 0x40007800
+size = 0x400
+irqs = [82]
+clock = "apb1:30"
+fifo = 16
+
+[peripheral.uart8]
+type = "stm32-usart-v2"
+base = 0x40007C00
+size = 0x400
+irqs = [83]
+clock = "apb1:31"
+fifo = 16
+
+[peripheral.lpuart1]
+type = "stm32-usart-v2"
+base = 0x58000C00
+size = 0x400
+irqs = [142]
+clock = "apb4:3"
+fifo = 16
+lpuart = true
+
+[peripheral.spi1]
+type = "stm32-spi-v3"
+base = 0x40013000
+size = 0x400
+irqs = [35]
+clock = "apb2:12"
+fifo_bytes = 16
+
+[peripheral.spi2]
+type = "stm32-spi-v3"
+base = 0x40003800
+size = 0x400
+irqs = [36]
+clock = "apb1:14"
+fifo_bytes = 16
+
+[peripheral.spi3]
+type = "stm32-spi-v3"
+base = 0x40003C00
+size = 0x400
+irqs = [51]
+clock = "apb1:15"
+fifo_bytes = 16
+
+[peripheral.spi4]
+type = "stm32-spi-v3"
+base = 0x40013400
+size = 0x400
+irqs = [84]
+clock = "apb2:13"
+fifo_bytes = 8
+
+[peripheral.spi5]
+type = "stm32-spi-v3"
+base = 0x40015000
+size = 0x400
+irqs = [85]
+clock = "apb2:20"
+fifo_bytes = 8
+
+[peripheral.spi6]
+type = "stm32-spi-v3"
+base = 0x58001400
+size = 0x400
+irqs = [86]
+clock = "apb4:5"
+fifo_bytes = 8
+
+[peripheral.i2c1]
+type = "stm32-i2c-v2"
+base = 0x40005400
+size = 0x400
+irqs = [31, 32]
+clock = "apb1:21"
+
+[peripheral.i2c2]
+type = "stm32-i2c-v2"
+base = 0x40005800
+size = 0x400
+irqs = [33, 34]
+clock = "apb1:22"
+
+[peripheral.i2c3]
+type = "stm32-i2c-v2"
+base = 0x40005C00
+size = 0x400
+irqs = [72, 73]
+clock = "apb1:23"
+
+[peripheral.i2c4]
+type = "stm32-i2c-v2"
+base = 0x58001C00
+size = 0x400
+irqs = [95, 96]
+clock = "apb4:7"
+
+[peripheral.adc1]
+type = "stm32-adc-v3"
+base = 0x40022000
+size = 0x100
+irqs = [18]
+clock = "ahb1:5"
+common = "adc_common"
+layout = "h7"
+triggers = "tim1_cc1 tim1_cc2 tim1_cc3 tim2_cc2 tim3_trgo tim4_cc4 exti11 tim8_trgo tim8_trgo2 tim1_trgo tim1_trgo2 tim2_trgo tim4_trgo tim6_trgo tim15_trgo tim3_cc4"
+injected_triggers = "tim1_trgo tim1_cc4 tim2_trgo tim2_cc1 tim3_cc4 tim4_trgo exti15 tim8_cc4 tim1_trgo2 tim8_trgo tim8_trgo2 tim3_cc3 tim3_trgo tim3_cc1 tim6_trgo tim15_trgo"
+
+[peripheral.adc2]
+type = "stm32-adc-v3"
+base = 0x40022100
+size = 0x100
+irqs = [18]
+clock = "ahb1:5"
+common = "adc_common"
+layout = "h7"
+triggers = "tim1_cc1 tim1_cc2 tim1_cc3 tim2_cc2 tim3_trgo tim4_cc4 exti11 tim8_trgo tim8_trgo2 tim1_trgo tim1_trgo2 tim2_trgo tim4_trgo tim6_trgo tim15_trgo tim3_cc4"
+injected_triggers = "tim1_trgo tim1_cc4 tim2_trgo tim2_cc1 tim3_cc4 tim4_trgo exti15 tim8_cc4 tim1_trgo2 tim8_trgo tim8_trgo2 tim3_cc3 tim3_trgo tim3_cc1 tim6_trgo tim15_trgo"
+
+[peripheral.adc_common]
+type = "stm32-adc-common-v3"
+base = 0x40022300
+size = 0x100
+clock = "ahb1:5"
+adcs = "adc1 adc2"
+
+[peripheral.adc3]
+type = "stm32-adc-v3"
+base = 0x58026000
+size = 0x100
+irqs = [127]
+clock = "ahb4:24"
+common = "adc3_common"
+internal = "17:vbat 18:temperature 19:vrefint"
+layout = "h7"
+triggers = "tim1_cc1 tim1_cc2 tim1_cc3 tim2_cc2 tim3_trgo tim4_cc4 exti11 tim8_trgo tim8_trgo2 tim1_trgo tim1_trgo2 tim2_trgo tim4_trgo tim6_trgo tim15_trgo tim3_cc4"
+injected_triggers = "tim1_trgo tim1_cc4 tim2_trgo tim2_cc1 tim3_cc4 tim4_trgo exti15 tim8_cc4 tim1_trgo2 tim8_trgo tim8_trgo2 tim3_cc3 tim3_trgo tim3_cc1 tim6_trgo tim15_trgo"
+
+[peripheral.adc3_common]
+type = "stm32-adc-common-v3"
+base = 0x58026300
+size = 0x100
+clock = "ahb4:24"
+adcs = "adc3"
+
+[peripheral.dac1]
+type = "stm32-dac"
+base = 0x40007400
+size = 0x400
+irqs = [54]
+clock = "apb1:29"
+layout = "g0"
+triggers = "software tim1 tim2 tim4 tim5 tim6 tim7 tim8 tim15 - - - - exti9"
+
+[peripheral.rtc]
+type = "stm32-rtc"
+base = 0x58004000
+size = 0x400
+tampers = "gpioc.13 gpioi.8 gpioc.1"
+backups = 32
+exti_alarm = 17
+exti_tamper = 18
+exti_wakeup = 19
+
+[peripheral.wwdg]
+type = "stm32-wwdg"
+base = 0x50003000
+size = 0x400
+irqs = [0]
+clock = "apb3:6"
+divides_by_128 = true
+
+[peripheral.iwdg]
+type = "stm32-iwdg"
+base = 0x58004800
+size = 0x400
+window = true
+
+[peripheral.crc]
+type = "stm32-crc-v2"
+base = 0x58024C00
+size = 0x400
+clock = "ahb4:19"
+
+[peripheral.rng]
+type = "stm32-rng"
+base = 0x48021800
+size = 0x400
+irqs = [80]
+clock = "ahb2:6"
+
+[peripheral.hsem]
+type = "stm32-hsem"
+base = 0x58026400
+size = 0x400
+irqs = [125]
+clock = "ahb4:25"
+
+[peripheral.fdcan1]
+type = "stm32-fdcan"
+base = 0x4000A000
+size = 0x400
+irqs = [19, 21]
+clock = "apb1h:8"
+layout = "h7"
+ram = 0x4000AC00
+ram_kb = 10
+divider = "fdcan_ccu"
+
+[peripheral.fdcan2]
+type = "stm32-fdcan"
+base = 0x4000A400
+size = 0x400
+irqs = [20, 22]
+clock = "apb1h:8"
+layout = "h7"
+ram = 0x4000AC00
+ram_kb = 10
+divider = "fdcan_ccu"
+
+[peripheral.fdcan_ccu]
+type = "stm32-fdcan-ccu"
+base = 0x4000A800
+size = 0x400
+clock = "apb1h:8"
+
+[peripheral.sdmmc1]
+type = "stm32-sdmmc-v2"
+base = 0x52007000
+size = 0x400
+irqs = [49]
+clock = "ahb3:16"
+out_of_reach = "0x0-0x7ffffff 0x10000000-0x23ffffff 0x30000000-0x5fffffff"
+
+[peripheral.sdmmc2]
+type = "stm32-sdmmc-v2"
+base = 0x48022400
+size = 0x400
+irqs = [124]
+clock = "ahb2:9"
+out_of_reach = "0x0-0xffff 0x20000000-0x2001ffff 0x40000000-0x4fffffff"
+
+[peripheral.eth]
+type = "stm32-eth-v2"
+base = 0x40028000
+size = 0x1400
+irqs = [61]
+clock = "ahb1:15"
+out_of_reach = "0x0-0xffff 0x20000000-0x2001ffff 0x38000000-0x3fffffff 0x40000000-0x4fffffff 0x58000000-0x5fffffff"
+
+[peripheral.quadspi]
+type = "stm32-quadspi"
+base = 0x52005000
+size = 0x1000
+irqs = [92]
+clock = "ahb3:14"
+
+[peripheral.quadspi_flash]
+type = "stm32-quadspi-window"
+base = 0x90000000
+size = 0x10000000
+
+[peripheral.dbgmcu]
+type = "stm32-dbgmcu"
+base = 0x5C001000
+size = 0x400
+idcode = 0x20036450
+freeze = "APB3FZ1@0x34 APB1LFZ1@0x3C APB1HFZ1@0x44 APB2FZ1@0x4C APB4FZ1@0x54"
+
+[peripheral.device_info]
+type = "stm32-device-info"
+base = 0x1FF1E800
+size = 0x800
+flash_kb = 2048
+uid_at = 0
+flash_size_at = 0x80
+vrefint_at = 0x60
+vrefint = 24148
+temperature30_at = 0x20
+temperature30 = 12313
+temperature110_at = 0x40
+temperature110 = 15490
+
+[peripheral.spdifrx]
+type = "stm32-not-modelled"
+base = 0x40004000
+size = 0x400
+
+[peripheral.cec]
+type = "stm32-not-modelled"
+base = 0x40006C00
+size = 0x400
+
+[peripheral.crs]
+type = "stm32-not-modelled"
+base = 0x40008400
+size = 0x400
+
+[peripheral.swpmi]
+type = "stm32-not-modelled"
+base = 0x40008800
+size = 0x400
+
+[peripheral.opamp]
+type = "stm32-not-modelled"
+base = 0x40009000
+size = 0x400
+
+[peripheral.mdios]
+type = "stm32-not-modelled"
+base = 0x40009400
+size = 0x400
+
+[peripheral.sai1]
+type = "stm32-not-modelled"
+base = 0x40015800
+size = 0x400
+
+[peripheral.sai2]
+type = "stm32-not-modelled"
+base = 0x40015C00
+size = 0x400
+
+[peripheral.sai3]
+type = "stm32-not-modelled"
+base = 0x40016000
+size = 0x400
+
+[peripheral.dfsdm1]
+type = "stm32-not-modelled"
+base = 0x40017000
+size = 0x400
+
+[peripheral.hrtim]
+type = "stm32-not-modelled"
+base = 0x40017400
+size = 0x400
+
+[peripheral.usb_otg_hs]
+type = "stm32-not-modelled"
+base = 0x40040000
+size = 0x40000
+
+[peripheral.usb_otg_fs]
+type = "stm32-not-modelled"
+base = 0x40080000
+size = 0x40000
+
+[peripheral.dcmi]
+type = "stm32-not-modelled"
+base = 0x48020000
+size = 0x400
+
+[peripheral.dlyb_sdmmc2]
+type = "stm32-not-modelled"
+base = 0x48022800
+size = 0x400
+
+[peripheral.ltdc]
+type = "stm32-not-modelled"
+base = 0x50001000
+size = 0x1000
+
+[peripheral.axi]
+type = "stm32-not-modelled"
+base = 0x51000000
+size = 0x100000
+
+[peripheral.dma2d]
+type = "stm32-not-modelled"
+base = 0x52001000
+size = 0x1000
+
+[peripheral.jpeg]
+type = "stm32-not-modelled"
+base = 0x52003000
+size = 0x1000
+
+[peripheral.fmc]
+type = "stm32-fmc"
+base = 0x52004000
+size = 0x1000
+irqs = [48]
+clock = "ahb3:12"
+
+[peripheral.dlyb_quadspi]
+type = "stm32-not-modelled"
+base = 0x52006000
+size = 0x1000
+
+[peripheral.dlyb_sdmmc1]
+type = "stm32-not-modelled"
+base = 0x52008000
+size = 0x1000
+
+[peripheral.comp]
+type = "stm32-not-modelled"
+base = 0x58003800
+size = 0x400
+
+[peripheral.vrefbuf]
+type = "stm32-not-modelled"
+base = 0x58003C00
+size = 0x400
+
+[peripheral.sai4]
+type = "stm32-not-modelled"
+base = 0x58005400
+size = 0x400

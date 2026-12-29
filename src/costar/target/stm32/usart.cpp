@@ -2,11 +2,12 @@
 //
 // A byte is a one-byte frame, sent when its start bit goes out: the wire models
 // the line.  Bytes that arrive in one frame are received one after the other at
-// the receiver's own bit rate, the first at once.  Bit times come from BRR and
-// the bus clock.
+// the receiver's own bit rate, the first at once.  The line is busy
+// until the end of a byte or a break, and idle counts from there.  Bit times come
+// from BRR and the bus clock.
 //
 // What the line says about a byte (costar_uart.h) sets the flags that the
-// receiver has for it, a break FE too.  Frames carry bytes, so 9-bit data
+// receiver has for it, a break FE too, a frame after its start.  Frames carry bytes, so 9-bit data
 // (without parity), smartcard and synchronous modes are unsupported.  CTS is
 // always asserted.
 //
@@ -62,8 +63,10 @@ class Usart final : public Model {
 
   void receive(std::string_view device, Frame frame) override { receive_flagged(device, std::move(frame), 0); }
   void receive_flagged(std::string_view, Frame frame, uint32_t flags) override {
-    if (line_.empty()) next_receive_ = std::max(next_receive_, chip_.now());
+    if (frame.empty()) return;
+    const bool begins = line_.empty();
     for (const uint8_t byte : frame) line_.push_back(byte | flags << 8);
+    if (begins) next_begins(chip_.now());
     take_from_line();
   }
 
@@ -83,16 +86,17 @@ class Usart final : public Model {
     sent_at_ = kNever;
     holding_ = 0;
     received_ = 0;
-    next_receive_ = 0;
-    idle_at_ = kNever;
+    line_.clear();
+    begins_ = line_free_ = next_receive_ = 0;
+    break_ends_ = idle_at_ = kNever;
     held_back_ = false;
     transmit_dma_.reset();
     receive_dma_.reset();
   }
 
   void on_state(StateIo& io) override {
-    io(line_, next_errors_, status_read_, holding_, shift_, received_, shifting_, sending_break_, break_, sent_at_, next_receive_, idle_at_,
-       held_back_, rate_);
+    io(line_, next_errors_, status_read_, holding_, shift_, received_, shifting_, sending_break_, sent_at_, begins_, line_free_,
+       next_receive_, break_ends_, idle_at_, held_back_, rate_);
     transmit_dma_.state(io);
     receive_dma_.state(io);
   }
@@ -110,7 +114,7 @@ class Usart final : public Model {
       const uint32_t data = received_;
       update();
       if (held_back_) {
-        next_receive_ = std::max(next_receive_, chip_.now());
+        begins_ = next_receive_ = std::max(next_receive_, chip_.now());
         take_from_line();
       }
       return data;
@@ -144,11 +148,12 @@ class Usart final : public Model {
     if ((before & kOn) != 0 && (value & kOn) == 0) {
       shifting_ = sending_break_ = false;
       sent_at_ = kNever;
-      idle_at_ = kNever;
       reg_(CR1) &= ~kSendBreak;
       reg_(SR) |= kEmpty | kComplete;
-      schedule_next();
     }
+    const bool stops_receiving = (~before & (kOn | kReceiverOn)) == 0 && (~value & (kOn | kReceiverOn)) != 0;
+    if (stops_receiving) give_up_frame();
+    if (((before ^ value) & (kOn | kReceiverOn)) != 0) schedule_next();
     if ((reg_(CR1) & kSendBreak) != 0 && transmitting() && !shifting_) start_break(chip_.now());
   }
 
@@ -202,24 +207,30 @@ class Usart final : public Model {
   }
 
   // A frame of zeros and no stop bit, of 13 bits in LIN mode; then a high bit.
+  // Whoever hears it, this USART too, is told as it begins.
   void start_break(Time at) {
     if (frame_time() == 0) return unsupported("sends a break without a bit rate (BRR is 0)");
     const unsigned low = (reg_(CR2) & kLin) != 0 ? 13 : (reg_(CR1) & k9Bits) != 0 ? 11 : 10;
     shifting_ = sending_break_ = true;
-    shift_ = 0;
     reg_(SR) &= ~kComplete;
     sent_at_ = time_add(at, bits_time(low + 1));
-    break_ = COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(low);
-    chip_.send_flagged(name(), {0}, break_);
+    const uint32_t flags = COSTAR_UART_BREAK | COSTAR_UART_BREAK_BITS(low);
+    chip_.send_flagged(name(), {0}, flags);
+    if (hears_itself()) receive_flagged(name(), {0}, flags);
     schedule_next();
   }
+
+  bool hears_itself() const { return loopback_ || (reg_(CR3) & kHalfDuplex) != 0; }
 
   void frame_sent() {
     const Time end = sent_at_;
     sent_at_ = kNever;
     shifting_ = false;
-    if (loopback_ || (reg_(CR3) & kHalfDuplex) != 0) receive_byte(shift_, sending_break_ ? break_ : 0);
-    if (std::exchange(sending_break_, false)) reg_(CR1) &= ~kSendBreak;
+    if (std::exchange(sending_break_, false)) {
+      reg_(CR1) &= ~kSendBreak;
+    } else if (hears_itself()) {
+      receive_byte(shift_, 0, end);
+    }
     if ((reg_(CR1) & kSendBreak) != 0 && transmitting()) {
       start_break(end);
     } else if ((reg_(SR) & kEmpty) == 0 && transmitting()) {
@@ -231,33 +242,73 @@ class Usart final : public Model {
 
   // ── Receiving ───────────────────────────────────────────────────────
 
+  // A frame arrives as its start bit does, and those that arrive together follow
+  // each other.  The line is low during a break, so its byte (0, with FE) comes
+  // a frame after that, LBD when the line goes high, and only then the next frame.
+  // Other bytes are there at once.
+  void next_begins(Time at) {
+    begins_ = std::max(at, line_free_);
+    const bool is_break = (line_.front() >> 8 & COSTAR_UART_BREAK) != 0;
+    next_receive_ = time_add(begins_, is_break && receiving() ? frame_time() : 0);  // one without a clock is lost at once
+    if (receiving() && !rts_waits() && idle_at_ >= begins_) idle_at_ = kNever;
+  }
+
+  // When the line is high for good after a frame that began then.
+  Time high_after(Time begins, uint32_t line) const {
+    const uint32_t low = (line & COSTAR_UART_BREAK) != 0 ? COSTAR_UART_BREAK_LENGTH(line) : 0;
+    return time_add(begins, std::max(frame_time(), low != 0 ? bits_time(low) : 0));
+  }
+
+  // RTS tells the sender to wait.
+  bool rts_waits() const { return (reg_(CR3) & kRtsFlow) != 0 && (reg_(SR) & kReceived) != 0; }
+
+  // A frame leaves line_, with what is wrong with it (COSTAR_UART_*) and when the line is high after it.
+  struct Arrived {
+    uint8_t byte;
+    uint32_t line;
+    Time high;
+  };
+  Arrived next_arrived() {
+    const uint32_t front = line_.front(), line = front >> 8 | next_errors_;
+    line_.pop_front();
+    next_errors_ = 0;
+    const Time high = high_after(begins_, line);
+    line_free_ = time_add(high, (line & COSTAR_UART_BREAK) != 0 ? bits_time(1) : 0);  // its delimiter
+    return {static_cast<uint8_t>(front), line, high};
+  }
+
+  // The receiver is switched off: a frame that has begun is lost, and what was to come of it and
+  // of the one before.  Those after it are received if the receiver is on again as they begin.
+  void give_up_frame() {
+    break_ends_ = idle_at_ = kNever;
+    if (line_.empty() || held_back_ || begins_ > chip_.now()) return;
+    next_arrived();
+    if (!line_.empty()) next_begins(line_free_);
+  }
+
   // Receive what is due of the bytes that have arrived.
   void take_from_line() {
     held_back_ = false;
     while (!line_.empty() && next_receive_ <= chip_.now()) {
-      if ((reg_(CR3) & kRtsFlow) != 0 && (reg_(SR) & kReceived) != 0) {
-        held_back_ = true;  // RTS tells the sender to wait
-        break;
-      }
-      const uint32_t arrived = line_.front();
-      line_.pop_front();
-      next_receive_ = time_add(next_receive_, frame_time());
-      receive_byte(static_cast<uint8_t>(arrived), arrived >> 8 | next_errors_);
-      next_errors_ = 0;
+      held_back_ = rts_waits();
+      if (held_back_) break;
+      const Arrived frame = next_arrived();
+      receive_byte(frame.byte, frame.line, frame.high);
+      if (!line_.empty()) next_begins(line_free_);
     }
     schedule_next();
     update();
   }
 
-  // `line`: what is wrong with it (COSTAR_UART_*).
-  void receive_byte(uint8_t data, uint32_t line) {
+  // Idle counts from `high`.
+  void receive_byte(uint8_t data, uint32_t line, Time high) {
     if (!receiving()) return warn_once(CR1 | 1, "a byte arrives while the receiver is off: it is lost");
-    idle_at_ = time_add(chip_.now(), frame_time());
+    idle_at_ = time_add(high, frame_time());
     if ((reg_(CR1) & kMute) != 0 && !wakes(data)) return;
     const uint32_t low = COSTAR_UART_BREAK_LENGTH(line);
     const bool is_break = (line & COSTAR_UART_BREAK) != 0;
     if (is_break && (reg_(CR2) & kLin) != 0 && (low == 0 || low >= ((reg_(CR2) & kLongBreak) != 0 ? 11 : 10))) {
-      reg_(SR) |= kBreak;
+      break_ends_ = high;
     }
     if ((reg_(SR) & kReceived) != 0 || (line & COSTAR_UART_OVERRUN) != 0) {
       reg_(SR) |= kOverrun;  // DR keeps the older byte
@@ -297,7 +348,7 @@ class Usart final : public Model {
 
   void schedule_next() {
     const Time receive_at = line_.empty() || held_back_ ? kNever : std::max(next_receive_, chip_.now());
-    chip_.schedule(*this, std::min({sent_at_, receive_at, idle_at_}));
+    chip_.schedule(*this, std::min({sent_at_, receive_at, break_ends_, idle_at_}));
   }
 
   void on_time() override {
@@ -305,13 +356,17 @@ class Usart final : public Model {
     if (sent_at_ <= now) frame_sent();
     const bool more = !line_.empty() && !held_back_;
     if (more && next_receive_ <= now) take_from_line();
+    if (break_ends_ <= now) {
+      break_ends_ = kNever;
+      reg_(SR) |= kBreak;
+    }
     if (idle_at_ <= now) line_idle();
     schedule_next();
     update();
   }
 
   // The bytes on the line come also while the clock is off, and are lost (take_from_line).
-  std::vector<Time*> deadlines() override { return {&sent_at_, &idle_at_}; }
+  std::vector<Time*> deadlines() override { return {&sent_at_, &break_ends_, &idle_at_}; }
   void deadlines_moved() override { schedule_next(); }
 
   void on_clock() override {
@@ -345,9 +400,11 @@ class Usart final : public Model {
   uint32_t received_ = 0;     // DR of the receiver
   bool shifting_ = false;
   bool sending_break_ = false;
-  uint32_t break_ = 0;        // the flags of the last one sent
   Time sent_at_ = kNever;
-  Time next_receive_ = 0;     // the next byte's end, at the earliest
+  Time begins_ = 0;           // the start bit of the first in line_
+  Time line_free_ = 0;        // the next one's, at the earliest
+  Time next_receive_ = 0;     // when the first in line_ is received
+  Time break_ends_ = kNever;  // of one that LIN mode detects
   Time idle_at_ = kNever;
   bool held_back_ = false;    // by RTS
   uint64_t rate_ = 0;         // of its clock, when that last ran
