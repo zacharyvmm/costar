@@ -87,6 +87,7 @@ void add_types(PeripheralTypes& types) {
   add("stm32-can", make_can, {"filter_banks", "master"});
   add("stm32-fdcan", make_fdcan, {"layout", "ram", "ram_kb", "divider"});
   add("stm32-fdcan-ccu", make_fdcan_ccu);
+  add("stm32-cryp", make_cryp);
   add("stm32-rng", make_rng, {"seed"});
   add("stm32-crc", make_crc);
   add("stm32-crc-v2", make_crc_v2, {"idr_bits"});

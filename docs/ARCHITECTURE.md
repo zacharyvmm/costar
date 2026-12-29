@@ -3245,6 +3245,10 @@ called: a chip file says which model a part has, and how it is laid out.
 | L4 | `nucleo_l476rg`, `nucleo_l432kc` | M4F | MSI, two PLLSAI, `CSELR`, stop 0 to 2, standby, shutdown, QUADSPI, bxCAN |
 | WB | `nucleo_wb55rg` | M4F | The L4's clocks and power, DMAMUX, semaphores. The second core, with the radio, isn't there: the first access to IPCC stops the machine |
 
+**H753 CRYP.** The AES engine supports ECB, CBC, CTR, GCM and CCM with polling,
+interrupts and DMA. Block timings are approximate, and saved context registers
+use the model's own representation. DES and triple DES stop the machine.
+
 **Low power.** One table for each family says what goes on in each mode, from run to
 shutdown: [`modes.hpp`](../src/costar/target/stm32/modes.hpp). RCC, PWR, the RTC and the
 independent watchdog all go by it.

@@ -39,6 +39,7 @@ add_executable(costar_target_tests ../main.cpp
   spoilt_messages_test.cpp
   stm32_bus_test.cpp
   stm32_core_test.cpp
+  stm32_cryp_test.cpp
   stm32_f1_test.cpp
   stm32_f7_h7_test.cpp
   stm32_h7_flow_test.cpp

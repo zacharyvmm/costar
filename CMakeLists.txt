@@ -150,6 +150,8 @@ add_library(costar
   src/costar/target/stm32/adc_v3.cpp
   src/costar/target/stm32/can.cpp
   src/costar/target/stm32/crs.cpp
+  src/costar/target/stm32/cryp.cpp
+  src/costar/target/stm32/cryp_aes.cpp
   src/costar/target/stm32/dac.cpp
   src/costar/target/stm32/dma.cpp
   src/costar/target/stm32/dma_v1.cpp

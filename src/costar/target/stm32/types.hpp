@@ -47,6 +47,7 @@ std::unique_ptr<Peripheral> make_can(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_fdcan(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_fdcan_ccu(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_crs(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_cryp(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_rng(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_crc(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_fmc(Chip& chip, const PeripheralSpec& spec);
