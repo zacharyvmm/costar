@@ -22,7 +22,8 @@ const auto& factory(const Types& types, const std::string& type, std::string_vie
 
 System::System(const BoardSpec& board, const ElfImage& firmware, Outside& outside, Time now,
                const Catalog& types)
-    : outside_(outside), serial_(board.serial), firmware_(firmware), hz_(board.core.hz), base_time_(now) {
+    : outside_(outside), serial_(board.serial), firmware_(firmware), unmodelled_(*this, board, firmware_, [this] { return core_->pc(); }),
+      hz_(board.core.hz), base_time_(now) {
   if (hz_ == 0 || hz_ > 10 * kNsPerSecond) throw std::invalid_argument("board: the core's clock must be 1 Hz to 10 GHz");
   for (const MemorySpec& m : board.memories) bus_.add_memory(m.name, m.base, m.size, m.writable, m.writable ? 0 : 0xFF);
   for (const AliasSpec& a : board.aliases) bus_.map_alias(a.base, a.target, a.size);
@@ -36,9 +37,12 @@ System::System(const BoardSpec& board, const ElfImage& firmware, Outside& outsid
   for (const PeripheralSpec& spec : board.peripherals) {
     if (find(spec.name) != nullptr) throw std::invalid_argument("board: two peripherals are named " + spec.name);
     auto peripheral = factory(types.peripherals, spec.type, "peripheral")(*this, spec);
-    bus_.add_peripheral(spec.base, spec.size, *peripheral);
+    // These only say that nothing models them.
+    const bool a_gap = spec.type.ends_with("-not-modelled") && board.unmodelled != Unmodelled::Stop;
+    if (!a_gap) bus_.add_peripheral(spec.base, spec.size, *peripheral);
     parts_.push_back({std::move(peripheral)});
   }
+  if (board.svd != nullptr || board.unmodelled != Unmodelled::Stop) bus_.set_elsewhere(&unmodelled_);
   reset();
 }
 
@@ -103,6 +107,13 @@ System::Stop System::run_awake(Time horizon) {
     if (now() >= horizon) return Stop::Horizon;
     const uint64_t cycle = cycles();
     if (cycle >= pause_at_) return Stop::Paused;
+    if (std::exchange(stands_, false) && stop_handler_ != nullptr) {
+      const bool goes_on = stop_handler_->resumes();
+      stop_handler_->stands();
+      if (stopped()) break;
+      stands_ = !goes_on;
+      if (stands_) return Stop::Breakpoint;
+    }
 
     const uint64_t budget = std::min(cycles_until(std::min(horizon, next_deadline_)), pause_at_ - cycle);
     if (const uint64_t idle = core_->idle_cycles(); idle > 0) {
@@ -111,7 +122,10 @@ System::Stop System::run_awake(Time horizon) {
       continue;
     }
     run_core(budget);
-    if (core_->at_breakpoint() && !stopped()) return Stop::Breakpoint;
+    const bool stops = core_->at_breakpoint() && !stopped() && (stop_handler_ == nullptr || !stop_handler_->goes_on());
+    if (stop_handler_ != nullptr) stop_handler_->stands();
+    stands_ = stops && core_->watched().empty();
+    if (stops) return Stop::Breakpoint;
   }
   return Stop::Stopped;
 }
@@ -146,16 +160,69 @@ void System::find_next_deadline() {
 }
 
 void System::reset() {
-  reset_requested_ = false;
+  reset_requested_ = stands_ = false;
   rebase();
   for (Part& part : parts_) part.deadline = kNever;
   next_deadline_ = kNever;
   for (Part& part : parts_) part.peripheral->reset();
+  unmodelled_.reset();
   // Last: it reads the reset vector through what the parts just put at address 0.
   cycles_before_reset_ += core_->cycles();
   core_->reset(firmware_.entry);
   cycles_before_reset_ -= core_->cycles();  // a core may go on counting
   base_cycles_ = core_->cycles();
+}
+
+// ── Stops and observers ───────────────────────────────────────────────
+
+void System::set_breakpoint(uint32_t address, bool on, StopOf whose) {
+  uint8_t& bits = breakpoints_[address];
+  const uint8_t before = bits, bit = static_cast<uint8_t>(whose);
+  bits = static_cast<uint8_t>(on ? bits | bit : bits & ~bit);
+  if ((before != 0) != (bits != 0)) core_->set_breakpoint(address, bits != 0);
+  if (bits == 0) breakpoints_.erase(address);
+}
+
+bool System::set_watchpoint(uint32_t address, uint32_t size, Core::Watch kind, bool on, StopOf whose) {
+  const Watched watched{address, size, kind};
+  const auto known = watches_.find(watched);
+  const uint8_t before = known == watches_.end() ? 0 : known->second, bit = static_cast<uint8_t>(whose);
+  const auto bits = static_cast<uint8_t>(on ? before | bit : before & ~bit);
+  if ((before != 0) != (bits != 0) && !core_->set_watchpoint(address, size, kind, on)) return false;
+  if (bits != 0) watches_[watched] = bits;
+  if (bits == 0) watches_.erase(watched);
+  return true;
+}
+
+bool System::debugger_stops() const {
+  if (!core_->watched().empty()) {
+    return std::ranges::any_of(watches_, [&](const auto& watch) {
+      const auto& [w, owners] = watch;
+      if ((owners & static_cast<uint8_t>(StopOf::Debugger)) == 0) return false;
+      return std::ranges::any_of(core_->watched(), [&w](const Core::Touch& a) { return a.touches(w.address, w.size, w.kind); });
+    });
+  }
+  const auto found = breakpoints_.find(core_->pc());
+  return found != breakpoints_.end() && (found->second & static_cast<uint8_t>(StopOf::Debugger)) != 0;
+}
+
+void System::observe_exceptions(ExceptionObserver& observer, bool on) {
+  std::erase(exception_observers_, &observer);
+  if (on) exception_observers_.push_back(&observer);
+  core_->observe_exceptions(exception_observers_.empty() ? nullptr : this);
+}
+
+void System::pended(uint32_t number) {
+  for (ExceptionObserver* observer : exception_observers_) observer->pended(number);
+}
+void System::entered(uint32_t number, uint32_t handler) {
+  for (ExceptionObserver* observer : exception_observers_) observer->entered(number, handler);
+}
+void System::returned() {
+  for (ExceptionObserver* observer : exception_observers_) observer->returned();
+}
+void System::slept(uint64_t cycles) {
+  for (ExceptionObserver* observer : exception_observers_) observer->slept(cycles);
 }
 
 // ── The outside ───────────────────────────────────────────────────────
@@ -198,7 +265,11 @@ void System::schedule(Peripheral& peripheral, Time at) {
 bool System::dma_read(uint32_t address, std::span<uint8_t> to) {
   if (bus_.read_block(address, to)) return true;
   uint32_t value = 0;
-  if (to.size() > 4 || !bus_.read(address, static_cast<unsigned>(to.size()), value)) return false;
+  if (to.size() > 4) return false;
+  in_dma_ = true;
+  const bool answered = bus_.read(address, static_cast<unsigned>(to.size()), value);
+  in_dma_ = false;
+  if (!answered) return false;
   for (size_t i = 0; i < to.size(); ++i) to[i] = static_cast<uint8_t>(value >> (8 * i));
   return true;
 }
@@ -208,7 +279,10 @@ bool System::dma_write(uint32_t address, std::span<const uint8_t> from) {
   if (from.size() > 4) return false;
   uint32_t value = 0;
   for (size_t i = 0; i < from.size(); ++i) value |= static_cast<uint32_t>(from[i]) << (8 * i);
-  return bus_.write(address, static_cast<unsigned>(from.size()), value);
+  in_dma_ = true;
+  const bool answered = bus_.write(address, static_cast<unsigned>(from.size()), value);
+  in_dma_ = false;
+  return answered;
 }
 
 void System::set_core_clock(uint64_t hz) {
@@ -260,11 +334,12 @@ void System::unsupported(std::string message) {
 void System::state(StateIo& io) {
   bus_.state(io);
   core_->state(io);
+  unmodelled_.state(io);
   for (Part& part : parts_) {
     io(part.deadline);
     part.peripheral->state(io);
   }
-  io(hz_, base_cycles_, base_time_, cycles_before_reset_, next_deadline_, sent_, reset_requested_, status_, stopped_at_, failure_);
+  io(hz_, base_cycles_, base_time_, cycles_before_reset_, next_deadline_, sent_, stands_, reset_requested_, status_, stopped_at_, failure_);
 }
 
 std::vector<uint8_t> System::save() {

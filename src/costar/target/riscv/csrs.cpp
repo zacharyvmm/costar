@@ -370,6 +370,7 @@ void Hart::write_register(size_t index, uint64_t value) {
     write_csr(register_csrs_.at(index - first_csr), word);
   } else {
     state_.f[index - kFirstFloatIndex] = isa_.d ? value : ops::kBox | word;
+    if ((state_.mstatus & mstatus::kFs) != 0) state_.mstatus |= mstatus::kFs;  // or a context switch leaves it out
   }
 }
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <format>
 #include <iterator>
 #include <stdexcept>
 #include <thread>
@@ -9,6 +10,9 @@
 namespace costar {
 
 namespace {
+
+// Numbers of breaks, apart from those of actions.
+constexpr uint64_t kFirstBreak = uint64_t{1} << 63;
 
 // How far a machine may run ahead when nothing is in its way: the world's
 // loop, and whoever slices a run, gets a turn this often.
@@ -154,6 +158,12 @@ void World::at(Time when, uint32_t machine, std::function<void()> action) {
   events_.schedule(when, machines_.at(machine)->id(), remembered({std::move(action), actions_++}));
 }
 
+void World::break_at(Time when, std::function<void()> stop) {
+  events_.schedule(when, kEveryMachine, remembered({std::move(stop), kFirstBreak + breaks_++}));
+}
+
+void World::skip_action() { skipped_.insert(actions_++); }
+
 void World::bridge(Endpoint endpoint, std::unique_ptr<HostLink> link) {
   machine(endpoint.machine).devices().get<Channel>(endpoint.device);  // throws if it is not a channel
   bridges_.emplace_back(std::move(endpoint), std::move(link));
@@ -194,6 +204,16 @@ void World::run_to(const Position& position) {
     idle_until(position.now);
     return;
   }
+  if (position.stop && position.stop != stop_) {
+    const Position::Stop& stop = position.stop;
+    const auto id = static_cast<uint32_t>(stop.machine);
+    advance(stop.at, stop.steps);
+    const Time reached = advance_to_breakpoint(id, stop.address, after(stop.at), stop.steps);
+    if (reached != stop.at || steps_ != stop.steps) {
+      throw std::logic_error(std::format("World::run_to: the run took another course: no stop at {:#x} at {} ns", stop.address, stop.at));
+    }
+    stop_ = stop;
+  }
   // Not past `steps`: an input given at this very position is still to come.
   advance(position.ahead_to, position.steps);
   // Where a machine stopped at a breakpoint, steps may have been taken at
@@ -205,26 +225,18 @@ void World::run_to(const Position& position) {
     throw std::logic_error("World::run_to: the run took another course: " + std::to_string(steps_) + " steps by " +
                            std::to_string(position.ahead_to) + " ns, not " + std::to_string(position.steps));
   }
-  now_ = std::max(now_, position.now);
+  now_ = position.now;  // running a machine on from where another stopped sets it, too
   ahead_to_ = std::max(ahead_to_, position.ahead_to);
   trace_.release(ahead_to_);
 }
 
 bool World::run_to_breakpoint(uint32_t id, uint64_t address, Time until) {
-  Cpu& cpu = machine(id).cpu();
-  cpu.set_breakpoint(address, true);
-  leader_ = id;
   const Time limit = after(until);
-  Time reached = limit;
-  try {
-    reached = advance(limit);
-  } catch (...) {
-    leader_.reset();
-    cpu.set_breakpoint(address, false);
-    throw;
-  }
-  leader_.reset();
-  cpu.set_breakpoint(address, false);
+  const Position::Stop from = position().stop;
+  Time reached = advance_to_breakpoint(id, address, limit);
+  // A machine from a snapshot doesn't know that it stopped here before.
+  const bool same = from.machine == id && from.address == address && from.at == reached;
+  if (same) reached = advance_to_breakpoint(id, address, limit);
   if (reached == limit) {
     run_until(until);  // time only
     return false;
@@ -232,7 +244,26 @@ bool World::run_to_breakpoint(uint32_t id, uint64_t address, Time until) {
   if (reached > 0) now_ = std::max(now_, reached - 1);
   ahead_to_ = std::max(ahead_to_, reached);
   trace_.release(ahead_to_);
+  stop_ = {.machine = id, .address = address, .steps = steps_, .at = reached};
   return true;
+}
+
+Time World::advance_to_breakpoint(uint32_t id, uint64_t address, Time limit, uint64_t count) {
+  Cpu& cpu = machine(id).cpu();
+  cpu.set_breakpoint(address, true);
+  leader_ = id;
+  const auto done = [&] {
+    leader_.reset();
+    cpu.set_breakpoint(address, false);
+  };
+  try {
+    limit = advance(limit, count);
+  } catch (...) {
+    done();
+    throw;
+  }
+  done();
+  return limit;
 }
 
 Time World::run_led_by(uint32_t id, Time limit) {
@@ -411,6 +442,7 @@ void World::route_outputs(Machine& sender) {
 void World::run_ahead(Time at, Time& limit) {
   now_ = at;
   const auto run = [&](uint32_t id, Time horizon) {
+    if (id == stop_.machine) stop_ = {};
     touched_.add(id);
     machines_[id]->run(horizon);
     settle();
@@ -621,12 +653,11 @@ HostEvent::Action World::remembered(HostEvent::Action action) {
 }
 
 void World::state(target::StateIo& io) {
-  io(now_, steps_, ahead_to_);
+  io(now_, steps_, ahead_to_, stop_);
   trace_.state(io);
   for (Wire& wire : wires_) {
     io(wire.medium_busy_until);
-    uint64_t senders = wire.sender_busy_until.size();
-    io(senders);
+    const size_t senders = io.count(wire.sender_busy_until.size());
     if (io.restoring()) wire.sender_busy_until.resize(senders);
     for (auto& [sender, until] : wire.sender_busy_until) io(sender.machine, sender.device, until);
     if (wire.radio) io(wire.radio->sent);
@@ -645,9 +676,9 @@ void World::state(target::StateIo& io) {
   } else {
     events = events_.waiting();
   }
-  uint64_t count = events.size();
+  const size_t count = io.count(events.size());
   uint64_t next_sequence = events_.next_sequence();
-  io(count, next_sequence);
+  io(next_sequence);
   if (io.restoring()) events.resize(count);
   for (HostEvent& event : events) {
     uint8_t kind = static_cast<uint8_t>(event.what.index());
@@ -675,9 +706,14 @@ void World::state(target::StateIo& io) {
     }
   }
   if (!io.restoring()) return;
-  std::erase_if(events, [](const HostEvent& event) {
+  std::erase_if(events, [this](const HostEvent& event) {
     const auto* action = std::get_if<HostEvent::Action>(&event.what);
-    return action != nullptr && !action->run;
+    if (action == nullptr || action->run) return false;
+    const bool may_be_missing = action->number >= kFirstBreak || skipped_.contains(action->number);
+    if (!may_be_missing) {
+      throw std::runtime_error(std::format("the saved state waits for an input at {} ns that this run wasn't given", event.at));
+    }
+    return true;
   });
   events_.restore(std::move(events), next_sequence);
 }

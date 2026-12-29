@@ -34,6 +34,7 @@ struct SessionStatus {
   std::string error = {};  // why the simulation stopped, if it failed
   bool at_symbol = false;  // stopped where run_to() asked, and still there
   uint64_t symbol_hits = 0;  // how often the last run_to() came to its symbol
+  uint64_t inputs = 0;  // that it was ever given: never less than before
 };
 
 // What a session's world looks like at one instant.
@@ -119,7 +120,7 @@ class Session {
   // One that drives an engine made elsewhere (ForkServer::engine()): its thread
   // makes it.
   using EngineMaker = std::function<std::unique_ptr<SessionEngine>()>;
-  Session(std::shared_ptr<const SessionSetup> setup, EngineMaker make_engine);
+  Session(std::shared_ptr<const SessionSetup> setup, EngineMaker make_engine = {});
   ~Session();  // close()s
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
@@ -162,6 +163,14 @@ class Session {
   // The CPU's registers, by GDB's names for them.  Only of a machine that runs a
   // target binary, and is on.  To change one, input() a WriteCpuRegister.
   std::vector<CpuRegister> read_registers(uint32_t machine);
+  // What the function that the machine is about to start was called with; nullopt:
+  // none is.  Then input() a ReturnFromCall to have it left out.
+  std::optional<target::TargetCpu::Call> read_call(uint32_t machine);
+  // Where the time of the machines that run target binaries goes from here on, in
+  // these files once stop_profile() is called (ProfileSpec).  Until then, the
+  // session can't go back.
+  void start_profile(ProfileSpec profile);
+  void stop_profile();
   // Rebuild and replay to `time`.  Recorded inputs after `time` are dropped.
   // Replay queues each input at the point of the run (World::position()) it
   // was submitted at, so it lands in the same place among the world's own
@@ -171,6 +180,10 @@ class Session {
   // result.  Sessions with host bridges can't seek: host traffic is not
   // recorded.
   SessionStatus seek(Time time);
+  // This point of the run in a file, for SessionSetup::state in another process
+  // (saved_state.hpp).  Throws if something in the world can't be saved, as
+  // above.
+  void save_state(const std::filesystem::path& file);
   // Remember this exact point of the run (its time and step), to go back to as
   // often as wanted, with what was submitted since undone.  As seek() otherwise.
   // A clone has none of its original's points.

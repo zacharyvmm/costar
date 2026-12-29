@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "costar/target/peripheral.hpp"
@@ -44,6 +45,24 @@ class Bus {
   // Show `size` bytes of memory from `target` at `base` too, replacing what
   // was mapped there.  May be called while running.
   void map_alias(uint32_t base, uint32_t target, uint32_t size);
+
+  // Asked where nothing else is.  False: nothing is there either.  nullptr: nobody.
+  class Elsewhere {
+   public:
+    virtual bool read(uint32_t address, unsigned width, uint32_t& value) = 0;
+    virtual bool write(uint32_t address, unsigned width, uint32_t value) = 0;
+    virtual std::optional<uint32_t> peek(uint32_t address, unsigned width) const = 0;
+
+   protected:
+    ~Elsewhere() = default;
+  };
+  void set_elsewhere(Elsewhere* elsewhere) { elsewhere_ = elsewhere; }
+  Elsewhere* elsewhere() const { return elsewhere_; }
+  // Let `by` answer in the place of `peripheral` from now on: one that passes
+  // the accesses on, to see them.
+  void replace_peripheral(const Peripheral& peripheral, Peripheral& by);
+  // Every peripheral there is, with its base.
+  std::vector<std::pair<uint32_t, Peripheral*>> peripherals() const;
 
   // ── Access ──────────────────────────────────────────────────────────
   // Host address of [address, address + size) if it lies in one page of
@@ -104,6 +123,7 @@ class Bus {
   }
   Page& page_to_change(uint32_t address);
   const Range* range(uint32_t address) const;
+  bool is_elsewhere(uint32_t address, unsigned width) const;
   bool copy_in(uint32_t address, std::span<const uint8_t> from, uint8_t* Page::* side);
   void changed(uint32_t address, uint32_t size) {
     if (changed_) changed_(address, size);
@@ -116,6 +136,7 @@ class Bus {
   std::vector<Range> ranges_;  // by base
   std::vector<Alias> aliases_;
   mutable size_t last_range_ = 0;
+  Elsewhere* elsewhere_ = nullptr;
   std::function<void(uint32_t, uint32_t)> changed_;
 };
 

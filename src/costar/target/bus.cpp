@@ -87,6 +87,18 @@ Bus::Memory* Bus::memory(std::string_view name) const {
 
 // ── Access ────────────────────────────────────────────────────────────
 
+void Bus::replace_peripheral(const Peripheral& peripheral, Peripheral& by) {
+  for (Range& range : ranges_) {
+    if (range.peripheral == &peripheral) range.peripheral = &by;
+  }
+}
+
+std::vector<std::pair<uint32_t, Peripheral*>> Bus::peripherals() const {
+  std::vector<std::pair<uint32_t, Peripheral*>> all;
+  for (const Range& range : ranges_) all.emplace_back(range.base, range.peripheral);
+  return all;
+}
+
 const Bus::Range* Bus::range(uint32_t address) const {
   if (ranges_.empty()) return nullptr;
   if (const Range& last = ranges_[last_range_]; address - last.base < last.size) return &last;
@@ -96,6 +108,13 @@ const Bus::Range* Bus::range(uint32_t address) const {
   if (address - found.base >= found.size) return nullptr;
   last_range_ = static_cast<size_t>(&found - ranges_.data());
   return &found;
+}
+
+// Memory answers for itself also what it can't do, such as a write to flash.
+bool Bus::is_elsewhere(uint32_t address, unsigned width) const {
+  if (elsewhere_ == nullptr) return false;
+  const auto known = [&](uint32_t at) { return direct_read(at, 1) != nullptr || range(at) != nullptr; };
+  return !known(address) && !known(address + width - 1);
 }
 
 bool Bus::read(uint32_t address, unsigned width, uint32_t& value) {
@@ -109,7 +128,7 @@ bool Bus::read(uint32_t address, unsigned width, uint32_t& value) {
     return true;
   }
   uint8_t bytes[4];  // unaligned, across two pages
-  if (!read_block(address, {bytes, width})) return false;
+  if (!read_block(address, {bytes, width})) return is_elsewhere(address, width) && elsewhere_->read(address, width, value);
   value = get(bytes, width);
   return true;
 }
@@ -127,7 +146,7 @@ bool Bus::write(uint32_t address, unsigned width, uint32_t value) {
   }
   uint8_t bytes[4];
   put(bytes, value, width);
-  return write_block(address, {bytes, width});
+  return write_block(address, {bytes, width}) || (is_elsewhere(address, width) && elsewhere_->write(address, width, value));
 }
 
 bool Bus::read_block(uint32_t address, std::span<uint8_t> to) const {
@@ -163,6 +182,7 @@ std::optional<uint32_t> Bus::peek(uint32_t address, unsigned width) const {
   uint8_t bytes[4];
   if (read_block(address, {bytes, width})) return get(bytes, width);
   const Range* io = range(address);
+  if (is_elsewhere(address, width)) return elsewhere_->peek(address, width);
   if (io == nullptr || address % width != 0) return std::nullopt;
   return io->peripheral->peek(address - io->base, width);
 }

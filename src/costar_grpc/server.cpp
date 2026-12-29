@@ -18,6 +18,7 @@
 #include "costar/forked_engine.hpp"
 #include "costar/os.hpp"
 #include "costar/pcap.hpp"
+#include "costar/saved_state.hpp"
 #include "costar/session.hpp"
 #include "costar/session_engine.hpp"
 
@@ -41,6 +42,7 @@ void to_proto(uint64_t id, const Session& session, const SessionStatus& status, 
   out->set_realtime(status.realtime);
   out->set_at_symbol(status.at_symbol);
   out->set_symbol_hits(status.symbol_hits);
+  out->set_inputs(status.inputs);
 }
 
 void to_proto(const Snapshot& snapshot, v1::Snapshot* out) {
@@ -117,6 +119,26 @@ void to_proto(const FoundVariable& found, v1::Variable* out) {
 
 Frame bytes(const std::string& data) { return Frame(data.begin(), data.end()); }
 
+target::Hook from_proto(const v1::Hook& hook) {
+  using On = target::Hook::On;
+  static_assert(static_cast<int>(On::Interrupt) == static_cast<int>(v1::Hook::INTERRUPT));
+  static_assert(static_cast<int>(On::Access) == static_cast<int>(v1::Hook::ACCESS));
+  if (!v1::Hook::On_IsValid(hook.on())) throw std::invalid_argument("unknown kind of hook");
+  target::Hook out{.on = static_cast<On>(hook.on()), .what = {hook.what().begin(), hook.what().end()}, .name = hook.name()};
+  out.after = hook.skip();
+  out.times = hook.times();
+  for (const v1::Hook::Named& a : hook.arguments()) out.arguments.push_back({a.name(), a.value()});
+  if (hook.has_returned()) out.returned = hook.returned();
+  out.reads = !hook.no_reads();
+  out.writes = !hook.no_writes();
+  out.size = hook.bytes();
+  out.log = !hook.silent();
+  out.log_return = hook.log_return();
+  if (hook.has_result()) out.result = hook.result();
+  for (const v1::Hook::Named& r : hook.registers()) out.set.push_back({r.name(), r.value()});
+  return out;
+}
+
 Input from_proto(const v1::InputRequest& request, const Scenario& scenario) {
   const std::string& target = request.target();
   if (request.action_case() == v1::InputRequest::kPower) {
@@ -149,6 +171,25 @@ Input from_proto(const v1::InputRequest& request, const Scenario& scenario) {
     for (unsigned i = 0; i < 8; ++i) input.data.push_back(static_cast<uint8_t>(request.write_register().value() >> 8 * i));
     return input;
   }
+  const auto of_firmware = [&](Input::Kind kind) {
+    if (target.find('.') != std::string::npos) throw std::invalid_argument("a hook's target is a machine");
+    return Input{.kind = kind, .at = request.at_ns(), .target = {scenario.machine_id(target), ""}};
+  };
+  if (request.action_case() == v1::InputRequest::kAddHook) {
+    Input input = of_firmware(Input::Kind::AddHook);
+    input.hook = std::make_shared<const target::Hook>(from_proto(request.add_hook()));
+    return input;
+  }
+  if (request.action_case() == v1::InputRequest::kRemoveHook) {
+    Input input = of_firmware(Input::Kind::RemoveHook);
+    input.symbol = request.remove_hook();
+    return input;
+  }
+  if (request.action_case() == v1::InputRequest::kReturnFromCall) {
+    Input input = of_firmware(Input::Kind::ReturnFromCall);
+    input.result = request.return_from_call();
+    return input;
+  }
   const size_t dot = target.find('.');
   if (dot == std::string::npos) throw std::invalid_argument("target should be machine.device");
   Input input{.kind = Input::Kind::Deliver,
@@ -172,7 +213,10 @@ Input from_proto(const v1::InputRequest& request, const Scenario& scenario) {
       break;
     case v1::InputRequest::kPower:
     case v1::InputRequest::kWriteVariable:
-    case v1::InputRequest::kWriteRegister: break;  // handled above
+    case v1::InputRequest::kWriteRegister:
+    case v1::InputRequest::kAddHook:
+    case v1::InputRequest::kRemoveHook:
+    case v1::InputRequest::kReturnFromCall: break;  // handled above
     case v1::InputRequest::ACTION_NOT_SET: throw std::invalid_argument("an input needs an action");
   }
   return input;
@@ -201,6 +245,12 @@ class Service final : public v1::Costar::Service {
       std::vector<std::filesystem::path> image_dirs(request->image_dirs().begin(), request->image_dirs().end());
       const std::string path = request->scenario_path().empty() ? "scenario.toml" : request->scenario_path();
       Scenario scenario = parse_scenario(request->scenario_toml(), path, image_dirs, {}, boards_);
+      if (!request->state_path().empty()) {
+        auto state = std::make_shared<const SavedState>(read_state(request->state_path()));
+        add(std::make_shared<Session>(std::make_shared<const SessionSetup>(SessionSetup{std::move(scenario), plants_, true, std::move(state)})),
+            reply);
+        return;
+      }
       // A debugger that is attached to this process looks for the world here.
       if (processes_ != nullptr && ForkServer::suits(scenario) && !os::debugger_attached()) {
         auto setup = std::make_shared<const SessionSetup>(SessionSetup{std::move(scenario), plants_});
@@ -308,6 +358,33 @@ class Service final : public v1::Costar::Service {
       const Frame data = session->read_variable(machine, found.name, found.offset, found.size);
       reply->set_data(std::string(data.begin(), data.end()));
     });
+  }
+
+  grpc::Status ReadCall(ServerContext*, const v1::MachineRef* request, v1::Call* reply) override {
+    return with_session(request->session(), [&](Session& s) {
+      const auto call = s.read_call(s.scenario().machine_id(request->machine()));
+      if (!call) return;
+      reply->set_function(call->function);
+      for (const auto& [name, value] : call->arguments) {
+        v1::Hook::Named* argument = reply->add_arguments();
+        argument->set_name(name);
+        argument->set_value(value);
+      }
+    });
+  }
+
+  grpc::Status SaveState(ServerContext*, const v1::FileRequest* request, v1::Empty*) override {
+    return with_session(request->session(), [&](Session& s) { s.save_state(request->path()); });
+  }
+
+  grpc::Status StartProfile(ServerContext*, const v1::ProfileRequest* request, v1::Empty*) override {
+    return with_session(request->session(), [&](Session& s) {
+      s.start_profile({.files = {request->paths().begin(), request->paths().end()}, .shortest = request->shortest_ns()});
+    });
+  }
+
+  grpc::Status StopProfile(ServerContext*, const v1::SessionRef* request, v1::Empty*) override {
+    return with_session(request->session(), [](Session& s) { s.stop_profile(); });
   }
 
   grpc::Status ReadRegisters(ServerContext*, const v1::MachineRef* request, v1::RegisterValues* reply) override {
@@ -476,6 +553,13 @@ class Service final : public v1::Costar::Service {
     } catch (const std::exception& error) {
       return {StatusCode::FAILED_PRECONDITION, error.what()};
     }
+  }
+
+  template <class F>
+  grpc::Status with_session(uint64_t id, F f) {
+    const std::shared_ptr<Session> session = find(id);
+    if (!session) return not_found(id);
+    return guarded([&] { f(*session); });
   }
 
   template <class F>

@@ -94,6 +94,9 @@ class Peripheral {
     return std::nullopt;
   }
 
+  // What its manual calls the register at `offset`; "": nothing is there, or it can't tell.
+  virtual std::string register_name(uint32_t offset) const { return (void)offset, std::string(); }
+
   // Chip reset: registers take their reset values.  Called once after the
   // whole board is built, too, so find() works here.
   virtual void reset() = 0;

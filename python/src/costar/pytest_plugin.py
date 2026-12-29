@@ -93,11 +93,12 @@ def costar_images(pytestconfig):
 @pytest.fixture
 def costar_session(request, costar_server, costar_images):
     """Make sessions: costar_session(scenario_file, images=()) or
-    costar_session(text=..., images=()).  They are destroyed after the test."""
+    costar_session(text=..., images=()), with state= to start from a file with a
+    session's state.  They are destroyed after the test."""
     sessions = request.node.stash.setdefault(_SESSIONS, [])
 
-    def create(scenario=None, *, text=None, images=()):
-        session = costar_server.create_session(scenario, text=text, images=[*images, *costar_images])
+    def create(scenario=None, *, text=None, images=(), state=None):
+        session = costar_server.create_session(scenario, text=text, images=[*images, *costar_images], state=state)
         sessions.append(session)
         return session
 

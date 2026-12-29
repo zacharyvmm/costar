@@ -32,7 +32,7 @@ def tooling(costar_session):
     """A session with tests/target/firmware/tooling on a HiFive1, "mcu": a target
     binary with debug information.  ``extra`` is more of the scenario."""
 
-    def create(extra="", machine=""):
+    def create(extra="", machine="", **options):
         text = f'''
 name = "tooling"
 [[machine]]
@@ -42,6 +42,7 @@ image = "tooling.elf"
 {machine}
 {extra}
 '''
-        return costar_session(text=text, images=[REPOSITORY / "tests/target/tooling", Path(__file__).parent / "boards"])
+        return costar_session(text=text, images=[REPOSITORY / "tests/target/tooling", Path(__file__).parent / "boards"],
+                              **options)
 
     return create

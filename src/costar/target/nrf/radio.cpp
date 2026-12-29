@@ -726,15 +726,16 @@ class Radio final : public Model, public PacketReceiver {
 
   void on_state(StateIo& io) override {
     io(state_, changes_at_, pointer_, listens_since_, last_end_, marks_, layout_.bytes, layout_.complete, layout_.too_long);
-    uint64_t counts[] = {layout_.body_bits, layout_.header_bits, stored_, bit_counter_, passing_.size(), packet_ ? 1u : 0u};
+    uint64_t counts[] = {layout_.body_bits, layout_.header_bits, stored_, bit_counter_, packet_ ? 1u : 0u};
     io(counts);
+    const size_t passing = io.count(passing_.size());
     if (io.restoring()) {
       layout_.body_bits = counts[0];
       layout_.header_bits = counts[1];
       stored_ = counts[2];
       bit_counter_ = counts[3];
-      passing_.resize(counts[4]);
-      packet_ = counts[5] != 0 ? std::optional(Transmission{}) : std::nullopt;
+      passing_.resize(passing);
+      packet_ = counts[4] != 0 ? std::optional(Transmission{}) : std::nullopt;
     }
     for (Transmission& t : passing_) transmission_state(io, t);
     if (packet_) transmission_state(io, *packet_);

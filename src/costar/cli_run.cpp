@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 
@@ -56,7 +57,7 @@ Trace::Sink sink_with_breaks(World& world, const RunSettings& settings) {
 // at its instant, which run in the order they were scheduled, and so comes
 // before the CPUs, which come after events in a step.
 void schedule_break(World& world, Time at, const std::function<void()>& before_break) {
-  world.at(at, [&before_break, at] {
+  world.break_at(at, [&before_break, at] {
     if (before_break) before_break();
     debug_break("at " + std::to_string(at) + " ns");
   });
@@ -129,6 +130,29 @@ Run results_of(World& world) {
   return run;
 }
 
+void add_log(World& world, const LogOption& log) {
+  std::map<uint32_t, target::Hook> hooks;
+  for (const LogOption::Pattern& pattern : log.patterns) {
+    target::Hook alone = log.kind;
+    alone.what = {pattern.text};
+    std::string why;
+    bool matches = false;
+    for (const uint32_t machine : log.machines) {
+      if (pattern.machine && machine != *pattern.machine) continue;
+      try {
+        world.machine(machine).target_cpu().check_hook(alone);
+      } catch (const std::invalid_argument& problem) {
+        why = problem.what();
+        continue;
+      }
+      hooks.try_emplace(machine, log.kind).first->second.what.push_back(pattern.text);
+      matches = true;
+    }
+    if (!matches) throw std::runtime_error(std::string(log.option) + ": " + why);
+  }
+  for (const auto& [machine, hook] : hooks) world.machine(machine).target_cpu().add_first_hook(hook);
+}
+
 }  // namespace
 
 Run run_scenario(const Scenario& scenario, const PlantFactories& plants, const RunSettings& settings) {
@@ -140,8 +164,14 @@ Run run_scenario(const Scenario& scenario, const PlantFactories& plants, const R
   World world;
   const DebugEntry listed(&world);
   world.on_record(sink_with_breaks(world, settings));
-  if (settings.break_at) schedule_break(world, *settings.break_at, settings.before_break);
+  const bool from_state = settings.from_state != nullptr;
+  if (settings.break_at && !from_state) schedule_break(world, *settings.break_at, settings.before_break);
   build_world(scenario, world, plants);
+  if (from_state) {
+    go_to_state(world, scenario, *settings.from_state);
+    if (settings.break_at) schedule_break(world, std::max(*settings.break_at, world.now()), settings.before_break);
+  }
+  for (const LogOption& log : settings.logs) add_log(world, log);
   if (settings.host_sink) world.record_host(settings.host_sink);
   FirmwareObservers observers(scenario, world, settings.observe);
   announce_bridges(scenario, world);
@@ -158,6 +188,7 @@ Run run_scenario(const Scenario& scenario, const PlantFactories& plants, const R
   Run run = results_of(world);
   run.killed = !whole;
   run.coverage = observers.finish();
+  if (settings.at_end) settings.at_end(world, run);
   return run;
 }
 

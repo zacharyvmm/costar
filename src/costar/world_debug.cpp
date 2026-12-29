@@ -39,8 +39,8 @@ WorldDebugTarget::~WorldDebugTarget() { cpu_.watch(nullptr); }
 void WorldDebugTarget::started(System& system) {
   attach(system);
   last_.reset();
-  for (const uint32_t address : breakpoints_) system.core().set_breakpoint(address, true);
-  for (const auto& [address, size, kind] : watchpoints_) system.core().set_watchpoint(address, size, kind, true);
+  for (const uint32_t address : breakpoints_) system.set_breakpoint(address, true);
+  for (const auto& [address, size, kind] : watchpoints_) system.set_watchpoint(address, size, kind, true);
 }
 
 void WorldDebugTarget::ended(std::unique_ptr<System> system) {
@@ -51,11 +51,11 @@ void WorldDebugTarget::ended(std::unique_ptr<System> system) {
 void WorldDebugTarget::set_breakpoint(uint32_t address, bool on) {
   if (on) breakpoints_.insert(address);
   if (!on) breakpoints_.erase(address);
-  system().core().set_breakpoint(address, on);
+  system().set_breakpoint(address, on);
 }
 
 bool WorldDebugTarget::set_watchpoint(uint32_t address, uint32_t size, target::Core::Watch kind, bool on) {
-  if (!system().core().set_watchpoint(address, size, kind, on)) return false;
+  if (!system().set_watchpoint(address, size, kind, on)) return false;
   if (on) watchpoints_.insert({address, size, kind});
   if (!on) watchpoints_.erase({address, size, kind});
   return true;

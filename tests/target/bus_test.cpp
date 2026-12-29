@@ -74,6 +74,37 @@ TEST_CASE("the bus finds peripherals and peeks without side effects") {
   CHECK_FALSE(bus.read(0x4000'0800, 4, value));
 }
 
+TEST_CASE("what no model has is where neither memory nor peripherals are") {
+  struct Everywhere final : Bus::Elsewhere {
+    bool read(uint32_t address, unsigned, uint32_t& value) override { return asked.push_back(address), value = 5, true; }
+    bool write(uint32_t address, unsigned, uint32_t) override { return asked.push_back(address), true; }
+    std::optional<uint32_t> peek(uint32_t, unsigned) const override { return 5; }
+    std::vector<uint32_t> asked;
+  };
+  constexpr uint32_t kFlashAt = 0x2000'0000, kFlashSize = 0x800;
+  Bus bus;
+  bus.add_memory("flash", kFlashAt, kFlashSize, false, 0xFF);
+  Everywhere everywhere;
+  bus.set_elsewhere(&everywhere);
+  uint32_t value = 0;
+  REQUIRE(bus.read(kFlashAt, 4, value));
+  const uint32_t before = value;
+  for (const unsigned width : {1u, 2u, 4u}) CHECK_FALSE(bus.write(kFlashAt, width, ~before));
+  CHECK_FALSE(bus.write(kFlashAt + 2, 4, ~before));  // not aligned
+  REQUIRE(bus.read(kFlashAt, 4, value));
+  CHECK(value == before);
+  // Half in memory, and half nowhere.
+  const uint32_t end = kFlashAt + kFlashSize;
+  CHECK_FALSE(bus.read(end - 2, 4, value));
+  CHECK_FALSE(bus.write(end - 2, 4, 1));
+  CHECK_FALSE(bus.peek(end - 2, 4).has_value());
+  CHECK_FALSE(bus.read(kFlashAt - 2, 4, value));
+  CHECK(everywhere.asked.empty());
+  CHECK(bus.read(end, 4, value));
+  CHECK(bus.write(end, 4, 1));
+  CHECK(everywhere.asked == std::vector<uint32_t>{end, end});
+}
+
 TEST_CASE("the bus rejects overlapping ranges") {
   Bus bus;
   Latch a(no_chip(), "a"), b(no_chip(), "b");

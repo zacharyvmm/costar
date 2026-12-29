@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- For hooks.toml: some of an STM32's EXTI, as an SVD file has it. -->
+<device>
+  <name>TEST</name>
+  <peripherals>
+    <peripheral>
+      <name>EXTI</name>
+      <baseAddress>0x40013C00</baseAddress>
+      <registers>
+        <register>
+          <name>IMR</name>
+          <addressOffset>0x0</addressOffset>
+          <size>32</size>
+          <resetValue>0</resetValue>
+          <fields>
+            <field><name>MR13</name><bitOffset>13</bitOffset><bitWidth>1</bitWidth></field>
+          </fields>
+        </register>
+        <register>
+          <name>PR</name>
+          <addressOffset>0x14</addressOffset>
+          <size>32</size>
+          <fields>
+            <field><name>PR13</name><bitOffset>13</bitOffset><bitWidth>1</bitWidth></field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>

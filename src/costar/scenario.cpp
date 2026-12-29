@@ -83,13 +83,14 @@ class Parser {
     }
     extend(root, 0);
     for (const Override& o : overrides) set(root, o);
+    scenario_.overrides = overrides;
     return parse(root);
   }
 
  private:
   Scenario parse(const toml::table& root) {
     const std::string top = "the scenario";
-    allow_keys(root, top, {"name", "duration_ms", "duration_us", "duration_ns", "machine", "wire", "radio", "model", "input",
+    allow_keys(root, top, {"name", "duration_ms", "duration_us", "duration_ns", "machine", "wire", "radio", "model", "input", "hook", "profile",
                            "plant", "bridge", "expect", "stall_limit", "stack_check", "sweep", "max_runs", "quantum_ms",
                            "quantum_us", "quantum_ns"});
     scenario_.name = optional_string(root, "name", top).value_or(source_.stem().string());
@@ -113,10 +114,11 @@ class Parser {
     });
     for_each_table(root, "plant", [&](const toml::table& t) { scenario_.plants.push_back(plant(t)); });
     for_each_table(root, "bridge", [&](const toml::table& t) { scenario_.bridges.push_back(bridge(t)); });
+    if (const toml::node* profile = root.get("profile")) scenario_.profile = profile_spec(*profile);
     if (const toml::node* expect = root.get("expect")) {
       if (!expect->is_table()) fail("[expect] must be a table");
       const toml::table& t = *expect->as_table();
-      allow_keys(t, "[expect]", {"trace", "trace_machines", "trace_labels", "trace_exclude_labels", "event", "no"});
+      allow_keys(t, "[expect]", {"trace", "trace_machines", "trace_labels", "trace_exclude_labels", "event", "no", "call"});
       if (const auto trace = optional_string(t, "trace", "[expect]")) scenario_.expected_trace = dir_ / *trace;
       golden_filter(t);
       for (const bool present : {true, false}) {
@@ -125,7 +127,14 @@ class Parser {
           scenario_.expectations.push_back(expectation(e, present, ++index));
         });
       }
+      size_t calls = 0;
+      for_each_table(t, "call", [&](const toml::table& e) {
+        scenario_.expectations.push_back(expected_call(e, "expect.call " + std::to_string(++calls)));
+      });
     }
+    // After the expected calls: hooks act in the order they were added, and one that answers a call is the last to see it.
+    size_t hooks = 0;
+    for_each_table(root, "hook", [&](const toml::table& t) { hook(t, "hook " + std::to_string(++hooks)); });
     // max_runs first: a range stops there.
     if (const auto max_runs = optional_integer(root, "max_runs", top, 1, std::numeric_limits<int64_t>::max())) {
       scenario_.max_runs = static_cast<uint64_t>(*max_runs);
@@ -386,9 +395,18 @@ class Parser {
       if (other.name == spec.name) fail("two machines are named '" + spec.name + "'");
     }
     if (t.contains("qemu")) return qemu_machine(t, std::move(spec), what);
-    allow_keys(t, what, {"name", "image", "board", "devices", "stack_check", "cpu", "translate"});
-    if (const auto image = optional_string(t, "image", what)) spec.image = find_image(*image, what);
-    if (spec.image && target::is_target_elf(*spec.image)) return target_machine(t, std::move(spec), what);
+    allow_keys(t, what, {"name", "image", "images", "symbols", "board", "devices", "stack_check", "cpu", "translate",
+                         "svd", "unmodelled", "log_calls", "log_returns", "log_accesses"});
+    std::vector<target::ImageFile> images = image_files(t, what);
+    if (!images.empty()) spec.image = images.front().file;
+    const bool target_binary = std::ranges::any_of(images, [](const target::ImageFile& image) {
+      return image.format || image.address || target::image_format(image.file);
+    });
+    if (target_binary) return target_machine(t, std::move(spec), std::move(images), what);
+    if (images.size() > 1) fail(what + ": images are files for a microcontroller's memories, and none of these is one");
+    for (const char* key : {"symbols", "svd", "unmodelled", "log_calls", "log_returns", "log_accesses"}) {
+      if (t.contains(key)) fail(what + ": " + key + " is for target binaries (an ELF for Arm or RISC-V)");
+    }
     if (t.contains("board")) {
       fail(what + ": a board goes with a target binary (an ELF for Arm or RISC-V)" +
            (spec.image ? ", which " + spec.image->string() + " is not" : ""));
@@ -511,10 +529,71 @@ class Parser {
     machine.qemu->attachments.push_back(std::move(attachment));
   }
 
+  // image = "app.elf", or images = ["boot.hex", { file = "app.bin", address = 0xc000 }]
+  std::vector<target::ImageFile> image_files(const toml::table& t, const std::string& what) const {
+    if (t.contains("image") && t.contains("images")) fail(what + ": give either image or images");
+    std::vector<target::ImageFile> images;
+    if (const toml::node* image = t.get("image")) images.push_back(image_file(*image, what + ": image"));
+    if (const toml::node* list = t.get("images")) {
+      if (!list->is_array() || list->as_array()->empty()) fail(what + ": images must be an array of files");
+      for (const toml::node& image : *list->as_array()) {
+        images.push_back(image_file(image, std::format("{}: images, file {}", what, images.size() + 1)));
+      }
+    }
+    return images;
+  }
+
+  target::ImageFile image_file(const toml::node& node, const std::string& what) const {
+    if (const auto file = node.value_exact<std::string>()) return {.file = find_image(*file, what)};
+    if (!node.is_table()) fail(what + " must be a string (a file's name) or a table with its file");
+    const toml::table& t = *node.as_table();
+    allow_keys(t, what, {"file", "address", "format", "family", "name"});
+    target::ImageFile image{.file = find_image(required_string(t, "file", what), what)};
+    if (const auto address = optional_integer(t, "address", what, 0, UINT32_MAX)) {
+      image.address = static_cast<uint32_t>(*address);
+    }
+    if (const auto family = optional_integer(t, "family", what, 0, UINT32_MAX)) image.family = static_cast<uint32_t>(*family);
+    if (const auto format = optional_string(t, "format", what)) {
+      image.format = target::parse_image_format(*format);
+      if (!image.format) fail(what + ": format must be elf, hex, srec, uf2, uimage or binary");
+    }
+    image.module = module_name(t, what);
+    return image;
+  }
+
+  // symbols = ["app.elf", { file = "boot/zephyr.elf", name = "boot" }]
+  std::vector<target::SymbolFile> symbol_files(const toml::table& t, const std::string& machine) const {
+    std::vector<target::SymbolFile> files;
+    const toml::node* list = t.get("symbols");
+    if (list == nullptr) return files;
+    if (!list->is_array()) fail(machine + ": symbols must be an array of ELF files");
+    for (const toml::node& node : *list->as_array()) {
+      const std::string what = std::format("{}: symbols, file {}", machine, files.size() + 1);
+      if (const auto file = node.value_exact<std::string>()) {
+        files.push_back({.file = find_image(*file, what)});
+        continue;
+      }
+      if (!node.is_table()) fail(what + " must be a string (a file's name) or a table with its file");
+      const toml::table& s = *node.as_table();
+      allow_keys(s, what, {"file", "name", "check"});
+      files.push_back({.file = find_image(required_string(s, "file", what), what),
+                       .module = module_name(s, what),
+                       .check = optional_bool(s, "check", what, true)});
+    }
+    return files;
+  }
+
+  std::string module_name(const toml::table& t, const std::string& what) const {
+    const std::string name = optional_string(t, "name", what).value_or("");
+    if (name.find(':') != std::string::npos) fail(what + ": a name can't have a colon, which ends it in \"name:function\"");
+    return name;
+  }
+
   // A machine whose image is a target binary: its devices are its board's, and
   // `devices` can give them other names:
   //   devices = [{ name = "console", board_device = "usart2" }]
-  MachineSpec target_machine(const toml::table& t, MachineSpec spec, const std::string& what) const {
+  MachineSpec target_machine(const toml::table& t, MachineSpec spec, std::vector<target::ImageFile> images,
+                             const std::string& what) const {
     for (const char* key : {"stack_check", "cpu"}) {
       if (t.contains(key)) fail(what + ": " + key + " is for images built for the host, and this is a target binary");
     }
@@ -526,7 +605,24 @@ class Parser {
     const std::string translate = optional_string(t, "translate", what).value_or("auto");
     const auto mode = target::translate::parse_mode(translate);
     if (!mode) fail(what + ": translate is \"off\", \"auto\" or \"wait\", not \"" + translate + "\"");
-    target::TargetSpec target{.board = load_board(*board, what), .types = boards_.types, .translate = *mode};
+    target::TargetSpec target{.board = load_board(*board, what), .types = boards_.types, .translate = *mode,
+                              .images = std::move(images), .symbols = symbol_files(t, what)};
+    if (const auto svd = optional_string(t, "svd", what)) {
+      try {
+        target.board.svd = target::shared_svd(find_image(*svd, what + ": svd"));
+      } catch (const std::exception& error) {
+        fail(what + ": " + error.what());
+      }
+    }
+    if (const auto unmodelled = optional_string(t, "unmodelled", what)) {
+      const auto mode = target::parse_unmodelled(*unmodelled);
+      if (!mode) fail(what + ": unmodelled is \"stop\", \"warn\" or \"svd\", not \"" + *unmodelled + "\"");
+      target.board.unmodelled = *mode;
+    }
+    add_logs(t, target, what);
+    if (target.board.unmodelled == target::Unmodelled::Svd && target.board.svd == nullptr) {
+      fail(what + ": unmodelled = \"svd\" needs svd = \"<the chip's SVD file>\"");
+    }
     for_each_device(t, what, [&](const toml::table& device) {
       const std::string name = required_string(device, "name", what + ": a device");
       const std::string named = what + ", device '" + name + "'";
@@ -1139,6 +1235,146 @@ class Parser {
     return e;
   }
 
+  ProfileSpec profile_spec(const toml::node& node) const {
+    const std::string what = "[profile]";
+    if (!node.is_table()) fail(what + " must be a table");
+    const toml::table& t = *node.as_table();
+    allow_keys(t, what, {"file", "from_ms", "from_us", "from_ns", "until_ms", "until_us", "until_ns", "shortest_ms", "shortest_us",
+                         "shortest_ns"});
+    ProfileSpec spec{.files = {}};
+    for (const std::string& file : names(t, "file", what)) spec.files.push_back(dir_ / file);
+    if (spec.files.empty()) fail(what + " needs a file, or a list of them");
+    spec.from = time(t, "from", what).value_or(spec.from);
+    spec.until = time(t, "until", what).value_or(spec.until);
+    spec.shortest = time(t, "shortest", what).value_or(spec.shortest);
+    return spec;
+  }
+
+  // ── Hooks ─────────────────────────────────────────────────────────
+
+  // The machine that `t` names: it can leave that out if only one runs a target binary.
+  uint32_t target_of(const toml::table& t, const std::string& what) const {
+    std::optional<uint32_t> id;
+    if (const auto name = optional_string(t, "machine", what)) {
+      id = machine_id(*name, what);
+    } else {
+      const auto runs_target = [](const MachineSpec& machine) { return machine.target.has_value(); };
+      if (std::ranges::count_if(scenario_.machines, runs_target) > 1) fail(what + " needs a machine: several run target binaries");
+      const auto found = std::ranges::find_if(scenario_.machines, runs_target);
+      if (found != scenario_.machines.end()) id = static_cast<uint32_t>(found - scenario_.machines.begin());
+    }
+    if (!id || !scenario_.machines[*id].target) fail(what + " is for a machine that runs a target binary (an ELF for Arm or RISC-V)");
+    return *id;
+  }
+
+  // A number, text or a truth value, as target::Calls::is() takes it.
+  std::string value_text(const toml::node& node, const std::string& what) const {
+    if (const auto text = node.value_exact<std::string>()) return *text;
+    if (const auto number = node.value_exact<int64_t>()) return std::to_string(*number);
+    if (const auto number = node.value_exact<double>()) return std::format("{}", *number);
+    if (const auto yes = node.value_exact<bool>()) return *yes ? "true" : "false";
+    fail(what + " must be a number, a string, true or false");
+  }
+
+  std::vector<target::Hook::Named> named_values(const toml::table& t, std::string_view key, const std::string& what) const {
+    std::vector<target::Hook::Named> all;
+    const toml::node* node = t.get(key);
+    if (node == nullptr) return all;
+    if (!node->is_table()) fail(what + ": " + std::string(key) + " must be a table, { name = value }");
+    for (const auto& [name, value] : *node->as_table()) {
+      all.push_back({std::string(name.str()), value_text(value, what + ": " + std::string(key) + "." + std::string(name.str()))});
+    }
+    return all;
+  }
+
+  // A name, or a list of them.
+  std::vector<std::string> names(const toml::table& t, std::string_view key, const std::string& what) const {
+    const toml::node* node = t.get(key);
+    if (node != nullptr && node->is_string()) return {*node->value<std::string>()};
+    return strings(t, key, what);
+  }
+
+  void hook(const toml::table& t, const std::string& what) {
+    using On = target::Hook::On;
+    allow_keys(t, what, {"machine", "name", "call", "at", "watch", "interrupt", "access", "arguments", "skip", "times", "from_ms",
+                         "from_us", "from_ns", "until_ms", "until_us", "until_ns", "accesses", "bytes", "log", "log_return",
+                         "return", "registers"});
+    target::Hook hook{.name = optional_string(t, "name", what).value_or(what)};
+    unsigned places = 0;
+    for (const auto& [key, on] : {std::pair{"call", On::Call}, std::pair{"at", On::Address}, std::pair{"watch", On::Watch},
+                                  std::pair{"interrupt", On::Interrupt}, std::pair{"access", On::Access}}) {
+      if (!t.contains(key)) continue;
+      ++places;
+      hook.on = on;
+      hook.what = names(t, key, what);
+    }
+    if (places != 1 || hook.what.empty()) fail(what + " needs one of call, at, watch, interrupt and access");
+    const auto only_for = [&](std::initializer_list<const char*> keys, std::initializer_list<On> kinds, const char* text) {
+      for (const char* key : keys) {
+        if (t.contains(key) && std::ranges::find(kinds, hook.on) == kinds.end()) fail(what + ": " + key + " goes with " + text);
+      }
+    };
+    only_for({"arguments", "log_return", "return"}, {On::Call}, "call");
+    only_for({"registers"}, {On::Call, On::Address}, "call or at");
+    only_for({"accesses"}, {On::Watch, On::Access}, "watch or access");
+    only_for({"bytes"}, {On::Watch}, "watch");
+
+    hook.arguments = named_values(t, "arguments", what);
+    hook.set = named_values(t, "registers", what);
+    hook.after = static_cast<uint64_t>(optional_integer(t, "skip", what, 0, INT64_MAX).value_or(0));
+    hook.times = static_cast<uint64_t>(optional_integer(t, "times", what, 1, INT64_MAX).value_or(0));
+    hook.from = time(t, "from", what).value_or(0);
+    hook.until = time(t, "until", what).value_or(kNever);
+    if (const auto accesses = optional_string(t, "accesses", what)) {
+      if (*accesses != "read" && *accesses != "write") fail(what + ": accesses is \"read\" or \"write\" (both: leave it out)");
+      hook.reads = *accesses == "read";
+      hook.writes = !hook.reads;
+    }
+    hook.size = static_cast<uint32_t>(optional_integer(t, "bytes", what, 1, 4096).value_or(0));
+    hook.log = optional_bool(t, "log", what, true);
+    hook.log_return = optional_bool(t, "log_return", what);
+    if (const toml::node* result = t.get("return")) {
+      const auto number = result->value_exact<int64_t>();
+      if (!number) fail(what + ": return must be a whole number");
+      hook.result = *number;
+    }
+    scenario_.machines[target_of(t, what)].target->hooks.push_back(std::move(hook));
+  }
+
+  // log_calls, log_returns and log_accesses of a machine.
+  void add_logs(const toml::table& t, target::TargetSpec& target, const std::string& what) const {
+    const std::vector<std::string> calls = names(t, "log_calls", what), returns = names(t, "log_returns", what),
+                                   accesses = names(t, "log_accesses", what);
+    if (!calls.empty()) target.hooks.push_back({.on = target::Hook::On::Call, .what = calls});
+    if (!returns.empty()) target.hooks.push_back({.on = target::Hook::On::Call, .what = returns, .log_return = true});
+    if (!accesses.empty()) target.hooks.push_back({.on = target::Hook::On::Access, .what = accesses});
+  }
+
+  Expectation expected_call(const toml::table& t, const std::string& what) {
+    allow_keys(t, what, {"machine", "function", "arguments", "returns", "times", "after_ms", "after_us", "after_ns", "before_ms",
+                         "before_us", "before_ns"});
+    const uint32_t machine = target_of(t, what);
+    Expectation e{.present = true, .label = "hook", .machine = machine, .name = what};
+    const auto times = optional_integer(t, "times", what, 0, INT64_MAX);
+    if (times == 0) e.present = false;
+    if (times > 0) e.times = static_cast<uint64_t>(*times);
+    e.after = time(t, "after", what).value_or(0);
+    e.before = time(t, "before", what).value_or(kNever);
+    if (e.after > e.before) fail(what + ": after is later than before");
+
+    target::Hook hook{.on = target::Hook::On::Call, .what = {required_string(t, "function", what)}, .name = what};
+    hook.from = e.after;
+    hook.until = e.before;
+    hook.arguments = named_values(t, "arguments", what);
+    if (const toml::node* returns = t.get("returns")) hook.returned = value_text(*returns, what + ": returns");
+    for (const target::Hook::Named& argument : hook.arguments) {
+      e.call += (e.call.empty() ? "" : ", ") + argument.name + "=" + argument.value;
+    }
+    e.call = hook.what.front() + "(" + e.call + ")" + (hook.returned ? " returning " + *hook.returned : "");
+    scenario_.machines[machine].target->hooks.push_back(std::move(hook));
+    return e;
+  }
+
   // ── Overrides and sweeps ──────────────────────────────────────────
 
   // Set `o.value` at `o.key` in the file's tables (see Override).
@@ -1411,6 +1647,9 @@ void apply(Machine& machine, const Input& input) {
       machine.write_register(input.symbol, value);
       break;
     }
+    case Input::Kind::AddHook: machine.target_cpu().add_hook(*input.hook); break;
+    case Input::Kind::RemoveHook: machine.target_cpu().remove_hook(input.symbol); break;
+    case Input::Kind::ReturnFromCall: machine.return_from_call(input.result); break;
     case Input::Kind::Power:
       if (input.power != Input::Power::On) machine.power_off();
       if (input.power != Input::Power::Off) machine.power_on();
@@ -1421,7 +1660,7 @@ void apply(Machine& machine, const Input& input) {
 // "m0 label value=3 at or before 15000000 ns", for messages.
 std::string describe(const Expectation& e, const Scenario& scenario) {
   std::string out = e.machine ? scenario.machines.at(*e.machine).name : "any machine";
-  out += " " + e.label;
+  out += e.call.empty() ? " " + e.label : " to call " + e.call;
   if (e.value) out += " " + std::to_string(*e.value);
   if (e.text) out += " \"" + *e.text + "\"";
   if (e.after != 0) out += " at or after " + std::to_string(e.after) + " ns";
@@ -1483,6 +1722,16 @@ Scenario load_scenario(const fs::path& file, const std::vector<fs::path>& image_
   return parse_scenario(text, file, image_dirs, overrides, boards);
 }
 
+void Input::state(target::StateIo& io) {
+  io(kind, at, target.machine, target.device, data, reg, value, offset, power, symbol, result);
+  bool has_hook = hook != nullptr;
+  io(has_hook);
+  if (!has_hook) return;
+  target::Hook copy = hook ? *hook : target::Hook{};
+  copy.state(io);
+  hook = std::make_shared<const target::Hook>(std::move(copy));
+}
+
 void schedule_input(World& world, const Input& input) {
   world.at(input.at, input.target.machine, [&world, input] { apply(world.machine(input.target.machine), input); });
 }
@@ -1490,10 +1739,17 @@ void schedule_input(World& world, const Input& input) {
 std::vector<std::string> check_expectations(const Scenario& scenario, const Trace& trace) {
   std::vector<std::string> failures;
   for (const Expectation& e : scenario.expectations) {
-    const auto found = std::ranges::find_if(trace.records(), [&e](const TraceRecord& r) {
+    const auto matches = [&e](const TraceRecord& r) {
+      if (!e.call.empty() && !(*r.text).starts_with(e.name + ": ")) return false;
       return r.label == e.label && r.at >= e.after && r.at <= e.before && (!e.machine || r.machine == *e.machine) &&
              (!e.value || r.value == *e.value) && (!e.text || r.text == *e.text);
-    });
+    };
+    if (e.times) {
+      const auto times = static_cast<uint64_t>(std::ranges::count_if(trace.records(), matches));
+      if (times != *e.times) failures.push_back(std::format("{}: expected {} {} times, but it was {}", e.name, describe(e, scenario), *e.times, times));
+      continue;
+    }
+    const auto found = std::ranges::find_if(trace.records(), matches);
     if (e.present && found == trace.records().end()) {
       failures.push_back(e.name + ": expected " + describe(e, scenario) + ", but it never happened");
     } else if (!e.present && found != trace.records().end()) {

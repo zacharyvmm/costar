@@ -20,10 +20,12 @@ import pkgutil
 __path__ = pkgutil.extend_path(__path__, __name__)
 
 from costar.client import (  # noqa: E402
+    Call,
     Client,
     CostarError,
     Device,
     ExpectationFailed,
+    Hook,
     Machine,
     PlantStep,
     Record,
@@ -58,6 +60,7 @@ from costar.uds import NegativeResponse, TroubleCode, UdsClient, UdsError  # noq
 from costar.values import Variable  # noqa: E402
 
 __all__ = [
+    "Call",
     "CanChannel",
     "CanFrame",
     "Client",
@@ -68,6 +71,7 @@ __all__ = [
     "Edge",
     "ExpectationFailed",
     "FrameReader",
+    "Hook",
     "I2cBus",
     "I2cExpected",
     "I2cMonitor",

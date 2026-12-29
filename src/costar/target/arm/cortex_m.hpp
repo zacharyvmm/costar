@@ -139,8 +139,14 @@ class CortexM final : public Core {
   void set_breakpoint(uint32_t address, bool on) override;
   bool at_breakpoint() const override { return at_breakpoint_; }
   bool set_watchpoint(uint32_t address, uint32_t size, Watch kind, bool on) override;
+  // LR has a special value for returns from exceptions, and to code of the other security state.
+  std::optional<uint32_t> returns_to() const override {
+    return s.r[14] >= 0xFE00'0000 ? std::nullopt : std::optional(s.r[14] & ~1u);
+  }
   std::optional<uint32_t> watch_hit() const override { return watch_hit_; }
+  std::span<const Touch> watched() const override { return watched_; }
   bool observe(InstructionObserver* observer) override;
+  bool observe_exceptions(ExceptionObserver* observer) override { return exceptions_ = observer, true; }
 
   std::shared_ptr<const translate::Frontend> translator() const override;
   void use(std::shared_ptr<const translate::Library> library) override;
@@ -469,7 +475,9 @@ class CortexM final : public Core {
   std::vector<Watched> watchpoints_;
   bool at_breakpoint_ = false;
   std::optional<uint32_t> watch_hit_;
+  std::vector<Touch> watched_;
   InstructionObserver* observer_ = nullptr;
+  ExceptionObserver* exceptions_ = nullptr;
   Raised raised_;  // by the current instruction
 
   // Decoded code and direct accesses: derived from memory, not state.

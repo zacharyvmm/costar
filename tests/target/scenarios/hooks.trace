@@ -1,0 +1,9 @@
+2500 m0 access write exti.FTSR = 0x2000, at 0x8000286
+2562 m0 access write exti.IMR = 0x2000 [MR13=1], at 0x800028a
+2875 m0 access write usart1.CR1 = 0x202c, at 0x800029a
+4312 m0 hook count: write 0x8060000 = 0x1, before 0x80002e2
+3000000 m0 hook button: exti (56), 0x8000194
+3000125 m0 access write exti.PR = 0x2000 [PR13=1], at 0x800019a
+3002875 m0 access write exti.FTSR = 0x2000, at 0x8000286
+3002937 m0 access write exti.IMR = 0x2000 [MR13=1], at 0x800028a
+3003250 m0 access write usart1.CR1 = 0x202c, at 0x800029a

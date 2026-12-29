@@ -67,6 +67,17 @@ class DebugTypes {
     const DataType* type;
   };
 
+  struct Function {
+    std::string name;
+    const DataType* result;  // nullptr: void
+    struct Parameter {
+      std::string name;
+      const DataType* type;  // nullptr: unknown
+    };
+    std::vector<Parameter> parameters;
+    bool variadic = false;  // it takes more than those
+  };
+
   // Throws std::runtime_error naming the file if its debug information is
   // malformed.  Without any, there are no variables.
   explicit DebugTypes(const std::filesystem::path& file);
@@ -78,6 +89,9 @@ class DebugTypes {
   // tells which.  nullopt: there is none; throws std::invalid_argument if there
   // are several.
   std::optional<Variable> variable(std::string_view name) const;
+  // The function whose code starts at `address`, as it was declared: a compiler
+  // that makes its own version of it (.isra, .constprop) may pass it less.
+  std::optional<Function> function(uint64_t address) const;
   bool empty() const;
 
  private:

@@ -30,9 +30,9 @@ class DebugTarget {
   // The debugger wrote registers or memory.
   virtual void changed() {}
   // As Core's, for this system and those that replace it.
-  virtual void set_breakpoint(uint32_t address, bool on) { system_->core().set_breakpoint(address, on); }
+  virtual void set_breakpoint(uint32_t address, bool on) { system_->set_breakpoint(address, on); }
   virtual bool set_watchpoint(uint32_t address, uint32_t size, Core::Watch kind, bool on) {
-    return system_->core().set_watchpoint(address, size, kind, on);
+    return system_->set_watchpoint(address, size, kind, on);
   }
 
   // ── Backwards, if it can (see history.hpp) ──────────────────────────

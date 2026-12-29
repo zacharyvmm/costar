@@ -65,6 +65,7 @@ class Reader {
     }
     allow_keys(root_, {"name", "i2c", "spi", "quantity", "variable", "register", "value", "timer", "fifo", "output", "pin",
                        "on_reset", "on_stop"});
+    part_->source = text;
     part_->name = string(root_, "name").value_or(fs::path(file_).stem().string());
     using Kind = PartType::Name::Kind;
     part_->names.push_back({Kind::Pointer, "pointer", 0});

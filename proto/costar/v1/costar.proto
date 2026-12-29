@@ -32,6 +32,9 @@ service Costar {
   // Where an expression such as "settings.offsets[1].x" leads now, the type of
   // what is there (from the firmware's debug information), and its bytes.
   rpc FindVariable(FindVariableRequest) returns (Variable);
+  // What the function that a machine is about to start was called with (after a
+  // Run() to it): only of a machine that runs a target binary.
+  rpc ReadCall(MachineRef) returns (Call);
   // The CPU's registers: only of a machine that runs a target binary.
   // InputRequest's write_register changes one.
   rpc ReadRegisters(MachineRef) returns (RegisterValues);
@@ -40,6 +43,14 @@ service Costar {
   // wanted: what was done since is undone.
   rpc SavePoint(SessionRef) returns (Point);
   rpc RestorePoint(Point) returns (SessionStatus);
+  // This point in a file of the server's, for CreateSessionRequest.state_path in
+  // another process, or `costar run --from-state`.  Only if every machine with
+  // firmware runs a target binary.
+  rpc SaveState(FileRequest) returns (Empty);
+  // Where the time of the machines that run target binaries goes, from here to
+  // StopProfile(), which writes the files.
+  rpc StartProfile(ProfileRequest) returns (Empty);
+  rpc StopProfile(SessionRef) returns (Empty);
 
   // The frames that wires carried so far, as a pcapng file, in pieces.
   rpc CapturePackets(SessionRef) returns (stream FilePiece);
@@ -62,6 +73,7 @@ message CreateSessionRequest {
   // A name for error messages, and the directory relative paths resolve from.
   string scenario_path = 2;
   repeated string image_dirs = 3;
+  string state_path = 4;  // a file from SaveState(): the session starts there
 }
 
 message SessionStatus {
@@ -75,6 +87,7 @@ message SessionStatus {
   bool realtime = 8;
   bool at_symbol = 9;  // stopped where RunRequest.run_to asked, and still there
   uint64 symbol_hits = 10;  // how often the last run_to came to its symbol
+  uint64 inputs = 11;  // how many it was ever given
 }
 
 message SessionList {
@@ -122,7 +135,7 @@ message TraceMatch {
 message InputRequest {
   uint64 session = 1;
   uint64 at_ns = 2;
-  string target = 3;  // "machine.device", or "machine" for power, write_variable and write_register
+  string target = 3;  // "machine.device", or "machine" for power, and from write_variable on
   oneof action {
     bytes deliver = 4;           // a frame arrives at the channel
     bytes send = 5;              // the channel transmits a frame
@@ -131,7 +144,56 @@ message InputRequest {
     Power power = 8;             // switch the machine off or on, or reset it
     VariableWrite write_variable = 9;
     CpuRegisterWrite write_register = 10;
+    Hook add_hook = 11;
+    string remove_hook = 12;     // its name
+    int64 return_from_call = 13;  // the function that is about to start isn't executed, but returns this
   }
+}
+
+// Something to note, or to do, whenever a target binary comes to some point.  Its
+// records are labelled "hook", and their text starts with "<name>: ".
+message Hook {
+  enum On {
+    CALL = 0;       // functions, by name; * and ? are wildcards
+    ADDRESS = 1;    // an instruction: "0x8000100", "main+0x10"
+    WATCH = 2;      // an access to a variable, or an address
+    INTERRUPT = 3;  // the entry to a handler, by the interrupt's name or number, or by the handler's
+    ACCESS = 4;     // an access to a peripheral: "usart2", "usart2.CR1", "*"
+  }
+  message Named {
+    string name = 1;
+    string value = 2;
+  }
+  On on = 1;
+  repeated string what = 2;      // any of these
+  string name = 3;               // empty: "hook N of MACHINE", with the N of the reply's `inputs`
+  uint64 skip = 4;               // not the first ones
+  uint64 times = 5;              // no more than this; 0: always
+  repeated Named arguments = 6;  // CALL: only with these, by a parameter's name or number
+  optional string returned = 7;  // CALL: only those that return this, and once they do
+  bool no_reads = 8;             // WATCH, ACCESS
+  bool no_writes = 9;
+  uint32 bytes = 10;             // WATCH: 0: the variable's size
+  bool silent = 11;              // no records
+  bool log_return = 12;          // CALL: a record when it returns, too
+  optional int64 result = 13;    // CALL: the function isn't executed, but returns this
+  repeated Named registers = 14;  // CALL, ADDRESS: set these
+}
+
+message Call {
+  string function = 1;  // empty: none is about to start
+  repeated Hook.Named arguments = 2;  // without debug information: registers, without names
+}
+
+message FileRequest {
+  uint64 session = 1;
+  string path = 2;
+}
+
+message ProfileRequest {
+  uint64 session = 1;
+  repeated string paths = 2;  // *.folded: collapsed stacks; *.json: a timeline for Perfetto; else a report
+  uint64 shortest_ns = 3;     // calls shorter than this aren't on the timeline
 }
 
 enum Power {

@@ -1,0 +1,12 @@
+# MCUboot starts the application in its first slot, or first swaps it with an
+# update that waits in the second.  run_mcuboot.py makes the files.
+name = "mcuboot"
+duration_ms = 9000
+
+[[machine]]
+name = "board"
+board = "nrf52840dk"
+images = ["mcuboot.hex",
+          { file = "app1.signed.bin", address = 0xc000 },
+          { file = "app2.pad.bin", address = 0x82000 }]
+symbols = [{ file = "mcuboot.elf", name = "boot" }, { file = "app1.elf", name = "app" }]

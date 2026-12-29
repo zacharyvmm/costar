@@ -27,7 +27,7 @@ Machine::Machine(uint32_t id, const std::optional<std::filesystem::path>& image,
                  const std::vector<DeviceSpec>& devices, std::optional<target::TargetSpec> target, const Time& now,
                  Trace& trace, Touched& touched)
     : id_(id), now_(now), trace_(trace), touched_(touched), image_file_(image) {
-  const bool target_binary = image && target::is_target_elf(*image);
+  const bool target_binary = image && (target::image_format(*image) || (target && !target->images.empty()));
   if (target_binary) {
     if (!target) throw std::invalid_argument(image->string() + " is a target binary: it needs a board");
     if (!devices.empty()) throw std::invalid_argument(image->string() + " gets its devices from its board");
@@ -325,6 +325,24 @@ void Machine::write_register(const std::string& name, uint64_t value) {
   touched_.add(id_);
 }
 
+target::TargetCpu& Machine::target_cpu() {
+  auto* cpu = dynamic_cast<target::TargetCpu*>(cpu_.get());
+  if (cpu == nullptr) throw std::invalid_argument("this machine doesn't run a target binary");
+  return *cpu;
+}
+
+void Machine::return_from_call(int64_t value) {
+  if (!powered_) {
+    trace_.record({now_, id_, "drop", 0, "return"});
+    return;
+  }
+  catch_up();
+  const std::optional<target::TargetCpu::Call> call = target_cpu().call();
+  target_cpu().return_from_call(value);  // throws if there is no call
+  trace_.record({now_, id_, "hook", static_cast<uint32_t>(value), std::format("{} returns {} at once", call->function, value)});
+  touched_.add(id_);
+}
+
 void Machine::check_variable(const std::string& name, uint64_t offset, size_t size) {
   const Symbol symbol = find_variable(name);
   if (symbol.address + offset < offset || !cpu_memory().can_write(symbol.address + offset, size)) {
@@ -376,14 +394,11 @@ void Machine::state(target::StateIo& io) {
     if (auto* registers = std::get_if<Registers>(&device.state)) io(registers->values);
     if (auto* memory = std::get_if<Memory>(&device.state)) io(memory->bytes);
   }
-  uint64_t waiting = outbox_.size();
-  uint64_t failures = failures_.size();
-  io(waiting, failures);
-  if (io.restoring()) {
-    outbox_.resize(waiting);
-    failures_.resize(failures);
-  }
+  const size_t waiting = io.count(outbox_.size());
+  if (io.restoring()) outbox_.resize(waiting);
   for (Waiting& sent : outbox_) io(sent.at, sent.dev, sent.frame);
+  const size_t failures = io.count(failures_.size());
+  if (io.restoring()) failures_.resize(failures);
   for (CpuFailure& failure : failures_) io(failure.at, failure.machine, failure.why);
 }
 

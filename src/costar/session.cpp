@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "costar/saved_state.hpp"
 #include "costar/session_engine.hpp"
 
 namespace costar {
@@ -172,6 +173,18 @@ std::vector<CpuRegister> Session::read_registers(uint32_t machine) {
   return call([&](State& s) { return s.engine->read_registers(machine); });
 }
 
+std::optional<target::TargetCpu::Call> Session::read_call(uint32_t machine) {
+  return call([&](State& s) { return s.engine->read_call(machine); });
+}
+
+void Session::start_profile(ProfileSpec profile) {
+  call([&](State& s) { s.engine->start_profile(profile); });
+}
+
+void Session::stop_profile() {
+  call([](State& s) { s.engine->stop_profile(); });
+}
+
 SessionStatus Session::status() {
   return call([&](State& s) { return s.engine->status(); });
 }
@@ -184,6 +197,10 @@ void Session::check_can_go_back(const char* what) const {
   if (setup_->scenario.bridges.empty()) return;
   throw std::invalid_argument(std::string("a session with host bridges cannot ") + what +
                               ": host traffic is not recorded");
+}
+
+void Session::save_state(const std::filesystem::path& file) {
+  write_state(file, call([](State& s) { return s.engine->saved_state(); }));
 }
 
 SessionStatus Session::seek(Time time) {

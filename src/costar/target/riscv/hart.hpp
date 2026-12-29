@@ -60,8 +60,11 @@ class Hart final : public Core {
   void set_breakpoint(uint32_t address, bool on) override;
   bool at_breakpoint() const override { return at_breakpoint_; }
   bool set_watchpoint(uint32_t address, uint32_t size, Watch kind, bool on) override;
+  std::optional<uint32_t> returns_to() const override;
   std::optional<uint32_t> watch_hit() const override { return watch_hit_; }
+  std::span<const Touch> watched() const override { return watched_; }
   bool observe(InstructionObserver* observer) override;
+  bool observe_exceptions(ExceptionObserver* observer) override { return exceptions_ = observer, true; }
 
   std::shared_ptr<const translate::Frontend> translator() const override;
   void use(std::shared_ptr<const translate::Library> library) override;
@@ -151,6 +154,7 @@ class Hart final : public Core {
   // ── Traps (hart.cpp) ────────────────────────────────────────────────
   Next raise(Cause cause, uint32_t value);
   void take_exception(uint32_t pc);
+  void report_entry();
   void take_interrupt();
   void enter_trap(uint32_t cause, uint32_t value, uint32_t return_to);
   void vector_through(uint32_t address);
@@ -209,6 +213,11 @@ class Hart final : public Core {
   uint64_t not_retired_ = 0;  // cycles asleep, and instructions that trapped
   uint32_t lines_ = 0;        // mip
   uint32_t mie_ = 0, mtvec_ = 0, mscratch_ = 0, mepc_ = 0, mcause_ = 0, mtval_ = 0;
+  struct Interrupted {
+    uint32_t link = 0, stack = 0;  // ra and sp, as the last trap was taken
+    bool now = false;              // since then no trap has returned
+  };
+  Interrupted interrupted_;
   uint32_t mcounteren_ = 0, menvcfg_ = 0;
   ClicState clic_state_;
   std::optional<Hazard3Irqs> hazard3_irqs_;
@@ -230,8 +239,10 @@ class Hart final : public Core {
   std::vector<Watched> watchpoints_;
   bool at_breakpoint_ = false;
   std::optional<uint32_t> watch_hit_;
+  std::vector<Touch> watched_;
   std::optional<uint32_t> passed_breakpoint_;  // stopped here before: go on
   InstructionObserver* observer_ = nullptr;
+  ExceptionObserver* exceptions_ = nullptr;
 
   // ── Caches: what they hold never shows ──────────────────────────────
   CodeCache code_;

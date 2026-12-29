@@ -8,10 +8,12 @@ add_executable(costar_target_tests ../main.cpp
   arm/translate_test.cpp
   board_file_test.cpp
   bus_test.cpp
+  calls_test.cpp
   coverage_test.cpp
   debug_types_test.cpp
   elf_test.cpp
   gdb_test.cpp
+  image_file_test.cpp hooks_test.cpp profile_test.cpp unmodelled_test.cpp
   lookahead_test.cpp
   nrf_core_test.cpp
   nrf_serial_test.cpp
@@ -23,6 +25,7 @@ add_executable(costar_target_tests ../main.cpp
   riscv_interrupts_test.cpp
   riscv_peripherals_test.cpp
   riscv_replay_test.cpp
+  session_stops_test.cpp
   session_test.cpp
   stm32_bus_test.cpp
   stm32_core_test.cpp
@@ -144,7 +147,10 @@ if(COSTAR_ARM_GCC AND Python3_FOUND AND EXISTS ${kernel}/portable/GCC/ARM_CM4F/p
   string(REGEX REPLACE "gcc$" "addr2line" addr2line ${COSTAR_ARM_GCC})
   costar_add_target_script(arm_coverage arm_coverage.py --addr2line ${addr2line} --elf ${freertos_elf}
                            --out ${CMAKE_CURRENT_BINARY_DIR}/arm_coverage)
-  set_tests_properties(arm_coverage PROPERTIES LABELS arm)
+  add_test(NAME cli_tools_arm_threads
+           COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/cli_tools.py --costar $<TARGET_FILE:costar-cli>
+                   --data ${CMAKE_CURRENT_BINARY_DIR} --out ${CMAKE_CURRENT_BINARY_DIR}/cli_tools arm_threads)
+  set_tests_properties(arm_coverage cli_tools_arm_threads PROPERTIES LABELS arm)
   if(COSTAR_ARM_GDB)
     costar_add_target_script(arm_gdb arm_gdb.py --gdb ${COSTAR_ARM_GDB} --elf ${freertos_elf})
     set_tests_properties(arm_gdb PROPERTIES LABELS arm)
@@ -164,7 +170,7 @@ if(COSTAR_ARM_GCC AND Python3_FOUND)
     DEPENDS ${source}/stm32_boots.c ${source}/program.ld
     COMMENT "Building firmware for the NUCLEO-F401RE" VERBATIM)
   add_custom_target(arm_boots ALL DEPENDS ${boots_dir}/stm32_boots.elf)
-  foreach(tool arm arm_gdb)
+  foreach(tool arm arm_hooks arm_gdb)
     set(with_gdb "")
     if(COSTAR_ARM_GDB)
       set(with_gdb --gdb ${COSTAR_ARM_GDB})
@@ -182,7 +188,7 @@ if(Python3_FOUND)
   set(out ${CMAKE_CURRENT_BINARY_DIR})
   costar_add_target_script(translate translate.py --costar $<TARGET_FILE:costar-cli> --out ${out}/translate)
   set_tests_properties(translate PROPERTIES LABELS translate)
-  foreach(tool gdb gdb_errors coverage execution_trace pcap record)
+  foreach(tool gdb gdb_errors coverage execution_trace pcap record state hooks profile)
     set(with_gdb "")
     if(COSTAR_RISCV_GDB)
       set(with_gdb --gdb ${COSTAR_RISCV_GDB})

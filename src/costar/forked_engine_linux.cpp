@@ -19,6 +19,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "costar/saved_state.hpp"
 #include "costar/target/state_io.hpp"
 
 namespace costar {
@@ -158,7 +159,7 @@ template <class T>
 void travel(StateIo& io, std::vector<T>& items);
 
 void travel(StateIo& io, SessionStatus& s) {
-  io(s.now, s.running, s.realtime, s.run_until, s.trace_length, s.error, s.at_symbol, s.symbol_hits);
+  io(s.now, s.running, s.realtime, s.run_until, s.trace_length, s.error, s.at_symbol, s.symbol_hits, s.inputs);
 }
 void travel(StateIo& io, TraceRecord& r) {
   io(r.at, r.machine, r.label, r.value);
@@ -178,7 +179,17 @@ void travel(StateIo& io, RunGoal& g) {
   travel(io, g.stop_at);
 }
 void travel(StateIo& io, Input& i) {
-  io(i.kind, i.at, i.target.machine, i.target.device, i.data, i.reg, i.value, i.offset, i.power, i.symbol);
+  i.state(io);
+}
+void travel(StateIo& io, std::optional<target::TargetCpu::Call>& call) {
+  bool present = call.has_value();
+  io(present);
+  if (!present) return;
+  if (!call) call.emplace();
+  uint64_t count = call->arguments.size();
+  io(call->function, count);
+  call->arguments.resize(count);
+  for (auto& [name, value] : call->arguments) io(name, value);
 }
 void travel(StateIo& io, CpuRegister& r) { io(r.name, r.bits, r.value); }
 void travel(StateIo& io, FlatType::Field& f) { io(f.name, f.offset, f.type, f.bit_offset, f.bit_size); }
@@ -234,8 +245,7 @@ void travel(StateIo& io, std::pair<A, B>& both) {
 template <class T>
   requires(!std::is_same_v<T, uint8_t>)
 void travel(StateIo& io, std::vector<T>& items) {
-  uint64_t count = items.size();
-  io(count);
+  const size_t count = io.count(items.size());
   if (io.restoring()) items.resize(count);
   for (T& item : items) travel(io, item);
 }
@@ -255,7 +265,7 @@ T unpacked(StateIo& io) {
 
 // What a request asks for.
 enum class Call : uint8_t {
-  Start, Pause, RunSlice, Input, ReadVariable, FindVariable, ReadRegisters, Inspect, Seek, SavePoint, RestorePoint, Clone
+  Start, Pause, RunSlice, Input, ReadVariable, FindVariable, ReadRegisters, ReadCall, Inspect, Seek, SavePoint, RestorePoint, Clone
 };
 
 // How a call went, before its result.
@@ -361,10 +371,11 @@ class Worker {
         return packed(kDone, engine_->find_variable(machine, expression));
       }
       case Call::ReadRegisters: return packed(kDone, engine_->read_registers(unpacked<uint32_t>(in)));
+      case Call::ReadCall: return packed(kDone, engine_->read_call(unpacked<uint32_t>(in)));
       case Call::Inspect: return packed(kDone, engine_->inspect());
       case Call::Seek: {
         const auto time = unpacked<Time>(in);
-        go(engine_->past_until(time), {.time = time});
+        go(engine_->past_until(time), engine_->target_at(time));
         return packed(kDone);
       }
       case Call::SavePoint: {
@@ -447,13 +458,11 @@ class Worker {
     // An input that the kept world doesn't have, though it was given before that
     // point: that world went on without it, in another branch of the run.
     const auto missed = [](const Kept& kept, const LocalEngine::RecordedInput& r) {
-      const Position &at = r.submitted_at, &here = kept.position;
-      return !r.dropped && (at.steps < here.steps || at.now < here.now || at.ahead_to < here.ahead_to);
+      return !r.dropped && !kept.position.leads_to(r.submitted_at);
     };
     std::erase_if(kept_, [&](const Kept& kept) {
-      const bool before = kept.position.now <= target.time && (!target.position || kept.position.steps <= target.position->steps);
       const auto inputs = static_cast<std::ptrdiff_t>(kept.inputs);
-      return !before || kept.inputs > past.inputs.size() ||
+      return !target.follows(kept.position) || kept.inputs > past.inputs.size() ||
              !std::equal(now.inputs.begin(), now.inputs.begin() + inputs, past.inputs.begin(), same) ||
              std::any_of(past.inputs.begin() + inputs, past.inputs.end(), [&](const auto& r) { return missed(kept, r); });
     });
@@ -602,12 +611,22 @@ class ForkedEngine final : public SessionEngine {
   Frame read_variable(uint32_t machine, const std::string& name, uint64_t offset, size_t size) override {
     return result<Frame>(ask(Call::ReadVariable, machine, name, offset, uint64_t{size}));
   }
+  SavedState saved_state() override {
+    throw std::invalid_argument("no state to save: a machine runs an image built for the host");
+  }
   FoundVariable find_variable(uint32_t machine, const std::string& expression) override {
     return result<FoundVariable>(ask(Call::FindVariable, machine, expression));
   }
   std::vector<CpuRegister> read_registers(uint32_t machine) override {
     return result<std::vector<CpuRegister>>(ask(Call::ReadRegisters, machine));
   }
+  std::optional<target::TargetCpu::Call> read_call(uint32_t machine) override {
+    return result<std::optional<target::TargetCpu::Call>>(ask(Call::ReadCall, machine));
+  }
+  void start_profile(const ProfileSpec&) override {
+    throw std::invalid_argument("no profile: a machine runs an image built for the host");
+  }
+  void stop_profile() override { throw std::invalid_argument("there is no profile to stop"); }
   Snapshot inspect() override { return result<Snapshot>(ask(Call::Inspect)); }
   void seek(Time time) override { ask(Call::Seek, time); }
   uint64_t save_point() override { return result<uint64_t>(ask(Call::SavePoint)); }

@@ -104,9 +104,9 @@ class Output {
   }
   // Write out what has been appended so far.
   void sync();
-  // Write out the rest; a file is renamed into place.
-  void commit();
-  bool try_commit() noexcept;
+  // Write out the rest, and `last` after it; a file is renamed into place.
+  void commit(std::string_view last = {});
+  bool try_commit(std::string_view last = {}) noexcept;
 
  private:
   static constexpr size_t kBlock = 64 * 1024;
@@ -169,7 +169,8 @@ std::filesystem::path artifact_dir(const std::filesystem::path& root, const Scen
 //   <machine>.console.txt   each machine's console text (its log records)
 //   actual.trace            what the golden trace would be (with its filter)
 //   diff.txt                the whole golden diff
-//   summary.txt             the result, and why it failed
+//   state.costar            a failure's world at its end (saved_state.hpp), if it has snapshots
+//   summary.txt             the result, why it failed, and how to open the state
 // Traces are written as the run goes, so a run that times out or crashes
 // leaves what it had (abandon()).  A passing scenario leaves nothing unless
 // every one should.
@@ -184,7 +185,9 @@ class Artifacts {
 
   void record(const TraceRecord& r);
   // The run is over: keep everything if it failed (or all are kept).
-  void finish(const std::vector<std::string>& problems, const Run& run, const GoldenCheck& golden);
+  // `state`: a line about the state that was saved.
+  void finish(const std::vector<std::string>& problems, const Run& run, const GoldenCheck& golden,
+              const std::string& state = {});
   // The run timed out or crashed: keep what there is, from another thread.
   // `result` and `problems` are for summary.txt.
   void abandon(std::string_view result, const std::vector<std::string>& problems) noexcept;

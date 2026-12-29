@@ -105,6 +105,7 @@ class PartType final : public ScriptNames {
   };
 
   std::string name;
+  std::string source;  // the file's text: all that the part is
   std::vector<Quantity> quantities;
   std::vector<Variable> variables;
   std::vector<Register> registers;

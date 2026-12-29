@@ -277,6 +277,24 @@ TEST_CASE("the world stops where a machine is about to execute a symbol") {
   CHECK_THROWS_AS(machine.read_variable("0x50000000", 0, 4), std::out_of_range);
 }
 
+TEST_CASE("a stop is over as soon as its machine goes on, if only within the same nanosecond") {
+  World world;
+  Machine& machine = world.add_machine(counter_file(), toy::spec(8'000'000'000));
+  const uint64_t round = machine.find_variable("round").address;
+  bool same_time = false;
+  for (int i = 0; i < 8 && !same_time; ++i) {
+    REQUIRE(world.run_to_breakpoint(0, round, kNever));
+    const Position stopped = world.position();
+    CHECK(stopped.stop.address == round);
+    machine.cpu().set_breakpoint(round + 4, true);
+    world.run_led_by(0, kNever);
+    machine.cpu().set_breakpoint(round + 4, false);
+    same_time = world.position().ahead_to == stopped.ahead_to;
+    CHECK_FALSE(world.position().stop);
+  }
+  CHECK(same_time);
+}
+
 TEST_CASE("a passive machine has no breakpoints or memory, and says so") {
   World world;
   world.add_passive_machine(kLink);

@@ -29,8 +29,7 @@ fs::path labelled(const fs::path& file, const std::string& label) {
 
 std::string pack(const CoverageByFile& coverage) {
   target::StateIo io;
-  uint64_t count = coverage.size();
-  io(count);
+  io.count(coverage.size());
   for (const auto& [file, covered] : coverage) {
     std::string name = file.string();
     std::vector<uint8_t> counts = covered.save();
@@ -43,9 +42,8 @@ std::string pack(const CoverageByFile& coverage) {
 void merge_packed(CoverageByFile& into, std::string_view packed) {
   if (packed.empty()) return;
   target::StateIo io(std::span(reinterpret_cast<const uint8_t*>(packed.data()), packed.size()));
-  uint64_t count = 0;
-  io(count);
-  for (uint64_t i = 0; i < count; ++i) {
+  const size_t count = io.count(0);
+  for (size_t i = 0; i < count; ++i) {
     std::string name;
     std::vector<uint8_t> counts;
     io(name, counts);
@@ -103,27 +101,54 @@ uint32_t gdb_machine(const Scenario& scenario, const std::optional<std::string>&
 
 class FirmwareObservers::Observer final : target::SystemWatcher, target::InstructionObserver {
  public:
-  Observer(const MachineSpec& spec, Machine& machine, bool coverage, std::optional<fs::path> trace)
-      : name_(spec.name), firmware_(*spec.image), cpu_(dynamic_cast<target::TargetCpu&>(machine.cpu())),
-        covers_(coverage) {
+  Observer(const MachineSpec& spec, Machine& machine, bool coverage, std::optional<fs::path> trace,
+           const std::optional<ProfileSpec>& profile, target::Timeline* timeline, uint32_t id)
+      : name_(spec.name), machine_(machine), cpu_(dynamic_cast<target::TargetCpu&>(machine.cpu())), covers_(coverage) {
+    if (coverage && elfs().empty()) {
+      throw std::runtime_error("--coverage: machine '" + name_ + "' has no ELF file: name it in symbols = [...]");
+    }
     if (trace) {
-      lines_ = target::load_line_table(firmware_);
+      for (const fs::path& elf : elfs()) lines_.add(target::load_line_table(elf));
       file_.emplace(std::move(trace));
     }
+    if (profile) {
+      if (cpu_.firmware().image.symbols.empty()) {
+        throw std::runtime_error("--profile: machine '" + name_ + "' has no symbols: name its ELF in symbols = [...]");
+      }
+      profile_.emplace(cpu_.firmware(), spec.target->board, name_,
+                       target::Profile::Settings{.from = profile->from, .until = profile->until, .shortest = profile->shortest}, timeline, id);
+    }
+  }
+  // Also after a start() that failed, and where the run ends in the middle.
+  ~Observer() {
+    cpu_.watch(nullptr);
+    if (cpu_.system() != nullptr) cpu_.system()->core().observe(nullptr);
+  }
+  Observer(const Observer&) = delete;
+  Observer& operator=(const Observer&) = delete;
+
+  void start() {
+    if (profile_) machine_.catch_up();  // or a sleep that began before counts whole
     cpu_.watch(this);
   }
-  ~Observer() { cpu_.watch(nullptr); }
 
-  const fs::path& firmware() const { return firmware_; }
+  const std::vector<fs::path>& elfs() const { return cpu_.firmware().elfs; }
+  bool covers() const { return covers_; }
   target::Coverage& coverage() { return coverage_; }
+  const target::Profile& profile() const { return *profile_; }
 
   void finish() {
     end_trace();
     if (file_) file_->commit();
+    if (!profile_) return;
+    machine_.catch_up();  // it may sleep until after now
+    profile_->detach();
   }
 
  private:
   void started(target::System& system) override {
+    if (profile_) profile_->attach(system);
+    if (!covers_ && !file_) return;  // the profile alone sees every instruction
     if (!system.core().observe(this)) {
       throw std::runtime_error("machine '" + name_ + "': this core can't be observed (--coverage, --execution-trace)");
     }
@@ -131,10 +156,14 @@ class FirmwareObservers::Observer final : target::SystemWatcher, target::Instruc
     file_->append(std::format("# {} ns: power on\n", system.now()));
     trace_.emplace(text_, system, lines_);
   }
-  void ended(std::unique_ptr<target::System>) override { end_trace(); }
+  void ended(std::unique_ptr<target::System>) override {
+    if (profile_) profile_->detach();
+    end_trace();
+  }
 
   void executed(uint32_t pc, uint32_t next) override {
     if (covers_) coverage_.executed(pc, next);
+    if (profile_) profile_->executed(pc, next);
     if (!trace_) return;
     trace_->executed(pc, next);
     constexpr std::streamoff kBlock = 64 * 1024;
@@ -152,7 +181,7 @@ class FirmwareObservers::Observer final : target::SystemWatcher, target::Instruc
   }
 
   std::string name_;
-  fs::path firmware_;
+  Machine& machine_;
   target::TargetCpu& cpu_;
   const bool covers_;
   target::Coverage coverage_;
@@ -160,30 +189,70 @@ class FirmwareObservers::Observer final : target::SystemWatcher, target::Instruc
   std::optional<Output> file_;
   std::ostringstream text_;
   std::optional<target::ExecutionTrace> trace_;
+  std::optional<target::Profile> profile_;
 };
 
 FirmwareObservers::FirmwareObservers(const Scenario& scenario, World& world, const Options& options) {
-  if (!options.coverage && !options.execution_trace) return;
+  if (!options.coverage && !options.execution_trace && !options.profile) return;
   const std::vector<uint32_t> machines = target_machines(scenario);
   if (machines.empty() && options.execution_trace) {
     throw std::runtime_error("--execution-trace needs a machine that runs a target binary, and " + scenario.name + " has none");
+  }
+  if (machines.empty() && options.profile) {
+    throw std::runtime_error("--profile needs a machine that runs a target binary, and " + scenario.name + " has none");
+  }
+  if (options.profile) {
+    profiles_ = options.profile->files;
+    for (const fs::path& file : profiles_) {
+      if (file.extension() == ".json") timeline_files_.push_back(std::make_unique<Output>(file));
+    }
+    if (!timeline_files_.empty()) {
+      timeline_ = std::make_unique<target::Timeline>([this](std::string_view text) {
+        for (const std::unique_ptr<Output>& file : timeline_files_) file->append(text);
+      });
+    }
   }
   for (const uint32_t id : machines) {
     std::optional<fs::path> trace = options.execution_trace;
     if (trace && machines.size() > 1) trace = labelled(*trace, scenario.machines[id].name);
     observers_.push_back(
-        std::make_unique<Observer>(scenario.machines[id], world.machine(id), options.coverage, std::move(trace)));
+        std::make_unique<Observer>(scenario.machines[id], world.machine(id), options.coverage, std::move(trace),
+                                   options.profile, timeline_.get(), id));
   }
+  // Once it is known that none of them refuses.
+  for (const std::unique_ptr<Observer>& observer : observers_) observer->start();
 }
 
 FirmwareObservers::~FirmwareObservers() = default;
+
+void FirmwareObservers::write_profiles() {
+  if (timeline_) {
+    timeline_->finish();
+    for (const std::unique_ptr<Output>& file : timeline_files_) file->commit();
+  }
+  for (const fs::path& file : profiles_) {
+    if (file.extension() == ".json") continue;
+    std::ostringstream text;
+    for (const std::unique_ptr<Observer>& observer : observers_) {
+      if (file.extension() == ".folded") {
+        observer->profile().write_folded(text);
+      } else {
+        if (observer != observers_.front()) text << '\n';
+        observer->profile().write_report(text);
+      }
+    }
+    write_file(file, text.str());
+  }
+}
 
 CoverageByFile FirmwareObservers::finish() {
   CoverageByFile coverage;
   for (const std::unique_ptr<Observer>& observer : observers_) {
     observer->finish();
-    coverage[fs::weakly_canonical(observer->firmware())].add(observer->coverage());
+    if (!observer->covers()) continue;
+    for (const fs::path& elf : observer->elfs()) coverage[fs::weakly_canonical(elf)].add(observer->coverage());
   }
+  if (!profiles_.empty()) write_profiles();
   return coverage;
 }
 

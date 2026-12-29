@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -15,11 +16,27 @@
 #include "costar/target/elf.hpp"
 #include "costar/target/peripheral.hpp"
 #include "costar/target/translate/translation.hpp"
+#include "costar/target/unmodelled.hpp"
 #include "costar/time.hpp"
 
 namespace costar::target {
 
 using costar::Outside;
+
+// Has stops of its own in the firmware (hooks.hpp), besides a debugger's.
+class StopHandler {
+ public:
+  // The core has stopped at a breakpoint or a watchpoint.  Whether it goes on at
+  // once: it doesn't where a debugger has one too.
+  virtual bool goes_on() = 0;
+  // The core is to run on from such a stop.  As goes_on(), for what was left to do before that.
+  virtual bool resumes() { return true; }
+  // The core stands still, after that or for whatever other reason.
+  virtual void stands() = 0;
+
+ protected:
+  ~StopHandler() = default;
+};
 
 // A chip built from a BoardSpec, running a target ELF: core, bus, peripherals,
 // and the clock they share.
@@ -27,7 +44,7 @@ using costar::Outside;
 // It runs ahead of the world up to a horizon, on its own clock.  Everything
 // inside it happens at an exact time: a peripheral's deadline falls between
 // two instructions, whatever slices it is run in.
-class System final : private Chip {
+class System final : private Chip, private ExceptionObserver {
  public:
   System(const BoardSpec& board, const ElfImage& firmware, Outside& outside, Time now = 0,
          const Catalog& types = catalog());
@@ -53,6 +70,8 @@ class System final : private Chip {
   static constexpr uint64_t kNoPause = UINT64_MAX;
   void pause_at(uint64_t cycle) { pause_at_ = cycle; }
   Time now() const override;
+  // `cycles` earlier: no further back than the clock's last change.
+  Time before_now(uint64_t cycles) const { return time_at(core_->cycles() - cycles); }
   // Cycles that have passed since this system was made.  The core's own count
   // starts again with every reset.
   uint64_t cycles() const { return cycles_before_reset_ + core_->cycles(); }
@@ -77,8 +96,24 @@ class System final : private Chip {
   // speed.  nullptr: keep to the interpreter.
   void use(std::shared_ptr<translate::Translation> translation) { translation_ = std::move(translation); }
 
+  // ── Stops and observers ─────────────────────────────────────────────
+  // A debugger's, and those of the StopHandler: an address can have both.
+  enum class StopOf : uint8_t { Debugger = 1, Handler = 2 };
+  void set_breakpoint(uint32_t address, bool on, StopOf whose = StopOf::Debugger);
+  // False: this core has no watchpoints.
+  bool set_watchpoint(uint32_t address, uint32_t size, Core::Watch kind, bool on, StopOf whose = StopOf::Debugger);
+  // Whether the debugger has one for where the core has stopped.
+  bool debugger_stops() const;
+  void handle_stops(StopHandler* handler) { stop_handler_ = handler; }
+  // Tell `observer`, among others, about exceptions and sleep.
+  void observe_exceptions(ExceptionObserver& observer, bool on);
+  // Whether a DMA controller, not the core, makes the access that a peripheral sees.
+  bool in_dma() const { return in_dma_; }
+  Chip& chip() { return *this; }
+
   // ── Parts ───────────────────────────────────────────────────────────
   Core& core() { return *core_; }
+  const Core& core() const { return *core_; }
   Bus& bus() { return bus_; }
   const ElfImage& firmware() const { return firmware_; }
   Peripheral* find(std::string_view name) override;
@@ -112,6 +147,11 @@ class System final : private Chip {
   void stop(int status) override;
   void unsupported(std::string message) override;
 
+  void pended(uint32_t number) override;
+  void entered(uint32_t number, uint32_t handler) override;
+  void returned() override;
+  void slept(uint64_t cycles) override;
+
   void run_core(uint64_t budget);
   void run_deadlines();
   void find_next_deadline();
@@ -125,9 +165,22 @@ class System final : private Chip {
   const uint64_t serial_;
   ElfImage firmware_;
   Bus bus_;
+  UnmodelledRegisters unmodelled_;
   std::vector<Part> parts_;  // in board order
   std::unique_ptr<Core> core_;
   std::shared_ptr<translate::Translation> translation_;  // until the core has it
+
+  struct Watched {
+    uint32_t address, size;
+    Core::Watch kind;
+    auto operator<=>(const Watched&) const = default;
+  };
+  // By whom they are set: StopOf bits.  The core has each once, while anyone does.
+  std::map<uint32_t, uint8_t> breakpoints_;
+  std::map<Watched, uint8_t> watches_;
+  StopHandler* stop_handler_ = nullptr;
+  std::vector<ExceptionObserver*> exception_observers_;
+  bool in_dma_ = false;
 
   // Cycle `base_cycles_` starts at `base_time_`, and cycles take 1/hz_ s.
   uint64_t hz_;
@@ -137,6 +190,7 @@ class System final : private Chip {
   uint64_t pause_at_ = kNoPause;  // in cycles()
   Time next_deadline_ = kNever;
   bool sent_ = false;
+  bool stands_ = false;  // at a breakpoint that a debugger wants, before its instruction
   bool reset_requested_ = false;
   std::optional<int> status_;
   Time stopped_at_ = 0;

@@ -21,11 +21,18 @@
 
 namespace costar {
 
+struct SavedState;  // saved_state.hpp
+namespace cli {
+class FirmwareObservers;  // cli_firmware.hpp
+}
+
 // What a session's world is built from, by it and by its clones.
 struct SessionSetup {
   Scenario scenario;
   PlantFactories plants;
   bool debuggable = false;  // list the world for debuggers (DebugEntry)
+  // Where the session starts, instead of when the power comes on.
+  std::shared_ptr<const SavedState> state = {};
 };
 
 // What a Session drives: its world, with the history to go back and branch.
@@ -52,7 +59,15 @@ class SessionEngine {
   virtual Frame read_variable(uint32_t machine, const std::string& name, uint64_t offset, size_t size) = 0;
   virtual FoundVariable find_variable(uint32_t machine, const std::string& expression) = 0;
   virtual std::vector<CpuRegister> read_registers(uint32_t machine) = 0;
+  virtual std::optional<target::TargetCpu::Call> read_call(uint32_t machine) = 0;
   virtual Snapshot inspect() = 0;
+  // Until the profile stops, the session can't go back.
+  virtual void start_profile(const ProfileSpec& profile) = 0;
+  virtual void stop_profile() = 0;
+
+  // This point of the run, for a file.  Throws std::invalid_argument if the
+  // world has no snapshots.
+  virtual SavedState saved_state() = 0;
 
   virtual void seek(Time time) = 0;
   virtual uint64_t save_point() = 0;
@@ -78,7 +93,11 @@ class LocalEngine : public SessionEngine {
   Frame read_variable(uint32_t machine, const std::string& name, uint64_t offset, size_t size) override;
   FoundVariable find_variable(uint32_t machine, const std::string& expression) override;
   std::vector<CpuRegister> read_registers(uint32_t machine) override;
+  std::optional<target::TargetCpu::Call> read_call(uint32_t machine) override;
   Snapshot inspect() override;
+  void start_profile(const ProfileSpec& profile) override;
+  void stop_profile() override;
+  SavedState saved_state() override;
   void seek(Time time) override;
   uint64_t save_point() override;
   void restore_point(uint64_t point) override;
@@ -100,6 +119,12 @@ class LocalEngine : public SessionEngine {
     Time time = 0;
     std::optional<Position> position = {};
     bool at_symbol = false;
+
+    // Whether a run that is at `here` still comes to it.  The time of a stop is before that stop.
+    bool follows(const Position& here) const {
+      if (position) return here.leads_to(*position);
+      return here.now < time || (here.now == time && !here.stop);
+    }
   };
   // What leads to a point, but for what this process keeps to get there sooner.
   struct Past {
@@ -116,6 +141,8 @@ class LocalEngine : public SessionEngine {
   Past past() const;
   // The same, after a seek to `time`; or for restore_point().
   Past past_until(Time time) const;
+  // Where a seek to `time` goes.
+  Target target_at(Time time) const;
   Past past_of(uint64_t point, Target& target) const;
   // Go on in this very world to `target`: `past` begins with this one's.
   void go_on(Past past, const Target& target);
@@ -139,15 +166,18 @@ class LocalEngine : public SessionEngine {
   void go_to(const Point& point);
   static void submit(World& world, const RecordedInput& input);
   void set_past(Past past, const Target& target);
+  void check_still_there(uint32_t machine) const;
   void keep_keyframe();
   std::chrono::nanoseconds advance();
   // Whether a record that the run should stop at was made since the last look.
   bool matched();
   bool run_events_until(Time until);
-  const DebugTypes& types_of(uint32_t machine);
+  // The variable `name` as the debug information of the machine's firmware has it.
+  std::optional<DebugTypes::Variable> typed_variable(uint32_t machine, const std::string& name);
 
   const std::shared_ptr<const SessionSetup> setup_;
   std::unique_ptr<World> world_;
+  std::unique_ptr<cli::FirmwareObservers> profile_;
   std::optional<DebugEntry> listed_;  // the world, for debuggers; after it: unlisted first
   std::unique_ptr<History> history_;
   std::vector<Point> points_;  // save_point()s
