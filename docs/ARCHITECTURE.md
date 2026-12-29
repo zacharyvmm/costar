@@ -3227,6 +3227,12 @@ starting take the time the registers and the datasheet say, in virtual time. The
 clock tree is whole: a timer, a UART or the RTC runs at the rate that RCC's
 registers give it.
 
+**STM32F746G Discovery.** The `stm32f746g_disco` board has a 25 MHz crystal
+and 8 MiB of SDRAM at `0xC0000000` after FMC initialization. DMA2D can copy,
+convert and blend pixels. LTDC models scan timing and checks the frame buffer
+without displaying it. DCMI and SPDIFRX allow driver setup and stop the machine
+on capture. The touch controller and audio codec are absent.
+
 ### The families
 
 Families share a model wherever the hardware is the same, whatever the chips are
@@ -3237,7 +3243,7 @@ called: a chip file says which model a part has, and how it is laid out.
 | F0 | `nucleo_f072rb`, `nucleo_f091rc` | M0 | DMA channels with remap bits in SYSCFG, or `CSELR` (F091); a small ADC |
 | F1 | `nucleo_f103rb`, `stm32_min_dev` (F103C8) | M3 | `CRL`/`CRH` pins, AFIO, the RTC that is a counter, BKP, the first ADC; the USART, I2C, SPI, bxCAN and timers of the F4 |
 | F3 | `nucleo_f303re` | M4F | The F1's clocks and flash, ADCs with ranks |
-| F7 | `nucleo_f746zg`, `nucleo_f767zi` | M7 | The F4's clocks, flash, DMA, ADC, bxCAN, SDMMC and Ethernet; the newer USART and I2C with clocks of their own, LPTIM, QUADSPI |
+| F7 | `nucleo_f746zg`, `nucleo_f767zi`, `stm32f746g_disco` | M7 | The F4's clocks, flash, DMA, ADC, bxCAN, SDMMC and Ethernet; the newer USART and I2C with clocks of their own, LPTIM, QUADSPI |
 | G0 | `nucleo_g071rb`, `nucleo_g0b1re` | M0+ | EXTI with a pending register for each edge, DMAMUX, interrupts that parts share (`ITLINE`), RTC and TAMP; FDCAN (G0B1) |
 | G4 | `nucleo_g474re` | M4F | DMAMUX, five ADCs, four DACs, FDCAN, QUADSPI |
 | H7 | `nucleo_h743zi`, `nucleo_h753zi` | M7 | Three PLLs and three domains, two flash banks of 256-bit words, DMA behind DMAMUX, BDMA, MDMA, SPI with transfers of a set length, 16-bit ADCs, FDCAN, SDMMC and Ethernet with their own DMA, QUADSPI, semaphores |

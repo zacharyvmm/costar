@@ -53,6 +53,12 @@ void add_types(PeripheralTypes& types) {
   add("stm32-pwr-h7", make_pwr_h7);
   add("stm32-flash-f7", make_flash_f7, {"size_kb", "base", "program_us", "erase_percent", "reset_OPTCR"});
   add("stm32-flash-h7", make_flash_h7, {"size_kb", "base", "erase_percent"});
+  add("stm32-f746-fmc", make_f746_fmc, {"sdram_array"});
+  add("stm32-f746-sdram-window", make_f746_sdram_window);
+  add("stm32-f746-ltdc", make_f746_ltdc, {"hse_hz"});
+  add("stm32-f746-dma2d", make_f746_dma2d);
+  add("stm32-f746-dcmi", make_f746_dcmi);
+  add("stm32-f746-spdifrx", make_f746_spdifrx);
   add("stm32-syscfg-f7", make_syscfg_f7, {"cbr"});
   add("stm32-syscfg-h7", make_syscfg_h7);
   add("stm32-pwr", make_pwr_f4, {"over_drive", "reset_CR"});
