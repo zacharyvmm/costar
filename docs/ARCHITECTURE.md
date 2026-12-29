@@ -3220,6 +3220,21 @@ models, plants and inputs work as they do for Zephyr's costar drivers (§5).
 | SDIO, SDMMC | None: the card is part of the board (`card_mb`) |
 | QUADSPI | None: the flash chip is part of the board (`flash = "n25q128a"`) |
 
+By default, a v2 USART ignores writes to the baud rate register (`BRR`) while
+`CR1.UE` is set. Some firmware written for Renode sets the divisor after
+enabling the port. To accept that sequence on USART2, put this board file
+beside `nucleo_h753zi.toml` and select it in the scenario.
+
+```toml
+include = "nucleo_h753zi.toml"
+
+[peripheral.usart2]
+allow_brr_while_enabled = true
+```
+
+The new divisor applies from the next frame. A byte already on the wire
+finishes at the previous rate.
+
 ### Time
 
 Bit times, conversions, DMA, flash programming and erasing, and oscillators

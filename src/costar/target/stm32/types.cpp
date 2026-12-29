@@ -74,7 +74,7 @@ void add_types(PeripheralTypes& types) {
   add("stm32-spi-v2", make_spi_v2, {"cs", "loopback", "slave_hz"});
   add("stm32-spi-v3", make_spi_v3, {"cs", "loopback", "slave_hz", "fifo_bytes"});
   add("stm32-i2c", make_i2c, {"fltr", "slave_hz", "nack_others"});
-  add("stm32-usart-v2", make_usart_v2, {"fifo", "prescaler", "lpuart", "loopback", "line_errors"});
+  add("stm32-usart-v2", make_usart_v2, {"fifo", "prescaler", "lpuart", "loopback", "line_errors", "allow_brr_while_enabled"});
   add("stm32-i2c-v2", make_i2c_v2, {"slave_hz", "nack_others"});
   add("stm32-adc", make_adc, {"vref_mv", "temperature_channel", "vbat_divider", "f1", "f7"});
   add("stm32-adc-common", make_adc_common, {"single"});
