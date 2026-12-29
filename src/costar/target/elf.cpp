@@ -98,12 +98,81 @@ void read_segments(const Reader& file, ElfImage& image) {
   }
 }
 
+// Arm ABI addenda32, build attributes. Only the aeabi file scope describes
+// the whole image. Vendor data and section or symbol overrides can contain
+// arbitrary bytes, so skip them by their declared lengths.
+uint8_t arm_profile(const Reader& file, std::span<const uint8_t> section) {
+  using Bytes = std::span<const uint8_t>;
+  if (section.empty() || section.front() != 'A') return 0;
+  section = section.subspan(1);
+  const auto malformed = [&] { file.fail("has malformed Arm build attributes"); };
+  const auto uleb = [&](Bytes& bytes) -> uint32_t {
+    uint32_t value = 0;
+    for (unsigned shift = 0;; shift += 7) {
+      if (bytes.empty() || (shift == 28 && bytes.front() > 15)) malformed();
+      const uint8_t byte = bytes.front();
+      bytes = bytes.subspan(1);
+      value |= static_cast<uint32_t>(byte & 127) << shift;
+      if (byte < 128) return value;
+    }
+  };
+  const auto string = [&](Bytes& bytes) {
+    const auto end = std::ranges::find(bytes, 0);
+    if (end == bytes.end()) malformed();
+    const std::string_view value(reinterpret_cast<const char*>(bytes.data()), end - bytes.begin());
+    bytes = bytes.subspan(value.size() + 1);
+    return value;
+  };
+  // Length includes the tag (if any) and the length field itself.
+  const auto record = [&](Bytes& bytes, size_t tag_bytes) {
+    if (bytes.size() < 4) malformed();
+    const uint32_t size = Reader::word_in(bytes, 0);
+    if (size < tag_bytes + 4 || size - tag_bytes > bytes.size()) malformed();
+    const Bytes payload = bytes.subspan(4, size - tag_bytes - 4);
+    bytes = bytes.subspan(size - tag_bytes);
+    return payload;
+  };
+  uint8_t profile = 0;
+  while (!section.empty()) {
+    Bytes vendor = record(section, 0);
+    if (string(vendor) != "aeabi") continue;
+    while (!vendor.empty()) {
+      const size_t before = vendor.size();
+      const uint32_t scope = uleb(vendor);
+      Bytes attributes = record(vendor, before - vendor.size());
+      if (scope != 1) continue;  // Tag_File
+      while (!attributes.empty()) {
+        const uint32_t tag = uleb(attributes);
+        if (tag == 4 || tag == 5 || (tag >= 32 && tag % 2 != 0)) {
+          string(attributes);
+          continue;
+        }
+        const uint32_t value = uleb(attributes);
+        if (tag == 32) string(attributes);  // Tag_compatibility has both
+        if (tag == 7 && (value == 'A' || value == 'R' || value == 'S' || value == 'M')) {
+          profile = static_cast<uint8_t>(value);
+        }
+        // From Armv8 onward Tag_CPU_arch can imply the profile by itself.
+        if (tag == 6) {
+          if (value == 14 || (value >= 18 && value <= 20) || value == 22) profile = 'A';
+          if (value == 15) profile = 'R';
+        }
+      }
+    }
+  }
+  return profile;
+}
+
 void read_symbols(const Reader& file, ElfImage& image) {
   const uint32_t sections = file.word(32);
   const uint16_t size = file.half(46), count = file.half(48);
   std::vector<uint32_t> code_ends(count);  // by section, 0: it has no code
   for (uint16_t i = 0; i < count; ++i) {
     const uint64_t header = uint64_t{sections} + uint64_t{i} * size;
+    constexpr uint32_t kArmAttributes = 0x7000'0003;  // SHT_ARM_ATTRIBUTES
+    if (image.machine == ElfImage::kArm && file.word(header + 4) == kArmAttributes) {
+      image.arm_profile = arm_profile(file, file.range(file.word(header + 16), file.word(header + 20)));
+    }
     if ((file.word(header + 8) & kSectionCode) != 0) code_ends[i] = file.word(header + 12) + file.word(header + 20);
   }
   for (uint16_t i = 0; i < count; ++i) {

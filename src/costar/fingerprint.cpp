@@ -240,7 +240,8 @@ class Print {
     all(name, address, size, kind, module, code_end);
   }
   void put(const target::ElfImage& image) {
-    const auto& [machine, entry, segments, symbols, modules] = image;
+    const auto& [machine, arm_profile, entry, segments, symbols, modules] = image;
+    (void)arm_profile;  // checked when loading, no effect on execution
     all(machine, entry, segments, symbols, modules);
   }
   void put(const target::Hook& hook) { put_state(hook); }

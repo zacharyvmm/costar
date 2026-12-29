@@ -33,6 +33,7 @@ struct ElfImage {
   };
 
   uint16_t machine = 0;
+  uint8_t arm_profile = 0;  // Tag_CPU_arch_profile, zero if unknown
   uint32_t entry = 0;
   std::vector<Segment> segments;  // only those with bytes in the file
   std::vector<Symbol> symbols;    // by address; empty if stripped
