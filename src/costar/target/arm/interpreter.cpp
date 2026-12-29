@@ -677,7 +677,7 @@ bool CortexM::prepare_tier() {
                    std::ranges::none_of(watchpoints_, in_code);
     view.ram = view.rom = view.stack = {};
     view.stack_top = 1;  // no stack's
-    if (view.may_run && watchpoints_.empty()) {
+    if (view.may_run && watchpoints_.empty() && !cache_check_) {
       view.ram = tier_->window_for_stores([this](uint32_t address) { return allows_stores(address); });
       view.rom = tier_->window_for_loads([this](uint32_t address) { return allows(address, false, false); });
     }
@@ -698,7 +698,7 @@ void CortexM::prepare_stack() {
     tier_->context().stack = view.ram;
     return;
   }
-  if (!is_in(view.stack, top) && view.stack_top != s.r[13] && watchpoints_.empty()) {
+  if (!is_in(view.stack, top) && view.stack_top != s.r[13] && watchpoints_.empty() && !cache_check_) {
     view.stack = tier_->window_around(top, [this](uint32_t address) { return allows_stores(address); });
     view.stack_top = s.r[13];
   }

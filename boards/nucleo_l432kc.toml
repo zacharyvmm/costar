@@ -1,0 +1,12 @@
+# ST's NUCLEO-L432KC.
+#
+# LED: PB3, green.  Console: usart2 (PA2, PA15).  The Nano header's SPI is spi1 (PB3 to
+# PB5, or PA5 to PA7) with its chip select on PA4, its I2C is i2c1 (PB6, PB7).
+include = "chips/stm32l432xc.toml"
+
+[peripheral.rcc]
+hse_hz = 0  # not fitted
+lse_hz = 32_768
+
+[peripheral.spi1]
+cs = "gpioa.4"

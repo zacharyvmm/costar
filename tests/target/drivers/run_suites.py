@@ -1,19 +1,20 @@
-"""Run other people's firmware for STM32F4, nRF52 and RP2040 boards on costar: Zephyr's
-driver tests, or the examples of ST's STM32CubeF4 or of Raspberry Pi, all unmodified.
+"""Run other people's firmware for STM32, nRF52 and RP2040 boards on costar: Zephyr's
+driver tests, or the examples of ST's STM32Cube packages (F4, L4, G0, F1) or of
+Raspberry Pi, all unmodified.
 
     run_suites.py zephyr ZEPHYR   RUN_BOARD WORK [NAME...] [options]
-    run_suites.py cube   CUBE_F4  RUN_BOARD WORK [NAME...] [options]
+    run_suites.py cube   CUBE     RUN_BOARD WORK [NAME...] [options]
     run_suites.py pico   EXAMPLES RUN_BOARD WORK [NAME...] [options]
 
 ZEPHYR is a Zephyr tree whose west modules are installed; the compiler is the
-one ZEPHYR_TOOLCHAIN_VARIANT names.  CUBE_F4 is a clone of STM32CubeF4 with its
+one ZEPHYR_TOOLCHAIN_VARIANT names.  CUBE is a clone of STM32CubeF4, L4, G0 or F1 with its
 submodules; the compiler is arm-none-eabi-gcc.  EXAMPLES is a clone of
 pico-examples; PICO_SDK_PATH says where the SDK is.  RUN_BOARD is the built
 costar_run_board, WORK a directory for the builds, which are kept.  NAME is part
 of a suite's name.  --only build and --only run do one half of the work.
 
-With --renode, the Zephyr suites for stm32f4_disco also run on Renode's
-stm32f4_discovery, without the wires.
+With --renode, the Zephyr suites also run on Renode's platform for the board's chip,
+where it has one (RENODE_PLATFORMS), without the wires.
 
 Prints one line per suite; the consoles are in WORK/<suite>/costar.log.  Exit
 status: 0 if every suite passed on costar, 77 without a compiler.
@@ -47,6 +48,13 @@ def check(command, log, **options):
 
 
 class ZephyrTest:
+    CONSOLES = {"nucleo_g474re": "lpuart1", "nucleo_wb55rg": "usart1", "stm32_min_dev": "usart1"}
+
+    @staticmethod
+    def variants(suite, args):
+        boards = suite["board"] if isinstance(suite["board"], list) else [suite["board"]]
+        return [suite | {"board": board} for board in boards]
+
     def __init__(self, suite, args):
         # Zephyr may want the SoC too: "nrf52840dk/nrf52840".
         self.suite, self.args, self.board = suite, args, suite["board"].split("/")[0]
@@ -78,17 +86,30 @@ class ZephyrTest:
         check([*shlex.split(args.wrapper), "ninja", f"-j{args.threads}", "-C", work / "build"], work / "build.log", env=env)
 
     def options(self):
-        return ["--until", self.until, "--fail", FAILURE, "--ms", "60000", *self.suite.get("run", [])]
+        console = ["--console", self.CONSOLES[self.board]] if self.board in self.CONSOLES else []
+        return ["--until", self.until, "--fail", FAILURE, "--ms", "60000", *console, *self.suite.get("run", [])]
 
 
 class CubeExample:
     """An example and its board: the LED it reports on and its button."""
+    @staticmethod
+    def variants(suite, args):
+        """The same example in the projects of other boards too, as far as this package has them."""
+        project, example = suite["example"].split("/", 1)
+        others = [other if isinstance(other, dict) else {"project": other} for other in suite.get("also", [])]
+        return [suite | differs | {"example": f"{differs['project']}/{example}"} for differs in [{"project": project}, *others]
+                if (args.source / "Projects" / differs["project"]).exists()]
+
     PROJECTS = {
         "STM32F4-Discovery": ("stm32f4_disco", "gpiod.28", ("gpioa.16", 1)),
         "STM32F429ZI-Nucleo": ("nucleo_f429zi", "gpiob.16", ("gpioc.29", 1)),
         "STM32F411RE-Nucleo": ("nucleo_f411re", "gpioa.21", ("gpioc.29", 0)),
         "STM32F401RE-Nucleo": ("nucleo_f401re", "gpioa.21", ("gpioc.29", 0)),
+        "NUCLEO-L476RG": ("nucleo_l476rg", "gpioa.21", ("gpioc.29", 0)),
+        "NUCLEO-G071RB": ("nucleo_g071rb", "gpioa.21", ("gpioc.29", 0)),
+        "STM32F103RB-Nucleo": ("nucleo_f103rb", "gpioa.21", ("gpioc.29", 0)),
     }
+    CPUS = {"nucleo_g071rb": ["-mcpu=cortex-m0plus"], "nucleo_f103rb": ["-mcpu=cortex-m3"]}
     CONSOLES = {"nucleo_f429zi": "usart3"}
 
     def __init__(self, suite, args):
@@ -96,48 +117,60 @@ class CubeExample:
         project, *_, example = suite["example"].split("/")
         self.board, self.led, self.button = self.PROJECTS[project]
         self.name = f"{example}@{self.board}"
-        if "_LL/" in suite["example"]:
-            self.name = "LL_" + self.name
+        for kind in ("LL", "MIX"):  # which may have the same names
+            if f"_{kind}/" in suite["example"]:
+                self.name = f"{kind}_{self.name}"
         self.work = args.work / self.name.replace("@", "-")
         self.elf, self.peer = self.work / "example.elf", self.work / "peer.elf"
 
     def build(self):
-        ide = self.args.source / "Projects" / self.suite["example"] / "STM32CubeIDE"
+        example = self.args.source / "Projects" / self.suite["example"]
+        ide = example / "STM32CubeIDE"
+        if not ide.exists():  # System Workbench's, which is like it
+            ide = next(example.glob("SW4STM32/*/.project")).parent
         locations = [link.findtext("locationURI") or link.findtext("location")
                      for link in xml.etree.ElementTree.parse(ide / ".project").iter("link")]
-        sources = [self.resolve(ide, location) for location in locations if location.endswith(".c")]
+        sources = [self.resolve(ide, location) for location in locations if location.endswith((".c", ".s"))]
         sources += [path for path in sorted(ide.glob("[!RD]*/**/*")) if path.suffix in (".c", ".s")]
 
         # The last configuration is Release.
         release = list(xml.etree.ElementTree.parse(ide / ".cproject").iter("cconfiguration"))[-1]
         def values(option):
             return [value.get("value") for found in release.iter("option")
-                    if (found.get("superClass") or "").endswith("tool.c.compiler.option." + option)
+                    if re.search(r"\.c\.compiler\.option\." + option, found.get("superClass") or "")
                     for value in found.iter("listOptionValue")]
         # Relative to the configuration's directory, a sibling of the project file.
-        includes = [os.path.normpath(ide / "Release" / path.strip('"')) for path in values("includepaths")]
-        flags = ["-mcpu=cortex-m4", "-mthumb", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard", "-Os", "-g", "-w",
-                 "-ffunction-sections", "-fdata-sections", *[f"-D{name}" for name in values("definedsymbols")],
+        includes = [os.path.normpath(ide / "Release" / path.strip('"')) for path in values(r"include\.?paths")]
+        cpu = self.CPUS.get(self.board, ["-mcpu=cortex-m4", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard"])
+        flags = [*cpu, "-mthumb", "-Os", "-g", "-w",
+                 "-ffunction-sections", "-fdata-sections", *[f"-D{name}" for name in values(r"(definedsymbols|preprocessor\.def)") if name],
                  *[f"-I{path}" for path in includes]]
         script = next(ide.glob("*.ld"))
-        self.compile(self.elf, flags, sources, script)
+        main_flags = flags
+        if "peer_without" in self.suite and not self.peer_define(sources):
+            main_flags = [*flags, f"-D{self.suite['peer_without']}"]
+        self.compile(self.elf, main_flags, sources, script)
         if self.has_peer():
             self.compile(self.peer, *self.for_the_peer(flags, sources), script)
 
     def has_peer(self):
         return "peer_with" in self.suite or "peer_without" in self.suite
 
+    def peer_define(self, sources):
+        """Whether main.c has the #define of `peer_without`; some have it commented out."""
+        main = next(path for path in sources if path.name == "main.c").read_text(errors="replace")
+        return re.search(rf"^#define {self.suite['peer_without']}\b", main, re.M) is not None
+
     def for_the_peer(self, flags, sources):
-        """The other board's program is the same one with a #define more, or
-        with the one in main.c commented out, as the example's readme says."""
+        """The other board's program is the same one with a #define more or less,
+        as the example's readme says."""
         if "peer_with" in self.suite:
             return [*flags, f"-D{self.suite['peer_with']}"], sources
+        if not self.peer_define(sources):
+            return flags, sources
         original = next(path for path in sources if path.name == "main.c")
         edited = self.work / "peer_main.c"
-        text, found = re.subn(rf"^#define {self.suite['peer_without']}\b", r"// \g<0>", original.read_text(errors="replace"), flags=re.M)
-        if found != 1:
-            raise Failed(f"{original} has {found} #defines of {self.suite['peer_without']}")
-        edited.write_text(text)
+        edited.write_text(re.sub(rf"^#define {self.suite['peer_without']}\b", r"// \g<0>", original.read_text(errors="replace"), flags=re.M))
         return flags, [edited if path == original else path for path in sources]
 
     def compile(self, elf, flags, sources, script):
@@ -152,7 +185,7 @@ class CubeExample:
 
     @staticmethod
     def resolve(ide, location):
-        up, path = re.fullmatch(r"PARENT-(\d+)-PROJECT_LOC/(.*)", location).groups()
+        up, path = re.fullmatch(r"(?:\$%7B)?PARENT-(\d+)-PROJECT_LOC(?:%7D)?/(.*)", location).groups()
         return ide.parents[int(up) - 1] / path
 
     def options(self):
@@ -180,6 +213,10 @@ class CubeExample:
 class PicoExample:
     """One of Raspberry Pi's examples.  All share one build directory."""
     board = "rpi_pico"
+
+    @staticmethod
+    def variants(suite, args):
+        return [suite]
 
     def __init__(self, suite, args):
         self.suite, self.args = suite, args
@@ -243,12 +280,22 @@ def cases(console):
     return f" ({counts})" if counts else ""
 
 
+# Renode's own platforms for these chips.
+RENODE_PLATFORMS = {
+    "stm32f4_disco": "boards/stm32f4_discovery-kit.repl",
+    "nucleo_f103rb": "cpus/stm32f103.repl",
+    "nucleo_g071rb": "cpus/stm32g0.repl",
+    "nucleo_f072rb": "cpus/stm32f072.repl",
+    "nucleo_l073rz": "cpus/stm32l072.repl",
+}
+
+
 def run_on_renode(test, args):
     log = test.work / "renode.log"
     log.unlink(missing_ok=True)
     script = test.work / "costar.resc"
     script.write_text(f"""mach create
-machine LoadPlatformDescription @platforms/boards/stm32f4_discovery-kit.repl
+machine LoadPlatformDescription @platforms/{RENODE_PLATFORMS[test.board]}
 sysbus.usart2 CreateFileBackend @{log} true
 sysbus LoadELF @{test.elf}
 emulation RunFor "60"
@@ -280,7 +327,7 @@ def run(test, args):
         passed, result = run_on_costar(test, args)
     except Failed as problem:
         return test.name, False, str(problem), ""
-    on_renode = args.renode and args.kind == "zephyr" and test.board == "stm32f4_disco"
+    on_renode = args.renode and args.kind == "zephyr" and test.board in RENODE_PLATFORMS
     return test.name, passed, result, run_on_renode(test, args) if on_renode else ""
 
 
@@ -309,7 +356,10 @@ def main():
         PicoExample.configure(args)
         args.jobs = 1  # ninja works for one of them at a time
     kind = {"zephyr": ZephyrTest, "cube": CubeExample, "pico": PicoExample}[args.kind]
-    tests = [kind(suite, args) for suite in tomllib.loads((HERE / f"{args.kind}.toml").read_text())["suite"]]
+    suites = tomllib.loads((HERE / f"{args.kind}.toml").read_text())["suite"]
+    tests = []
+    for suite in suites:
+        tests += [kind(variant, args) for variant in kind.variants(suite, args)]
     tests = [test for test in tests if not args.names or any(name in test.name for name in args.names)]
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:

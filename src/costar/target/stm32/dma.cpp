@@ -1,4 +1,5 @@
 #include "costar/target/stm32/dma.hpp"
+#include "costar/target/stm32/rcc.hpp"
 
 #include <algorithm>
 #include <format>
@@ -59,18 +60,21 @@ Registers table() {
 }  // namespace
 
 Dma::Dma(Chip& chip, const PeripheralSpec& spec)
-    : Model(chip, spec, table()), copies_memory_(flag_param(spec, "memory_to_memory", false)) {
+    : DmaController(chip, spec, table()), copies_memory_(flag_param(spec, "memory_to_memory", false)) {
   for (unsigned s = 0; s < 8; ++s) {
     const std::string key = std::format("stream{}", s);
     requests_[s] = words(text_param(spec, key, "- - - - - - - -"));
-    if (requests_[s].size() != 8) throw std::invalid_argument(name() + ": " + key + " needs a request for each of 8 channels");
+    if (requests_[s].size() == 16) channel_bits_ = 4;
+    if (requests_[s].size() != 8 && requests_[s].size() != 16) {
+      throw std::invalid_argument(name() + ": " + key + " needs a request for each of 8 or 16 channels");
+    }
   }
 }
 
 std::vector<Dma::Route> Dma::routes(std::string_view request) const {
   std::vector<Route> found;
   for (unsigned stream = 0; stream < 8; ++stream) {
-    for (unsigned channel = 0; channel < 8; ++channel) {
+    for (unsigned channel = 0; channel < requests_[stream].size(); ++channel) {
       std::string_view joined = requests_[stream][channel];
       while (!joined.empty()) {
         const size_t plus = joined.find('+');
@@ -131,7 +135,7 @@ void Dma::on_write(uint32_t reg, uint32_t value) {
 }
 
 void Dma::write_control(unsigned stream, uint32_t value) {
-  value &= 0x0FFF'FFFF;
+  value &= channel_bits_ == 4 ? 0x1FFF'FFFF : 0x0FFF'FFFF;
   const uint32_t before = control(stream);
   if ((before & kEnable) != 0) {
     if ((value & kEnable) != 0) {
@@ -251,7 +255,7 @@ void Dma::pulse_request(Route route) {
 
 bool Dma::running(Route route) const {
   const uint32_t control = this->control(route.stream);
-  return (control & kEnable) != 0 && bits(control, 25, 3) == route.channel;
+  return works() && (control & kEnable) != 0 && channel_of(control) == route.channel;
 }
 
 uint32_t Dma::remaining(Route route) const { return running(route) ? reg_(at(route.stream, SNDTR)) : 0; }
@@ -264,13 +268,13 @@ void Dma::finish(Route route) {
 
 // Serve every stream that has a request, until none has.
 void Dma::serve() {
-  if (serving_ || clock_hz() == 0) return;
+  if (serving_ || clock_hz() == 0 || (rcc() != nullptr && rcc()->changes_clocks())) return;
   serving_ = true;
   for (uint32_t served = 0;; ++served) {
     int best = -1;
     for (unsigned s = 0; s < 8; ++s) {
       const uint32_t control = this->control(s);
-      if ((control & kEnable) == 0 || (streams_[s].requested & bit(bits(control, 25, 3))) == 0) continue;
+      if ((control & kEnable) == 0 || (streams_[s].requested & bit(channel_of(control))) == 0) continue;
       if (direction(control) == kMemoryToMemory) continue;
       if (best < 0 || bits(control, 16, 2) > bits(this->control(static_cast<unsigned>(best)), 16, 2)) best = static_cast<int>(s);
     }
@@ -289,7 +293,7 @@ void Dma::serve() {
 // One request: a burst of items.
 void Dma::serve(unsigned stream) {
   Stream& s = streams_[stream];
-  const uint32_t channel = bit(bits(control(stream), 25, 3));
+  const uint32_t channel = bit(channel_of(control(stream)));
   if ((s.pulsed & channel) != 0) {
     s.pulsed &= ~channel;
     s.requested &= ~channel;
@@ -309,7 +313,7 @@ bool Dma::move_item(unsigned stream) {
 bool Dma::from_peripheral(unsigned stream) {
   Stream& s = streams_[stream];
   const uint32_t size = peripheral_size(control(stream));
-  if (!chip_.dma_read(s.peripheral, std::span(s.fifo).subspan(s.fill, size))) return false;
+  if (!bus_read(s.peripheral, std::span(s.fifo).subspan(s.fill, size))) return false;
   s.fill += size;
   const uint32_t fifo_control = reg_(at(stream, SFCR));
   const uint32_t threshold = (fifo_control & kFifoMode) != 0 ? 4 * (bits(fifo_control, 0, 2) + 1) : size;
@@ -324,7 +328,7 @@ bool Dma::to_peripheral(unsigned stream) {
   std::copy_n(s.fifo.begin(), size, item.begin());
   std::copy(s.fifo.begin() + size, s.fifo.end(), s.fifo.begin());
   s.fill -= size;
-  return chip_.dma_write(s.peripheral, std::span(item).first(size));
+  return bus_write(s.peripheral, std::span(item).first(size));
 }
 
 // Empty the FIFO into memory, in units of the memory's size; `everything`
@@ -337,7 +341,7 @@ bool Dma::write_memory(unsigned stream, bool everything) {
   bool good = true;
   while (good && (s.fill - done >= size || (everything && done < s.fill))) {
     const uint32_t part = std::min(size, s.fill - done);
-    good = chip_.dma_write(s.memory, std::span<const uint8_t>(s.fifo).subspan(done, part));
+    good = bus_write(s.memory, std::span<const uint8_t>(s.fifo).subspan(done, part));
     if ((control & kMemoryIncrement) != 0) s.memory += size;
     done += part;
   }
@@ -352,7 +356,7 @@ bool Dma::read_memory(unsigned stream, uint32_t bytes) {
   const uint32_t control = this->control(stream);
   const uint32_t size = memory_size(control, reg_(at(stream, SFCR)));
   while (s.fill < bytes) {
-    if (!chip_.dma_read(s.memory, std::span(s.fifo).subspan(s.fill, size))) return false;
+    if (!bus_read(s.memory, std::span(s.fifo).subspan(s.fill, size))) return false;
     if ((control & kMemoryIncrement) != 0) s.memory += size;
     s.fill += size;
   }
@@ -409,17 +413,16 @@ void Dma::bus_error(unsigned stream) {
 void Dma::schedule_copy() {
   bool copying = false;
   for (unsigned s = 0; s < 8; ++s) copying |= enabled(s) && direction(control(s)) == kMemoryToMemory;
-  if (!copying) {
+  if (!copying || clock_hz() == 0) {
     next_copy_ = kNever;
   } else if (next_copy_ == kNever) {
-    next_copy_ = chip_.now() + ticks_to_ns(kCyclesPerFifo, std::max<uint64_t>(clock_hz(), 1));
+    next_copy_ = time_add(chip_.now(), ticks_to_ns(kCyclesPerFifo, clock_hz()));
   }
   chip_.schedule(*this, next_copy_);
 }
 
 void Dma::on_time() {
   next_copy_ = kNever;
-  if (clock_hz() == 0) return;
   for (unsigned s = 0; s < 8; ++s) {
     if (enabled(s) && direction(control(s)) == kMemoryToMemory) copy_chunk(s);
   }
@@ -438,10 +441,10 @@ void Dma::copy_chunk(unsigned stream) {
 // ── Request lines ─────────────────────────────────────────────────────
 
 void DmaRequest::connect(Chip& chip, std::string_view request) {
-  for (const char* controller : {"dma1", "dma2"}) {
-    auto* dma = dynamic_cast<Dma*>(chip.find(controller));
+  for (const char* controller : {"dma1", "dma2", "dmamux1", "dmamux2"}) {
+    auto* dma = dynamic_cast<DmaController*>(chip.find(controller));
     if (dma == nullptr) continue;
-    for (const Dma::Route route : dma->routes(request)) targets_.push_back({dma, route});
+    for (const DmaController::Route route : dma->routes(request)) targets_.push_back({dma, route});
   }
 }
 

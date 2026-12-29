@@ -10,8 +10,32 @@
 
 namespace costar::target::stm32 {
 
+// What a peripheral's request lines lead to: a DMA controller whose streams
+// serve fixed requests, or a multiplexer (DMAMUX) in front of one.
+class DmaController : public Model {
+ public:
+  struct Route {
+    unsigned stream;
+    unsigned channel;
+  };
+  // Where the request `name` goes.
+  virtual std::vector<Route> routes(std::string_view request) const = 0;
+
+  // A request line of a peripheral.  A level is served for as long as it is
+  // high; a pulse once, and only if its stream is running.
+  virtual void set_request(Route route, bool level) = 0;
+  virtual void pulse_request(Route route) = 0;
+  // Items left if this request's stream is running, else 0.
+  virtual uint32_t remaining(Route route) const = 0;
+  // The peripheral that controls the flow (SDIO) sent its last item.
+  virtual void finish(Route route) { (void)route; }
+
+ protected:
+  using Model::Model;
+};
+
 // The DMA controller of the F2, F4 and F7 (RM0090 ch. 10): 8 streams, each
-// serving one of 8 request channels, with FIFOs, circular and double-buffer
+// serving one of 8 request channels (of 16 on some F7s), with FIFOs, circular and double-buffer
 // modes, and memory-to-memory copies on the second controller.
 //
 // A transfer happens at the instant of its request.  A memory-to-memory copy
@@ -20,28 +44,18 @@ namespace costar::target::stm32 {
 //
 // Board: `irqs` are the streams' lines.  `memory_to_memory` says whether the
 // controller can copy memory (only DMA2 can).  Parameters `stream0` to `stream7`
-// give the request on each channel as in the manual's table, eight words
-// each: "spi3_rx i2c1_rx tim4_ch1 - ...".  "+" joins requests that share a
+// give the request on each channel as in the manual's table, 8 or 16
+// words each: "spi3_rx i2c1_rx tim4_ch1 - ...".  "+" joins requests that share a
 // channel.
-class Dma final : public Model {
+class Dma final : public DmaController {
  public:
   Dma(Chip& chip, const PeripheralSpec& spec);
 
-  struct Route {
-    unsigned stream;
-    unsigned channel;
-  };
-  // Where the request `name` goes.
-  std::vector<Route> routes(std::string_view request) const;
-
-  // A request line of a peripheral.  A level is served for as long as it is
-  // high; a pulse once, and only if its stream is running.
-  void set_request(Route route, bool level);
-  void pulse_request(Route route);
-  // Items left if this request's stream is running, else 0.
-  uint32_t remaining(Route route) const;
-  // The peripheral that controls the flow (SDIO) sent its last item.
-  void finish(Route route);
+  std::vector<Route> routes(std::string_view request) const override;
+  void set_request(Route route, bool level) override;
+  void pulse_request(Route route) override;
+  uint32_t remaining(Route route) const override;
+  void finish(Route route) override;
 
  private:
   struct Stream {
@@ -61,10 +75,10 @@ class Dma final : public Model {
   void on_write(uint32_t reg, uint32_t value) override;
   void on_reset() override;
   void on_time() override;
-  void on_clock() override {
-    schedule_copy();
-    serve();
-  }
+  void on_clock() override { schedule_copy(); }
+  void clocks_settled() override { serve(); }
+  std::vector<Time*> deadlines() override { return {&next_copy_}; }
+  void deadlines_moved() override { schedule_copy(); }
   void on_state(StateIo& io) override {
     for (Stream& s : streams_) {
       io(s.reload, s.peripheral, s.memory, s.fifo, s.fill, s.requested, s.pulsed, s.moved, s.last_item);
@@ -72,6 +86,7 @@ class Dma final : public Model {
     io(next_copy_);
   }
 
+  unsigned channel_of(uint32_t control) const { return bits(control, 25, channel_bits_); }
   uint32_t& control(unsigned stream);
   uint32_t control(unsigned stream) const;
   uint32_t& count(unsigned stream);
@@ -100,6 +115,7 @@ class Dma final : public Model {
 
   const bool copies_memory_;
   std::array<std::vector<std::string>, 8> requests_;  // by stream, then channel
+  unsigned channel_bits_ = 3;
   std::array<Stream, 8> streams_{};
   Time next_copy_ = kNever;
   bool serving_ = false;  // within serve(): requests that change now are seen by its loop
@@ -108,7 +124,7 @@ class Dma final : public Model {
 // One request line of a peripheral, connected to the streams that name it.
 class DmaRequest {
  public:
-  // From Model::connect(): the board's `dma1` and `dma2` know "usart2_tx".
+  // From Model::connect(): the board's DMA controllers know "usart2_tx".
   void connect(Chip& chip, std::string_view request);
   void set(bool level);
   void pulse();
@@ -120,8 +136,8 @@ class DmaRequest {
 
  private:
   struct Target {
-    Dma* dma;
-    Dma::Route route;
+    DmaController* dma;
+    DmaController::Route route;
   };
   std::vector<Target> targets_;
   bool level_ = false;

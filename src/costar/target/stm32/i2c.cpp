@@ -12,7 +12,7 @@
 // As a slave, it takes requests for its own addresses and answers when firmware
 // has handled them, with the bus running at slave_hz.  Turned off or reset in the
 // middle of a request, it lets go of the bus: the master reads 1s, or finds its
-// byte refused.
+// byte refused.  As a master in a transaction, it ends that with a stop.
 //
 // SMBus and PEC are unsupported.  Nobody else's transfers cause BUSY, and
 // arbitration is never lost.
@@ -90,7 +90,14 @@ class I2c final : public Model {
     receive_dma_.connect(chip_, name() + "_rx");
   }
 
+  // As a master in a transaction: whoever acknowledged its address, or is about to, gets a stop.
+  void end_transaction() {
+    const bool refused = !awaiting_ && status_ != COSTAR_I2C_ACK;
+    if ((open_ || bus_ == Bus::Address) && !refused) request(COSTAR_I2C_MSG_STOP, std::nullopt, 0);
+  }
+
   void on_reset() override {
+    end_transaction();
     if (slave_ != Slave::Off) {
       const bool only_reads = (message_flags_ & COSTAR_I2C_MSG_READ) != 0 && position_ == request_.size();
       if (only_reads) reply_.resize(reply_.size() + left_, 0xFF);
@@ -187,7 +194,7 @@ class I2c final : public Model {
 
   void begin(Bus what, unsigned bits, Time at) {
     bus_ = what;
-    done_at_ = at + bits * bit_time();
+    done_at_ = time_add(at, bits * bit_time());
     schedule_next();
   }
 
@@ -373,7 +380,7 @@ class I2c final : public Model {
   void serve_master(Frame request, uint16_t address) {
     if (request.size() < COSTAR_I2C_REQUEST_HEADER + COSTAR_I2C_MESSAGE_HEADER) return;
     const bool only_stop = (request[3] & COSTAR_I2C_MSG_STOP) != 0 && request[4] == 0 && request[5] == 0;
-    if (slave_ != Slave::Off && only_stop && address == (request_[0] << 8 | request_[1])) {
+    if (works() && slave_ != Slave::Off && only_stop && address == (request_[0] << 8 | request_[1])) {
       // The master has given up waiting for the byte that is on the bus.
       slave_ = Slave::Off;
       done_at_ = kNever;
@@ -381,7 +388,7 @@ class I2c final : public Model {
       slave_stopped();
       return schedule_next();
     }
-    if (slave_ != Slave::Off || !answers(address)) {
+    if (!works() || slave_ != Slave::Off || !answers(address)) {
       if (nack_others_) chip_.send(name(), {request[0], request[1], request[2], COSTAR_I2C_NACK_ADDRESS});
       return;
     }
@@ -390,6 +397,9 @@ class I2c final : public Model {
     position_ = COSTAR_I2C_REQUEST_HEADER;
     const bool goes_on = (reg_(SR2) & kBusy) != 0;  // the last request held the bus
     if (!goes_on) message_flags_ = 0;
+    // A read from a 10-bit address begins with a write of all of it, so it matches twice.
+    const bool only_read = (address & COSTAR_I2C_ADDR_10_BITS) != 0 && (request_[COSTAR_I2C_REQUEST_HEADER] & COSTAR_I2C_MSG_READ) != 0;
+    if (!goes_on && only_read) request_.insert(request_.begin() + COSTAR_I2C_REQUEST_HEADER, {COSTAR_I2C_MSG_RESTART, 0, 0});
     if (address == 0) reg_(SR2) |= kGeneralCallSeen;
     if (bits(reg_(OAR2), 0, 1) != 0 && address == bits(reg_(OAR2), 1, 7)) reg_(SR2) |= kSecondAddress;
     next_message(!goes_on);
@@ -418,7 +428,8 @@ class I2c final : public Model {
 
   void next_byte() {
     if (left_ == 0) {
-      if ((message_flags_ & COSTAR_I2C_MSG_STOP) != 0) slave_stopped();
+      const bool addressed = (reg_(SR2) & kBusy) != 0;  // or the stop is another's
+      if ((message_flags_ & COSTAR_I2C_MSG_STOP) != 0 && addressed) slave_stopped();
       return next_message(false);
     }
     if ((message_flags_ & COSTAR_I2C_MSG_READ) != 0) {
@@ -437,7 +448,7 @@ class I2c final : public Model {
       }
       slave_ = Slave::Take;
     }
-    done_at_ = chip_.now() + ticks_to_ns(9, slave_hz_);
+    done_at_ = time_add(chip_.now(), ticks_to_ns(9, slave_hz_));
     schedule_next();
   }
 
@@ -464,7 +475,9 @@ class I2c final : public Model {
       gave_ = true;
       reply_.push_back(shift_);
     } else {
-      store(request_[position_++]);
+      // A fault on the wire can make a message longer than the request it is in.
+      store(position_ < request_.size() ? request_[position_] : 0);
+      ++position_;
       if ((reg_(CR1) & kAck) == 0) {
         slave_stopped();
         return answer(COSTAR_I2C_NACK_DATA);
@@ -507,6 +520,9 @@ class I2c final : public Model {
     update();
   }
 
+  // An answer that comes meanwhile waits for that too (schedule_next).
+  std::vector<Time*> deadlines() override { return {&done_at_}; }
+  void deadlines_moved() override { schedule_next(); }
   void on_clock() override { update(); }
 
   void update() {

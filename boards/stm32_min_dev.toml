@@ -1,0 +1,13 @@
+# The minimal development board with an STM32F103C8, also known as the Blue Pill,
+# which Zephyr calls stm32_min_dev.
+#
+# LED: PC13 on most boards, lit when low (PB12 on the "black" ones).  Console: usart1
+# (PA9, PA10).
+include = "chips/stm32f103x8.toml"
+
+[peripheral.rcc]
+hse_hz = 8_000_000
+lse_hz = 32_768
+
+[peripheral.spi1]
+cs = "gpioa.4"

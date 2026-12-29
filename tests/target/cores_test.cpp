@@ -103,6 +103,33 @@ class Own final : public Peripheral {
   uint32_t accesses = 0;
 };
 
+// Power control whose own registers have no clock while the chip sleeps deeply, and that ends
+// such a sleep by an interrupt, line 9, some time after the first word was written.
+class PowerControl final : public Peripheral {
+ public:
+  static constexpr uint32_t kBase = 0x4002'0000, kStore = kBase + 4;
+  PowerControl(Chip& chip, std::string name, unsigned sleeper) : Peripheral(chip, std::move(name)), sleeper_(sleeper) {}
+  uint32_t read(uint32_t, unsigned) override { return stored; }
+  void write(uint32_t offset, uint32_t value, unsigned) override {
+    if (stopped_) return;
+    if (offset == 0) chip_.schedule(*this, chip_.now() + value); else stored += value;
+  }
+  void on_time() override { chip_.set_irq_of(sleeper_, 9, true); }
+  void core_sleeps(bool deeply) override {
+    stopped_ = deeply;
+    ++changes;
+  }
+  void reset() override { stopped_ = false; }
+  void state(StateIo& io) override { io(stopped_, stored); }
+
+  unsigned changes = 0;
+  uint32_t stored = 0;
+
+ private:
+  const unsigned sleeper_;
+  bool stopped_ = false;
+};
+
 // Two Cortex-M cores at 1 GHz with the same memory.  The first starts from the
 // vectors at 0, the second from those at 0x800, once it is let.  A third one, if
 // there is one, starts with the first, from those at 0xC00.
@@ -132,7 +159,11 @@ struct Pair {
                          {.type = "control", .name = "control", .base = kReleases, .size = 0x400},
                          {.type = "flasher", .name = "flasher", .base = kFlashWord, .size = 0x400},
                          {.type = "own", .name = "own", .base = kRam - 0x400, .size = 0x400}};
+    if (sleeper) board.peripherals.push_back({.type = "power", .name = "power", .base = PowerControl::kBase, .size = 0x400});
     types = catalog();
+    types.peripherals["power"] = [this](Chip& chip, const PeripheralSpec& spec) {
+      return std::make_unique<PowerControl>(chip, spec.name, *sleeper);
+    };
     types.peripherals["probe"] = [](Chip& chip, const PeripheralSpec& spec) { return std::make_unique<Probe>(chip, spec.name); };
     types.peripherals["control"] = [](Chip& chip, const PeripheralSpec& spec) {
       return std::make_unique<Control>(chip, spec.name);
@@ -166,6 +197,7 @@ struct Pair {
   Time quantum;
   std::string second;
   bool single = false;  // without the second
+  std::optional<unsigned> sleeper = {};  // the core that PowerControl wakes; without it there is none
   bool third = false;
   uint32_t second_starts = 0x800;  // where its vectors are
   std::vector<uint32_t> vectors[3];
@@ -1980,4 +2012,45 @@ TEST_CASE("cores: a private memory is that core's only") {
   CHECK(system.bus(1).peek(kRam + 4, 4) == 7);
   CHECK(system.bus(0).peek(kRam + 8, 4) == 0x0403'0201);
   CHECK(system.bus(1).peek(kRam + 8, 4) == 0x0403'0201);
+}
+
+// ── Deep sleep ────────────────────────────────────────────────────────
+
+// Whatever wakes a core, and however long the slices are, the chip is awake before its next instruction.
+// With several cores the chip's power control isn't told of one's sleep, so that the parts that all
+// of them use go on.
+TEST_CASE("cores: what an interrupt out of deep sleep does first reaches parts that sleep stopped") {
+  constexpr uint32_t kScr = 0xE000'ED10;
+  constexpr Time kToEachEvent = kNever;
+  for (const unsigned sleeper : {0u, 1u}) {
+    std::vector<uint8_t> expected;
+    for (const bool alone : {true, false}) {
+      if (alone && sleeper == 1) continue;
+      expected.clear();
+      for (const Time slice : {Time{0}, Time{1}, Time{7}, Time{1000}, kToEachEvent}) {
+        CAPTURE(sleeper);
+        CAPTURE(alone);
+        CAPTURE(slice);
+        Pair pair(64);
+        pair.single = alone;
+        pair.sleeper = sleeper;
+        const Code sleeps = Code().poke(kScr, 4).poke(kIser, 1u << 9).poke(PowerControl::kBase, 1000).set(4, PowerControl::kStore).set(5, 1).wait_for_interrupt().stay();
+        pair.at(sleeper, 1, sleeps).at(sleeper, 16 + 9, Code().store(5, 4).poke(kIser + 0x80, 1u << 9).give_back());
+        if (sleeper == 1) pair.at(0, 1, Code().poke(kReleases, 1).stay());
+        else if (!alone) pair.at(1, 1, Code().stay());
+        System& system = pair.start();
+        const auto& power = *dynamic_cast<PowerControl*>(system.find("power"));
+        if (slice == kToEachEvent) {
+          while (system.now() < 5000) system.run(std::clamp<Time>(system.next_event(), system.now() + 1, 5000));
+        } else {
+          pair.run(5000, slice);
+        }
+        CHECK(power.stored == 1);
+        CHECK(power.changes == (alone ? 2 : 0));
+        const std::vector<uint8_t> state = system.save();
+        if (expected.empty()) expected = state;
+        CHECK(difference(expected, state) == "");
+      }
+    }
+  }
 }

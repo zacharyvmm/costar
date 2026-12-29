@@ -8,7 +8,9 @@
 //     --fail TEXT        this (exit 1)
 //     --steady MS        stop only when --until's text has been the last change
 //                        for MS: a LED that blinks first and then stays on
-//     --expect S=LOW:HIGH  at the end the word at symbol S is in this range
+//     --no-sooner MS     --until's text must not come before this: the firmware
+//                        was asleep for as long
+//     --expect S=LOW:HIGH  at the end the variable S, a word or less, is in this range
 //     --ms N             stop after N ms of virtual time (10000; exit 3 with --until)
 //     --set PART.KEY=V   set a parameter of a part: a number, true, false or
 //                        text, as in "gpioc.jumpers=1:gpiob.2"; or "core.hz"
@@ -101,6 +103,7 @@ struct Options {
   std::vector<Pwm> pwms;  // and --signal's
   std::vector<Expected> expected;
   uint64_t steady_ms = 0;
+  uint64_t no_sooner_ms = 0;
 };
 
 struct Terminal : Outside {
@@ -290,6 +293,7 @@ int run(int argc, char** argv) {
     else if (option == "--type") options.typed.push_back(split(value, '='));
     else if (option == "--watch") options.watched.push_back(parse_register(value));
     else if (option == "--steady") options.steady_ms = std::stoull(value);
+    else if (option == "--no-sooner") options.no_sooner_ms = std::stoull(value);
     else if (option == "--expect") {
       const auto [symbol, range] = split(value, '=');
       const auto [low, high] = split(range, ':');
@@ -406,7 +410,10 @@ int run(int argc, char** argv) {
       settled_at = is_last ? system.now() + options.steady_ms * 1'000'000 : kNever;
       settled_changes = terminal.all_changes;
     }
-    if (settled_at <= system.now()) { status = 0; break; }
+    if (settled_at <= system.now()) {
+      status = system.now() < options.no_sooner_ms * 1'000'000 ? 1 : 0;
+      break;
+    }
   }
   if (system.status().value_or(0) != 0 || (peer && peer->status().value_or(0) != 0)) status = 1;
   if (to_type != options.typed.end()) {
@@ -416,7 +423,8 @@ int run(int argc, char** argv) {
   for (const auto& [name, low, high] : options.expected) {
     const ElfImage::Symbol* symbol = firmware.find(name);
     uint32_t value = 0;
-    if (symbol == nullptr || !system.bus().read(symbol->address, 4, value)) throw std::runtime_error("no variable " + name);
+    const unsigned width = symbol != nullptr && (symbol->size == 1 || symbol->size == 2) ? symbol->size : 4;
+    if (symbol == nullptr || !system.bus().read(symbol->address, width, value)) throw std::runtime_error("no variable " + name);
     std::printf("%s = %u\n", name.c_str(), value);
     if (value < low || value > high) status = 1;
   }

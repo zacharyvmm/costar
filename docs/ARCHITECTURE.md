@@ -20,7 +20,7 @@ one.
 | Bare-metal images | implemented |
 | Devices, wires, plants | implemented |
 | Device models (parts on a bus, answered on the host) | implemented (I2C registers, I2C EEPROM, SPI NOR flash) |
-| Target binaries (Arm, RISC-V ELF files) beside images built for the host | implemented: RISC-V and Cortex-M cores (§15), STM32F4 (§16), nRF52 (§18) and RP2040 boards (§20). Eight systems other than Zephyr run on them unmodified (§19) |
+| Target binaries (Arm, RISC-V ELF files) beside images built for the host | implemented: RISC-V and Cortex-M cores (§15), STM32 (§16), nRF52 (§18) and RP2040 boards (§20). Eight systems other than Zephyr run on them unmodified (§19) |
 | Scenarios, CLI, trace output (filters, JSON lines, Perfetto), overrides and sweeps | implemented |
 | Sessions, gRPC server | implemented |
 | Python client, pytest plugin | implemented |
@@ -32,7 +32,7 @@ one.
 | CPU time for instrumented code, at a per-machine speed | implemented (opt-in) |
 | Busy loops on volatile and atomic memory (`YIELD_ON_VOLATILE`) | implemented (opt-in; a compiler plugin) |
 | Watchdog devices that reboot unfed firmware | implemented |
-| STM32F4 boards at register level, for target binaries (§16) | implemented (F401, F405/F407, F411, F429, F446) |
+| STM32 boards at register level, for target binaries (§16) | implemented (F401, F405/F407, F411, F429, F446, F072, F091, F103, F303, G071, G0B1, G474, L073, L432, L476, WB55 without its radio) |
 | nRF52 boards at register level (§18), and radio between machines (§6) | implemented (nRF52840, nRF52832; Bluetooth LE, IEEE 802.15.4) |
 | Several cores in one chip (§15) | implemented, for cores of one architecture |
 | Raspberry Pi Pico at register level (§20) | implemented (RP2040, without USB) |
@@ -1475,7 +1475,7 @@ what `test --artifacts` leaves of a scenario that failed.
   process; seek and clones replay it instead (§8). Real-time runs with bridges
   can't be saved either, since the other end isn't in the file.
 - The file is for the costar that wrote it, on the same kind of computer: it has the
-  version of its format (6) and of costar, the byte order and word size, and a
+  version of its format (7) and of costar, the byte order and word size, and a
   checksum. Another's is an error.
 - It is for a run that would have come to the same point and goes on the same way.
   `fingerprint.*` says what that depends on, and the file has a digest of each part:
@@ -2191,9 +2191,11 @@ In costar_legacy:
     reset values with the models.
   - `COSTAR_ZEPHYR_BASE` (and `COSTAR_HAL_STM32`, if Zephyr's `hal_stm32` module
     is elsewhere) also compares the shipped boards with Zephyr's
-    devicetrees.
+    devicetrees. Without that module only Nordic's boards can be compared, and the
+    test counts as skipped.
   - `COSTAR_STM32_DRIVER_TESTS=ON` runs Zephyr's driver tests, and with
-    `COSTAR_CUBE_F4` (a clone of STM32CubeF4 with its submodules) ST's examples.
+    `COSTAR_CUBE_F4`, `_F1`, `_G0` or `_L4` (a clone of STM32CubeF4 and so on, with its
+    submodules) ST's examples.
     They need `arm-none-eabi-gcc`, and about half an hour.
 
 - **Sanitizers and coverage** (`COSTAR_SANITIZE=address,undefined`,
@@ -3060,9 +3062,9 @@ follow the architecture where it doesn't, and the generator avoids them:
 
 A target binary, the ELF that would be flashed, runs on a board: a core, memories
 and peripherals at the chip's addresses. costar ships the STM32F4 Discovery
-(`stm32f4_disco`) and the Nucleo boards F401RE, F411RE, F429ZI and F446RE
-(`nucleo_f401re`, ...). Firmware needs no changes and no knowledge of costar: ST's
-HAL and Zephyr's drivers run as they are.
+(`stm32f4_disco`), the Blue Pill (`stm32_min_dev`) and Nucleo boards of eight families
+(`nucleo_f401re`, ...; "The families" below). Firmware needs no changes and no
+knowledge of costar: ST's HAL and Zephyr's drivers run as they are.
 
 ### Board files
 
@@ -3086,7 +3088,8 @@ remove = true               # a part this board doesn't have
 - Tables with the same name are merged, key by key; the including file wins.
 - Errors name the file and line. So do overlapping addresses and unknown keys; a
   parameter that a peripheral type doesn't have is refused when the board is
-  built.
+  built. So is an STM32 part whose clock RCC chooses by its name (a USART, an I2C, an
+  ADC, ...) under a name that the family's RCC doesn't know.
 - A scenario says `board = "nucleo_f401re"`, or `board = "mine.toml"`. It is looked
   for beside the scenario, in the `--images` directories, and among costar's own
   boards (`find_board()`): `share/costar/boards` beside the installed program, or
@@ -3102,7 +3105,15 @@ by a UART.
 [`tools/boards/from_devicetree.py`](../tools/boards/from_devicetree.py) writes a
 board file from a Zephyr build's devicetree, or compares one with it
 (`--check`). The devicetree doesn't say how DMA requests are mapped or what a
-timer can do, so that comes from the chip files.
+timer can do, so that comes from the chip files. For a chip that costar has no file
+for, it starts from the most similar one of the series: it changes the memories, takes
+away the parts the devicetree lacks, with their wake-up pins and the aliases of memory
+that isn't there, adds those it has more, and says in comments what to look up in the
+reference manual. `boards_devicetree_test.py` does so for seven such chips (F030,
+F302, G031, G431, L053, L452, L496), and costar loads the files. On a WB the
+devicetree leaves out the memory that the radio core's firmware takes, so there the
+board file may have more flash and SRAM, at the same addresses.
+`from_devicetree_test.py` tests the tool itself, without Zephyr.
 [`tools/boards/svd.py`](../tools/boards/svd.py) reads the vendors' SVD files, which costar
 doesn't ship: it names the registers in a trace (`--names`), and compares names,
 offsets and reset values with the models (`--check`). It lists the errors it
@@ -3129,7 +3140,7 @@ models, plants and inputs work as they do for Zephyr's costar drivers (§5).
 | USART | Channel; one frame per byte, sent when its start bit goes out. Bytes that arrive in one frame are received at the bit rate. |
 | CAN | Channel; the frames of the Zephyr driver. On a `[[can]]` bus, bxCAN's error counters, error codes, bus-off and arbitration losses are the bus's. |
 | USB OTG FS and HS | Channel; a cable's end for `[[usb]]`. Device mode at full speed, without the HS core's DMA. |
-| I2C, SPI | Channel; the requests of `costar_i2c.h` and `costar_spi.h`. The I2C controller sends each byte as a request that holds the bus (`COSTAR_I2C_MSG_HOLD`), and stretches the clock until it is answered. A SPI answer must arrive before the data frame ends: over a wire that takes no time, or no more than half a data frame's. As a slave, the controller answers when the last data frame begins (`costar_spi.h`). |
+| I2C, SPI | Channel; the requests of `costar_i2c.h` and `costar_spi.h`. The I2C controller sends each byte as a request that holds the bus (`COSTAR_I2C_MSG_HOLD`), and stretches the clock until it is answered. A SPI answer must arrive before the data frame ends: over a wire that takes no time, or no more than half a data frame's. As a slave, the controller answers when the last data frame begins (`costar_spi.h`), and a request without data, such as the end of a chip select, at once; that end drops what is left of a request that isn't over. A master's data that isn't a whole number of the slave's data frames stops the machine. An I2C slave that is turned off or reset in the middle of a request lets go of the bus: the master reads 1s, or has its byte refused. A master that is turned off or reset in the middle of a transaction ends it with a stop. |
 | Ethernet | Channel; frames without FCS. `<name>-phy` register 0 pulls the cable out. |
 | GPIO | Registers: 0 the inputs, 1 the outputs, 16 to 31 one pin each (2: released) |
 | ADC, DAC | Registers: a channel each, in millivolts |
@@ -3143,12 +3154,113 @@ starting take the time the registers and the datasheet say, in virtual time. The
 clock tree is whole: a timer, a UART or the RTC runs at the rate that RCC's
 registers give it.
 
+### The families
+
+Families share a model wherever the hardware is the same, whatever the chips are
+called: a chip file says which model a part has, and how it is laid out.
+
+| Family | Boards | Core | What is its own |
+|---|---|---|---|
+| F0 | `nucleo_f072rb`, `nucleo_f091rc` | M0 | DMA channels with remap bits in SYSCFG, or `CSELR` (F091); a small ADC |
+| F1 | `nucleo_f103rb`, `stm32_min_dev` (F103C8) | M3 | `CRL`/`CRH` pins, AFIO, the RTC that is a counter, BKP, the first ADC; the USART, I2C, SPI, bxCAN and timers of the F4 |
+| F3 | `nucleo_f303re` | M4F | The F1's clocks and flash, ADCs with ranks |
+| G0 | `nucleo_g071rb`, `nucleo_g0b1re` | M0+ | EXTI with a pending register for each edge, DMAMUX, interrupts that parts share (`ITLINE`), RTC and TAMP; FDCAN (G0B1) |
+| G4 | `nucleo_g474re` | M4F | DMAMUX, five ADCs, four DACs, FDCAN, QUADSPI |
+| L0 | `nucleo_l073rz` | M0+ | MSI, flash that erases to 0, data EEPROM, `CSELR` |
+| L4 | `nucleo_l476rg`, `nucleo_l432kc` | M4F | MSI, two PLLSAI, `CSELR`, stop 0 to 2, standby, shutdown, QUADSPI, bxCAN |
+| WB | `nucleo_wb55rg` | M4F | The L4's clocks and power, DMAMUX, semaphores. The second core, with the radio, isn't there: the first access to IPCC stops the machine |
+
+**Low power.** One table for each family says what goes on in each mode, from run to
+shutdown: [`modes.hpp`](../src/costar/target/stm32/modes.hpp). RCC, PWR, the RTC and the
+independent watchdog all go by it.
+
+- Stop mode stops the clocks of the core, SysTick and every part whose clock comes from a
+  bus. What still has a clock goes on: the RTC on LSE or LSI (on the HSE it stands still),
+  the independent watchdog, LPTIM on LSE, LSI or the pulses of its input, and a USART,
+  LPUART or CEC on HSI or LSE, or an I2C on HSI, that is allowed to wake the chip. In an L4's
+  or WB's stop 2 these are LPUART1, I2C3 and LPTIM1. An EXTI line wakes it,
+  with the clock that the family has after stop (HSI, or MSI) and the PLL off, before the
+  interrupt's first instruction. An L4 in low-power run enters stop 1 for stop 2.
+- Standby loses the registers and the SRAM, except the backup domain and what `RRS` asks to
+  keep (SRAM2; all of a G0's), and ends in a reset with `SBF` set, by a wake-up pin, the
+  RTC, the watchdog or the reset pin. `SBF` stays through other resets until firmware
+  clears it.
+- Shutdown also loses that memory and stops the LSI, and with it the watchdog and an RTC
+  that runs on it. A wake-up pin, an RTC on the LSE or the reset pin ends it.
+- The option bytes `nRST_STOP`, `nRST_STDBY` and `nRST_SHDW` make a mode a reset, and
+  `IWDG_STOP` and `IWDG_STDBY` hold the watchdog in it. A mode that a chip doesn't have
+  (`LPMS` = 2 on a G0 or G4) stops the machine.
+
+This is for the families above. The F4's stop mode only sleeps, with its clocks running, and
+its standby mode is a `warning` and sleeps.
+
+**A part without its clock** does nothing, whether stop mode took the clock or an enable bit
+in RCC (this also on the F4, F7 and H7): `Model::works()` is the one place that says so.
+Pulses, frames, triggers and DMA requests that reach it then are lost. What it was at (a
+byte, a conversion, an interval of a copy by DMA) stands still and takes the rest of its time
+when the clock returns. A part that works with a clock of its own can still be written while
+that one is off: what firmware ends then, such as a time-out by `RTOEN` or a transfer by `PE`,
+doesn't come back with the clock. A timer that finds an input at another level than before
+sees an edge then, and a break input takes the outputs away even without a clock.
+
+**A change of clocks** reaches all parts in the same instant. RCC first gives each its bus's
+clock, then each follows with what it counts (`on_clock`, `clocks_changed`), and only after
+all did does one act on another (`clocks_settled`): DMA serves the requests that waited,
+timers and LPTIMs look at their inputs. So the order of the parts in the board file doesn't
+matter, and after stop mode DMA reads a UART that has its clock back.
+
+**A CRC on SPI.** With `CRCEN` it follows the last data frame that DMA writes, or without
+transmit DMA the last one that DMA reads, and firmware needs no `CRCNEXT`; as a slave too.
+On the F0, F3, L4, G0, G4 and WB circular DMA has a CRC for each round. With circular DMA that
+only receives, and on the F1, F4 and L0 with any, a CRC stops the machine: the manuals rule the
+one out and don't describe the other.
+
+**A wake by a UART.** With `CR3.WUS` = 2 `WUF` comes with the start bit, with 3 with the whole
+byte, and with 0 with a byte that is the UART's address; `RXNE` comes with the whole byte. For
+that a UART with `UESM` receives a byte a frame's time after it was sent; without `UESM` it has
+it at once. `WUF` is also set awake, but gives an interrupt only in stop mode. (The manuals of the
+F0, F3, L0 and L4 say so; those of the G0, G4 and WB leave it out.) After a wake on the MSI the HSI is off, so firmware that wants that byte from a UART
+on the HSI switches it on within the byte.
+
+**Option bytes.** On the G0, G4, L4 and WB, `OPTSTRT` programs them, and they act once
+`OBL_LAUNCH`, or the end of standby or shutdown, has loaded them. The flash's banks, the size
+of its pages, the write protection and the busy flags go by the loaded ones: a G4 with
+`DBANK` = 0 has one bank of 4 KB pages. Exchanged banks (`BFB2`, `nSWAP_BANK`), a watchdog
+that starts by itself (`IWDG_SW`, `WWDG_SW`) and PCROP stop the machine. Read protection and
+the boot options do nothing. `SRAM2_RST` has each system reset erase SRAM2 (a G4's CCM
+SRAM); that is how ST delivers the WB (RM0434, 3.4.1), and only the WB. A power cycle of the
+machine brings the board file's back.
+
+**Flash with ECC.** A double word of a G0, G4, L4 or WB is programmed once, also with ones:
+until its page is erased, only zeros may follow (`PROGERR`). Resets and snapshots keep that; a
+power cycle of the machine forgets it for the double words that hold ones. The second bank of a
+G4 is at 0x08040000 whatever its size, so a board with less than 512 KB has a gap there. An
+erase or a store that reaches no memory of the board is an error in `SR` and a `warning`.
+
+**The LSI through a reset.** A reset clears `LSION`. On the L4, G4, G0 and WB an RTC that
+runs on the LSI keeps it on, so its time goes on; on the F0, F1, F3 and L0 only an RTC on the
+LSE does, and firmware has to switch the LSI on again.
+
+**The MSI** is as exact as `msi_ppm` says. With `MSIPLLEN` and the LSE it has the
+datasheet's multiples of 32768 Hz, so a UART on it is as wrong as on a chip.
+
+**The clock recovery system** (CRS) counts between the LSE's edges, sets its flags and
+moves `TRIM`, but the 48 MHz oscillator is exact and stays so whatever `TRIM` says.
+Its other source, the start of a USB frame, never comes, as without a cable; Zephyr
+chooses that one. The CRS_SYNC pin is `unsupported`.
+
+**Not modelled in these families:** timers on the PLL's clock (F3, G0), comparators,
+operational amplifiers, HRTIM, FMAC, CORDIC, AES, USB, UCPD, SAI, SWPMI, DFSDM, LCD and
+touch sensing (the first access stops the machine); programming the option bytes of
+the F0, F1, F3 and L0; the second flash bank of an F1 with more than 512 KB; the voltage
+detector, as the supply never drops; dual ADC modes; the regulator's consumption and
+start-up times other than the oscillators'.
+
 ### What isn't modelled
 
 - Which alternate function a pin has: a peripheral works whether or not firmware
   routed it to pins.
-- Low power: stop mode only sleeps, with its clocks running, and standby mode is
-  a `warning` and sleeps.
+- Low power on the F4: "The families" above.
 - Code runs on while the flash it runs from is erased, where a chip stalls. `BSY`
   and the interrupts have the right times.
 - CAN errors and arbitration on a plain `[[wire]]`: they need a `[[can]]` bus.
@@ -3159,8 +3271,8 @@ registers give it.
 
 [`tests/target/drivers/run_suites.py`](../tests/target/drivers/run_suites.py)
 builds and runs other people's firmware for these boards, unmodified: Zephyr's
-driver tests with its own STM32 drivers, and the examples of ST's STM32CubeF4 with
-the HAL and LL drivers. The wires a test asks for are in
+driver tests with its own STM32 drivers, and the examples of ST's STM32Cube packages
+for the F4, F1, G0 and L4 with the HAL and LL drivers. The wires a test asks for are in
 [`zephyr.toml`](../tests/target/drivers/zephyr.toml) and
 [`cube.toml`](../tests/target/drivers/cube.toml).
 
@@ -3173,6 +3285,18 @@ that says neither. Left out are
 standby mode (3), synchronous USART (2) and DMA2D (2), which aren't modelled, two SPI
 examples made of a project for each board, one for an add-on board, and 12 that are
 listed for another of these boards.
+
+**ST's examples for the other families** pass too, all of those listed:
+
+| Board | Listed, of the package's | Left out |
+|---|---|---|
+| Nucleo F103RB (STM32CubeF1) | 87 of 98 | Synchronous USART, dual ADC, option bytes; two RTC examples that report an error on any chip, as they compare `RTC_ERROR_NONE` (1) with `SUCCESS` (0); one that prints through a debugger |
+| Nucleo G071RB (STM32CubeG0) | 106 of 154 | Comparators, synchronous USART, the voltage detector; examples made of a project for each board; those that show nothing without a debugger |
+| Nucleo L476RG (STM32CubeL4) | 142 of 175 | Comparators, operational amplifiers, SWPMI, the firewall, synchronous USART, dual ADC, option bytes; two that a debugger must start in SRAM; those that show nothing without a debugger |
+
+They include stop, standby and shutdown mode and what wakes a chip from them: a pin, the
+RTC, LPTIM, a UART, an LPUART and an I2C address. ST's `HAL_TimeBase_TIM` runs the F103 at
+128 MHz, of which costar warns.
 
 **Zephyr's driver tests** (v4.5.0) all pass but for one case:
 
@@ -3198,6 +3322,32 @@ listed for another of these boards.
 - The boards' overlays in Zephyr's `adc_api` need two corrections, which
   `zephyr.toml` explains.
 
+**Zephyr on the other families** (v4.5.0): 176 suites on the twelve boards, all of which
+pass: `zephyr.toml` lists them, with the wires and the few settings they need. Every board
+runs `hello_world`.
+
+| Suite | Boards | Passed |
+|---|---|---|
+| `kernel/common` | All but the Blue Pill, where it doesn't fit | 788 |
+| `kernel/sched/schedule_api` | All but the F072RB, where it doesn't fit | 273 |
+| `kernel/timer/timer_api`, `arch/common/interrupt`, `uart_basic_api` | All | 384 |
+| `uart_async_api`, `uart_elementary` | F103RB, F091RC, G071RB, G474RE, WB55RG; G071RB, G474RE | 56 |
+| `gpio_basic_api` | F072RB, F091RC, F103RB, F303RE, G071RB, G0B1RE, G474RE, L073RZ, L476RG | 63 |
+| `chan_blen_transfer`, `loop_transfer` | F091RC, F103RB, G071RB, G0B1RE, G474RE, L476RG, WB55RG; the last four | 36 |
+| `spi_loopback`, `spi_controller_peripheral` | F091RC, G071RB, G0B1RE, G474RE, L476RG, WB55RG; G474RE | 170 |
+| `i2c_target_api` | F091RC, G071RB, G474RE, L073RZ, L476RG, WB55RG | 6 |
+| `counter_basic_api` | F091RC, F103RB, G071RB, G474RE, L073RZ, L476RG, WB55RG | 84 |
+| `adc_api`, `dac_api` | All but the F303RE and L432KC; F091RC, G071RB, G474RE, L073RZ | 69 |
+| `can/api` | F091RC, F303RE (bxCAN), L432KC | 158 |
+| `flash/common` | All but the Blue Pill | 77 |
+| Watchdogs, both | F091RC, F103RB, F303RE, G071RB, G474RE, L073RZ, L476RG, WB55RG | 16 |
+| `rtc_api` | F091RC, F303RE, G071RB, G474RE, L073RZ, L476RG, WB55RG | 14 |
+| Others: entropy, `pwm_loopback` capture, stop mode and its wake-up | L073RZ, L476RG, G474RE, WB55RG; F103RB; F103RB, L476RG, WB55RG | 18 |
+
+The G474RE's `adc_api` samples for longer than its overlay says, as on the Discovery.
+costar warns of what the chips would let pass: Zephyr runs the F103's ADC at 36 MHz, where
+14 is the limit, and reads the F0's `SYSCFG_CFGR1` with its clock off.
+
 **Renode 1.17.1** ran the same Discovery images on its `stm32f4_discovery-kit`
 platform. The runner gives it no wires, loopbacks or typed text, so the UART,
 `spi_loopback`, `gpio_basic_api` and `pwm_loopback` suites can't be compared. Of the
@@ -3215,6 +3365,16 @@ other 13 suites it passes 4:
 | `hwinfo` | 4 of 4 | 3 of 4: reset causes aren't cleared |
 | Independent watchdog | pass | no end: the CPU runs from address 0 after the reset |
 | `disk_access` | 2 of 3 | no end: `SDIO_STA` isn't implemented |
+
+On the other families, of the suites that need no wires (Renode's `stm32l072`,
+`stm32g0`, `stm32f072` and `stm32f103` platforms):
+
+| Board | costar | Renode | What fails there |
+|---|---|---|---|
+| Nucleo L073RZ | 12 of 12 | 7: hello, the kernel's four, `dac_api`, entropy | `counter_basic_api`; `adc_api` (no end); `rtc_api` (the time doesn't count on); the window watchdog has no model, and after the independent one's reset the CPU runs from address 0 |
+| Nucleo G071RB | 12 of 12 | 7: hello, the kernel's four, `chan_blen_transfer`, `dac_api` | The counter and the RTC (PWR isn't modelled), `adc_api` (no end: the calibration), both watchdogs as above |
+| Nucleo F072RB | 5 of 5 | 0 | PWR isn't modelled, and Zephyr waits for `DBP` at boot |
+| Nucleo F103RB | 11 of 11 | 0 | The LSI never gets ready, and Zephyr waits for it at boot |
 
 These are Renode's models as they come.
 
@@ -3451,7 +3611,7 @@ What §16 says about board files, mistakes, time and the outside holds here too.
 | Part | Device |
 |---|---|
 | UART, UARTE | Channel, as for the STM32 |
-| SPI, SPIM, SPIS; TWI, TWIM, TWIS | A channel for each bus, `spi<n>` and `i2c<n>`. A chip select is a GPIO pin, which the board file names (`cs`). |
+| SPI, SPIM, SPIS; TWI, TWIM, TWIS | A channel for each bus, `spi<n>` and `i2c<n>`. A chip select is a GPIO pin, which the board file names (`cs`). Turned off or reset on an I2C bus, they let go of it as an STM32's does. |
 | RADIO | Channel `radio` (§6) |
 | GPIO | Registers: 0 the inputs, 1 the outputs, 16 to 47 one pin each |
 | USBD | Channel; a cable's end for `[[usb]]` (§6). Full speed, with EasyDMA one transfer at a time as on the chip. Set Address is answered by itself. VBUS shows in the POWER peripheral. |
@@ -3664,7 +3824,7 @@ whatever is at the other end: another Pico, or a board with another chip. What f
   An nRF's SPIM sends all of a transfer at once, and the slave answers after the time of all data frames but the
   last: set `slave_hz` to that master's clock or more, or the answer comes too late. An answer that comes too
   late for its data frame, over a wire that takes too long, stops the machine if a Pico is the master. An
-  STM32F4, nRF or SiFive master loses the answer: it reads 1s and goes on, with a warning in the trace.
+  STM32, nRF or SiFive master loses the answer: it reads 1s and goes on, with a warning in the trace.
   A master that releases its chip select in the middle of a transfer ends it there, with the data frame it is in.
 - *An I2C slave* runs the bus at its `slave_hz` (100 kHz), so a faster master is slowed down to that.
   Nobody ever loses an arbitration, and a second master on the bus is refused as long as the first one's request lasts.

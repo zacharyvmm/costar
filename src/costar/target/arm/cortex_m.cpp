@@ -1,6 +1,7 @@
 #include "costar/target/arm/cortex_m.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <format>
 #include <stdexcept>
@@ -120,6 +121,20 @@ Config read_config(const CoreSpec& spec) {
       config.has_bitband = boolean();
     } else if (name == "systick_ref_divider") {
       config.systick_ref_divider = number(0, 1 << 20);
+    } else if (name == "cpuid") {
+      config.cpuid = number(0, 0xFFFF'FFFF);
+      const auto part = [](uint32_t id) { return id & 0xFF0F'FFF0; };
+      if (part(config.cpuid) != part(type->config.cpuid)) reject(spec, "cpuid is another core's");
+    } else if ((name == "icache_kb" || name == "dcache_kb") && config.has_caches) {
+      const uint32_t size = number(0, 64);
+      if (size != 0 && (size < 4 || !std::has_single_bit(size))) reject(spec, name + " is 0, 4, 8, 16, 32 or 64");
+      (name[0] == 'i' ? config.icache_kb : config.dcache_kb) = size;
+    } else if ((name == "itcm_kb" || name == "dtcm_kb") && config.has_caches) {
+      const uint32_t size = number(0, 16 << 10);
+      if (size != 0 && (size < 4 || !std::has_single_bit(size))) reject(spec, name + " is 0 or a power of 2 from 4");
+      (name[0] == 'i' ? config.itcm_kb : config.dtcm_kb) = size;
+    } else if (name == "cache_check" && config.has_caches) {
+      config.cache_check = boolean();
     } else if (name == "idau" && security_possible) {
       config.idau = read_idau(spec, text());
     } else {
@@ -159,6 +174,7 @@ CortexM::CortexM(Chip& chip, Bus& bus, Config config)
       for (const std::string& name : system) registers_.push_back({name + state, 32});
     }
   }
+  if (config_.cache_check && config_.dcache_kb != 0) cache_check_.emplace(config_.dcache_kb << 10);
   bus_.on_change([this](uint32_t address, uint32_t size) { memory_changed(address, size); });
   alone_ = std::make_unique<CodePage>();
   reset_page(*alone_);
@@ -172,6 +188,7 @@ void CortexM::reset(uint32_t) {
   left_ = 0;  // the clock starts again
   slice_end_ = 0;
   tick_due_ = UINT64_MAX;
+  ticks_stopped_ = false;
   stopping_ = at_breakpoint_ = false;
   views_stale_ = true;
   s = {};
@@ -197,6 +214,10 @@ void CortexM::reset(uint32_t) {
   bus_fault_status_ = bus_fault_address_ = hard_fault_status_ = debug_fault_status_ = 0;
   secure_fault_status_ = secure_fault_address_ = 0;
   aircr_ = nsacr_ = actlr_ = demcr_ = cache_select_ = 0;
+  peripheral_port_control_ = 0x9;  // enabled, 512 MB
+  cache_control_ = 0;
+  bus_slave_control_ = 0x800;
+  if (cache_check_) cache_check_->reset();
   sau_control_ = sau_region_ = 0;
   sau_base_ = sau_limit_ = {};
   // The lines themselves are their peripherals' business.
@@ -206,6 +227,7 @@ void CortexM::reset(uint32_t) {
   active_priority_ = 256;
   active_count_ = 0;
   cycle_counter_enabled_ = cycle_counter_ = 0;
+  trace_unlocked_ = said_trace_locked_ = false;
   itm_control_ = itm_enabled_ = itm_privileged_ = 0;
 
   uint32_t stack = 0, start = 0;
@@ -654,13 +676,17 @@ uint32_t CortexM::next_instruction() const {
 // ── Snapshots ─────────────────────────────────────────────────────────
 
 void CortexM::state(StateIo& io) {
-  io(slice_end_, s, ipsr_, thumb_, secure_, sleeping_, sleeping_for_event_, event_);
+  io(slice_end_, s, ipsr_, thumb_, secure_, sleeping_, sleeping_for_event_, event_, ticks_stopped_);
   io(fp_active_, secure_fp_active_, fp_secure_, exclusive_, bank_);
   io(bus_fault_enabled_, secure_fault_enabled_, bus_fault_status_, bus_fault_address_, hard_fault_status_,
      debug_fault_status_, secure_fault_status_, secure_fault_address_);
   io(aircr_, nsacr_, actlr_, demcr_, cache_select_, sau_control_, sau_region_, sau_base_, sau_limit_);
   io(irq_pending_, irq_enabled_, irq_active_, irq_level_, irq_non_secure_, irq_priority_);
   io(cycle_counter_enabled_, cycle_counter_, itm_control_, itm_enabled_, itm_privileged_, console_);
+  if (config_.has_caches) {
+    io(peripheral_port_control_, cache_control_, bus_slave_control_, trace_unlocked_, said_trace_locked_);
+  }
+  if (cache_check_) cache_check_->state(io);
   if (!io.restoring()) return;
   left_ = 0;
   at_breakpoint_ = false;

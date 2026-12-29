@@ -1,0 +1,18 @@
+# STM32F103x8: an stm32f103xb with half its flash.
+include = "stm32f103xb.toml"
+name = "stm32f103x8"
+
+[memory.flash]
+size = 0x00010000
+
+[alias.boot]
+size = 0x00010000
+
+[peripheral.flash]
+size_kb = 64
+
+[peripheral.flash_array]
+size = 0x00010000
+
+[peripheral.device_info]
+flash_kb = 64

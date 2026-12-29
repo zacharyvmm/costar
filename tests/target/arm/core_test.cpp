@@ -14,7 +14,8 @@ namespace {
 constexpr uint32_t kSystControl = 0xE000'E010, kSystReload = 0xE000'E014, kSystCurrent = 0xE000'E018;
 constexpr uint32_t kIser = 0xE000'E100, kIcpr = 0xE000'E280, kIspr = 0xE000'E200, kIpr = 0xE000'E400;
 constexpr uint32_t kIcsr = 0xE000'ED04, kScr = 0xE000'ED10, kCcr = 0xE000'ED14, kShcsr = 0xE000'ED24;
-constexpr uint32_t kDemcr = 0xE000'EDFC, kDwtControl = 0xE000'1000, kCycleCount = 0xE000'1004;
+constexpr uint32_t kDemcr = 0xE000'EDFC, kDwtControl = 0xE000'1000, kCycleCount = 0xE000'1004, kDwtLock = 0xE000'1FB0;
+constexpr uint32_t kCpacr = 0xE000'ED88;
 
 using Reports = std::vector<Probe::Report>;
 using Values = std::vector<uint32_t>;
@@ -77,7 +78,7 @@ TEST_CASE("arm: a SysTick handler that is too slow loses ticks, and time goes on
 
 TEST_CASE("arm: DWT counts cycles once enabled, and through sleep") {
   Machine m("m7");
-  m.at(1, Code().set(4, kDwtControl).set(5, Probe::kReport).poke(kDemcr, 1 << 24)
+  m.at(1, Code().set(4, kDwtControl).set(5, Probe::kReport).poke(kDemcr, 1 << 24).poke(kDwtLock, 0xC5AC'CE55)
               .load(0, 4, 4).raw({0x2101}).store(1, 4).load(1, 4, 4).nops(10).load(2, 4, 4)
               .store(0, 5).store(1, 5).store(2, 5)
               .poke(kSystReload, 999).poke(kSystCurrent, 0).poke(kSystControl, 7).load(6, 4, 4).wait_for_interrupt()
@@ -302,6 +303,121 @@ TEST_CASE("arm: firmware can reset the chip") {
   CHECK(m.values() == Values{1, 2, 3});
 }
 
+// ── The Cortex-M7's caches and TCMs ───────────────────────────────────
+
+TEST_CASE("arm: a Cortex-M7 tells the size of its caches and TCMs, and its floating point") {
+  const auto identify = [](const Params& params) {
+    Machine m("m7");
+    for (const auto& [name, value] : params) m.board().core.params[name] = value;
+    Code code = Code().set(5, Probe::kReport).poke(0xE000'ED84, 1);  // CSSELR: instructions
+    const auto report = [&](uint32_t address) { code.set(4, address).load(0, 4).store(0, 5); };
+    report(0xE000'ED80), code.poke(0xE000'ED84, 0), report(0xE000'ED80);  // CCSIDR
+    // CPUID, CLIDR, CTR, MVFR0 to 2, ITCMCR, DTCMCR, AHBPCR, CACR
+    for (const uint32_t reg : {0xD00, 0xD78, 0xD7C, 0xF40, 0xF44, 0xF48, 0xF90, 0xF94, 0xF98, 0xF9C}) report(0xE000'E000 + reg);
+    m.at(1, code.stay());
+    m.start();
+    m.run(1000);
+    CHECK(m.console.problem == "");
+    return m.values();
+  };
+  // The STM32H743's, and the STM32F746's.
+  CHECK(identify({{"cpuid", int64_t{0x411F'C271}}, {"itcm_kb", int64_t{64}}, {"dtcm_kb", int64_t{128}}}) ==
+        Values{0xF01F'E009, 0xF00F'E019, 0x411F'C271, 0x0900'0003, 0x8303'C003, 0x1011'0221, 0x1200'0011, 0x40, 0x39, 0x41, 9, 0});
+  CHECK(identify({{"cpuid", int64_t{0x410F'C271}}, {"fpu", std::string("sp")}, {"icache_kb", int64_t{4}},
+                  {"dcache_kb", int64_t{4}}, {"itcm_kb", int64_t{16}}, {"dtcm_kb", int64_t{64}}}) ==
+        Values{0xF007'E009, 0xF003'E019, 0x410F'C271, 0x0900'0003, 0x8303'C003, 0x1011'0021, 0x1100'0011, 0x40, 0x29, 0x39, 9, 0});
+}
+
+TEST_CASE("arm: a Cortex-M7 with single precision has no double precision") {
+  const auto run = [](const char* fpu) {
+    Machine m("m7");
+    m.board().core.params["fpu"] = std::string(fpu);
+    m.at(6, Machine::report_number());
+    m.at(3, Machine::report_number());
+    m.at(1, Code().poke(kCpacr, 0xF << 20).poke(kShcsr, 7 << 16).set(5, Probe::kReport)
+                .raw({0xEE30, 0x0A20, 0xFEB8, 0x0A40})    // VADD.F32 s0, s0, s1; VRINTA.F32 s0, s0
+                .store(5, 5).raw({0xEE30, 0x0B01}).stay());  // VADD.F64 d0, d0, d1
+    m.start();
+    m.run(40);
+    return m.values();
+  };
+  CHECK(run("dp") == Values{Probe::kReport});
+  const Values single = run("sp");
+  REQUIRE(single.size() >= 2);
+  CHECK(single[0] == Probe::kReport);
+  CHECK(single[1] == 6);
+}
+
+TEST_CASE("arm: a Cortex-M7's cycle counter can't be written before it is unlocked") {
+  Machine m("m7");
+  m.at(1, Code().set(5, Probe::kReport).poke(kDemcr, 1 << 24).poke(kDwtControl, 1).set(4, kDwtControl).load(0, 4).store(0, 5)
+              .load(0, 4, 4).store(0, 5).poke(kDwtLock, 0xC5AC'CE55).poke(kDwtControl, 1).load(0, 4).store(0, 5).stay());
+  m.start();
+  m.run(1000);
+  const Values values = m.values();
+  REQUIRE(values.size() == 3);
+  CHECK(values[1] == 0);
+  CHECK((values[0] & 1) == 0);
+  CHECK((values[2] & 1) == 1);
+  CHECK(m.console.problem.find("LAR") != std::string::npos);
+}
+
+TEST_CASE("arm: memory shared with DMA through the Cortex-M7's data cache is checked, if asked for") {
+  constexpr uint32_t kBuffer = 0x2000'1000, kCleanLine = 0xE000'EF68, kInvalidateLine = 0xE000'EF5C;
+  const Code cache_on = Code().poke(0xE000'ED14, 0x5'0200);
+  const auto problem = [](const Code& code, bool check = true, uint32_t dtcm_kb = 0) {
+    Machine m("m7");
+    m.board().core.params["cache_check"] = check;
+    m.board().core.params["dtcm_kb"] = int64_t{dtcm_kb};
+    m.at(1, code);
+    m.start();
+    m.run(5000);
+    const std::string whole = m.console.problem;
+    Machine sliced("m7");
+    sliced.board().core.params = m.board().core.params;
+    sliced.at(1, code);
+    sliced.start();
+    sliced.run(5000, 3);
+    CHECK(sliced.console.problem == whole);
+    CHECK(sliced.values() == m.values());
+    return whole;
+  };
+  const auto with = [&](const Code& code) { return Code(cache_on).then(code).stay(); };
+
+  // What the core wrote and DMA reads.
+  const Code send = Code().poke(kBuffer + 4, 7).poke(Probe::kDmaRead, kBuffer + 4);
+  CHECK(problem(with(send)).find("DMA reads 0x20001004") != std::string::npos);
+  CHECK(problem(with(send), false) == "");
+  CHECK(problem(with(send), true, 64) == "");                // in DTCM
+  CHECK(problem(Code(send).stay()) == "");                   // the cache is off
+  CHECK(problem(with(Code().poke(kBuffer + 8, 7).poke(Probe::kDmaRead, kBuffer + 4))) == "");  // other bytes of the line
+  CHECK(problem(with(Code().poke(kBuffer + 4, 7).poke(kCleanLine, kBuffer).poke(Probe::kDmaRead, kBuffer + 4))) == "");
+  // By set and way: 4 ways of set 0 (0x1000 / 32 is a multiple of the 128 sets).
+  Code all_ways = Code().poke(kBuffer + 4, 7);
+  for (uint32_t way = 0; way < 3; ++way) all_ways.poke(0xE000'EF6C, way << 30);
+  CHECK(problem(with(Code(all_ways).poke(Probe::kDmaRead, kBuffer + 4))).find("DMA reads") != std::string::npos);
+  CHECK(problem(with(Code(all_ways).poke(0xE000'EF6C, 3u << 30).poke(Probe::kDmaRead, kBuffer + 4))) == "");
+
+  // What DMA wrote and the core reads.
+  const Code look = Code().set(2, kBuffer).load(3, 2, 4);
+  CHECK(problem(with(Code(look).poke(Probe::kDmaWrite, kBuffer + 4).then(look))).find("the core reads 0x20001004") !=
+        std::string::npos);
+  CHECK(problem(with(Code().poke(Probe::kDmaWrite, kBuffer + 4).then(look))) == "");
+  CHECK(problem(with(Code(look).poke(Probe::kDmaWrite, kBuffer + 4).poke(kInvalidateLine, kBuffer).then(look))) == "");
+  // A variable that shares a line with the buffer.
+  CHECK(problem(with(Code().poke(kBuffer + 28, 1).poke(Probe::kDmaWrite, kBuffer + 4))).find("in a line that the core wrote") !=
+        std::string::npos);
+
+  // An MPU region decides: 0x20001000, 256 bytes, all access.
+  const auto region = [&](uint32_t attributes) {
+    return Code().poke(0xE000'ED9C, kBuffer | 0x10).poke(0xE000'EDA0, 0x0300'000F | attributes << 16).poke(0xE000'ED94, 5);
+  };
+  CHECK(problem(with(region(0x08).then(send))) == "");      // TEX = 1: not cached
+  CHECK(problem(with(region(0x02).then(send))) == "");      // written through
+  CHECK(problem(with(region(0x0F).then(send))) == "");      // shared
+  CHECK(problem(with(region(0x0B).then(send))).find("DMA reads") != std::string::npos);
+}
+
 // ── What isn't modelled is refused ────────────────────────────────────
 
 TEST_CASE("arm: what can't be done stops the machine and says so") {
@@ -315,7 +431,7 @@ TEST_CASE("arm: what can't be done stops the machine and says so") {
   };
   CHECK(problem("m3", Code().poke(0xE000'ED0C, 0x05FA'0001)).find("VECTRESET") != std::string::npos);
   CHECK(problem("m3", Code().poke(kDemcr, 1 << 18)).find("MON_STEP") != std::string::npos);
-  CHECK(problem("m7", Code().poke(0xE000'EF90, 1)).find("0xe000ef90") != std::string::npos);
+  CHECK(problem("m7", Code().poke(0xE000'EF98, 0)).find("AHBPCR") != std::string::npos);
   CHECK(problem("m3", Code().raw({0xE8B0, 0x0003})).find("unpredictable") != std::string::npos);  // LDM r0!, {r0, r1}
   CHECK(problem("m3", Code().raw({0x2077, 0xBEAB})).find("semihosting operation 0x77") != std::string::npos);
 }

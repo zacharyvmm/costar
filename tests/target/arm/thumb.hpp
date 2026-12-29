@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -63,6 +64,8 @@ class Probe final : public Peripheral {
   static constexpr uint32_t kBase = 0x4000'0000;
   static constexpr uint32_t kReport = kBase, kRaise = kBase + 4, kLower = kBase + 8, kPulse = kBase + 12;
   static constexpr uint32_t kRaiseLater = kBase + 16;  // line << 24 | nanoseconds from now
+  // As a DMA controller, with the word at the address written there: reads and reports it, or sets it to 0xD0D0D0D0.
+  static constexpr uint32_t kDmaRead = kBase + 20, kDmaWrite = kBase + 24;
 
   struct Report {
     Time at;
@@ -82,6 +85,13 @@ class Probe final : public Peripheral {
         line_ = value >> 24;
         chip_.schedule(*this, chip_.now() + (value & 0xFF'FFFF));
         break;
+      case kDmaRead: {
+        std::array<uint8_t, 4> bytes{};
+        chip_.dma_read(value, bytes);
+        reports.push_back({chip_.now(), uint32_t{bytes[0]} | bytes[1] << 8 | bytes[2] << 16 | uint32_t{bytes[3]} << 24});
+        break;
+      }
+      case kDmaWrite: chip_.dma_write(value, std::array<uint8_t, 4>{0xD0, 0xD0, 0xD0, 0xD0}); break;
       default: break;
     }
   }

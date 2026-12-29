@@ -73,6 +73,29 @@ TEST_CASE("stm32 tim: PWM on a timer's device, in nanoseconds") {
   CHECK(board.output("tim4", 0) == 0);
 }
 
+TEST_CASE("stm32 tim: an output that a match turns on or off changes at the match") {
+  TestBoard board;
+  board.clock({"tim3"});
+  board.write("tim3.PSC", 16'000 - 1);  // 1 kHz
+  board.write("tim3.ARR", 0xFFFF);
+  board.write("tim3.CCR1", 100);
+  board.write("tim3.EGR", 1);
+  board.write("tim3.CCMR1", 1u << 4);  // set on match
+  board.write("tim3.CCER", 1);
+  board.write("tim3.CR1", 1);
+  board.run_ms(99);
+  CHECK(board.output("tim3", 1) == 0);
+  board.run_ms(2);
+  CHECK(board.output("tim3", 1) == board.output("tim3", 0));
+  board.write("tim3.CCMR1", 2u << 4);  // clear on match
+  board.write("tim3.CCR1", 200);
+  board.write("tim3.EGR", 1);
+  board.run_ms(199);
+  CHECK(board.output("tim3", 1) != 0);
+  board.run_ms(2);
+  CHECK(board.output("tim3", 1) == 0);
+}
+
 TEST_CASE("stm32 tim: the outputs of an advanced timer need MOE") {
   TestBoard board;
   board.clock({"tim1"});
@@ -501,6 +524,13 @@ TEST_CASE("stm32 rtc: registers are write protected") {
   board.write("rtc.WPR", 0xFF);
   board.write("rtc.ALRMAR", 1);
   CHECK(board.read("rtc.ALRMAR") == 0);
+}
+
+TEST_CASE("stm32 rtc: the F4's CR ends at bit 23") {
+  TestBoard board("nucleo_f446re");
+  start_rtc(board);
+  board.write("rtc.CR", 0xFF00'0040);
+  CHECK(board.read("rtc.CR") == 0x40);
 }
 
 TEST_CASE("stm32 rtc: alarm A and the wake-up timer interrupt through EXTI") {

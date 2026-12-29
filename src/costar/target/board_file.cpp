@@ -380,7 +380,8 @@ class Loader {
                      .size = static_cast<uint32_t>(reader.number("size", kWord)),
                      .writable = reader.flag("writable", true),
                      .persistent = reader.flag("persistent", false),
-                     .cores = reader.cores("cores", cores_)});
+                     .cores = reader.cores("cores", cores_),
+                     .erased = static_cast<uint8_t>(reader.number("erased", 0xFF, 0xFF))});
       reader.finish();
       check_range(entry, "memory", all.back().base, all.back().size);
       check_pages(entry, "memory", all.back().base | all.back().size);

@@ -69,6 +69,7 @@ add_library(costar
   src/costar/scenario.cpp
   src/costar/session.cpp
   src/costar/session_engine.cpp
+  src/costar/target/arm/cache_check.cpp
   src/costar/target/arm/cortex_m.cpp
   src/costar/target/arm/decode.cpp
   src/costar/target/arm/exceptions.cpp
@@ -141,27 +142,60 @@ add_library(costar
   src/costar/target/rp2040/types.cpp
   src/costar/target/rp2040/uart.cpp
   src/costar/target/stm32/adc.cpp
+  src/costar/target/stm32/adc_v3.cpp
   src/costar/target/stm32/can.cpp
+  src/costar/target/stm32/crs.cpp
   src/costar/target/stm32/dac.cpp
   src/costar/target/stm32/dma.cpp
+  src/costar/target/stm32/dma_v1.cpp
   src/costar/target/stm32/eth.cpp
   src/costar/target/stm32/eth_frame.cpp
+  src/costar/target/stm32/eth_v2.cpp
   src/costar/target/stm32/exti.cpp
-  src/costar/target/stm32/flash.cpp
+  src/costar/target/stm32/exti_v2.cpp
+  src/costar/target/stm32/fdcan.cpp
+  src/costar/target/stm32/flash_f1.cpp
+  src/costar/target/stm32/flash_f4.cpp
+  src/costar/target/stm32/flash_h7.cpp
+  src/costar/target/stm32/flash_l0.cpp
+  src/costar/target/stm32/flash_l4.cpp
   src/costar/target/stm32/gpio.cpp
+  src/costar/target/stm32/gpio_f1.cpp
+  src/costar/target/stm32/hsem.cpp
   src/costar/target/stm32/i2c.cpp
+  src/costar/target/stm32/i2c_v2.cpp
+  src/costar/target/stm32/lptim.cpp
   src/costar/target/stm32/model.cpp
   src/costar/target/stm32/pwr.cpp
+  src/costar/target/stm32/pwr_h7.cpp
+  src/costar/target/stm32/pwr_l4.cpp
+  src/costar/target/stm32/pwr_sleep.cpp
+  src/costar/target/stm32/pwr_v1.cpp
+  src/costar/target/stm32/quadspi.cpp
   src/costar/target/stm32/rcc.cpp
+  src/costar/target/stm32/rcc_base.cpp
+  src/costar/target/stm32/rcc_f1.cpp
+  src/costar/target/stm32/rcc_f4.cpp
+  src/costar/target/stm32/rcc_g0.cpp
+  src/costar/target/stm32/rcc_h7.cpp
+  src/costar/target/stm32/rcc_l0.cpp
+  src/costar/target/stm32/rcc_l4.cpp
   src/costar/target/stm32/rtc.cpp
+  src/costar/target/stm32/rtc_f1.cpp
+  src/costar/target/stm32/rtc_v3.cpp
   src/costar/target/stm32/sd_card.cpp
   src/costar/target/stm32/sdio.cpp
   src/costar/target/stm32/small.cpp
   src/costar/target/stm32/spi.cpp
+  src/costar/target/stm32/spi_bus.cpp
+  src/costar/target/stm32/spi_v2.cpp
+  src/costar/target/stm32/syscfg_f7.cpp
+  src/costar/target/stm32/syscfg_v2.cpp
   src/costar/target/stm32/tim.cpp
   src/costar/target/stm32/types.cpp
   src/costar/target/stm32/otg.cpp
   src/costar/target/stm32/usart.cpp
+  src/costar/target/stm32/usart_v2.cpp
   src/costar/target/stm32/watchdog.cpp
   src/costar/target/semihosting_memory.cpp
   src/costar/target/sharing.cpp

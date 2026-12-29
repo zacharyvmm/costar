@@ -42,13 +42,13 @@ freertos() {
     -semihosting-config enable=on,target=native </dev/null >"data/$name.txt" 2>&1
 }
 
-# stm32 NAME [SOURCE FLAGS...]: firmware for an STM32F4 board, which QEMU doesn't have
+# stm32 NAME [SOURCE FLAGS...]: firmware for an STM32 board, which QEMU doesn't have
 stm32() {
   name=$1 source=${2:-$1}
   shift; [ $# -eq 0 ] || shift
-  "${CROSS}gcc" "$@" -mcpu=cortex-m4 -mthumb -Os -s -ffreestanding -fno-common -nostdlib -Wall -Wextra \
+  "${CROSS}gcc" -mcpu=cortex-m4 "$@" -mthumb -Os -s -ffreestanding -fno-common -nostdlib -Wall -Wextra \
     -T programs/program.ld -Wl,--defsym,CODE=0x08000000,--defsym,RAM=0x20000000,--build-id=none,-n,--no-warn-rwx-segments \
-    "programs/$source.c" -o "data/$name.elf"
+    "programs/$source.c" -lgcc -o "data/$name.elf"
 }
 
 # rp2040 NAME [SOURCE]: firmware for an RP2040, which QEMU doesn't have either
@@ -79,6 +79,7 @@ make_one() {
     rp2040_cores) rp2040 "$1" ;;
     links-rp2040) rp2040 "$1" links ;;
     links-stm32) stm32 "$1" links -DSTM32 ;;
+    links-stm32g) stm32 "$1" links -DSTM32 -DSTM32G -mcpu=cortex-m0plus ;;
     freertos-tickless) freertos "$1" -DconfigUSE_TICKLESS_IDLE=1 ;;
     *) echo "nothing called $1" >&2; exit 2 ;;
   esac
@@ -86,5 +87,5 @@ make_one() {
 
 [ $# -gt 0 ] || set -- m0 m3 m4 m7 m33 exceptions-m0 exceptions-m3 exceptions-m4 exceptions-m7 exceptions-m33 trustzone-m33 \
   freertos freertos-tickless stm32_boots rp2040_cores \
-  links-rp2040 links-stm32
+  links-rp2040 links-stm32 links-stm32g
 for name; do make_one "$name"; done

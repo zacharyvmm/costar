@@ -36,7 +36,7 @@ System::System(const BoardSpec& board, const ElfImage& firmware, Outside& outsid
   for (const MemorySpec& m : board.memories) {
     const std::vector<unsigned> viewers = all_or(m.cores);
     Bus& first = bus(viewers.front());
-    first.add_memory(m.name, m.base, m.size, m.writable, m.writable ? 0 : 0xFF);
+    first.add_memory(m.name, m.base, m.size, m.writable, m.writable ? 0 : m.erased);
     for (const unsigned other : std::span(viewers).subspan(1)) bus(other).add_memory(first.memories().back());
   }
   for (const AliasSpec& a : board.aliases) {
@@ -183,7 +183,9 @@ System::Stop System::run_awake(Time horizon) {
   sent_ = false;
   while (!stopped()) {
     if (reset_requested_) reset();
+    follow_sleep();
     run_deadlines();
+    follow_sleep();  // what was due may have woken it: its clock has to run before it does
     if (stopped()) break;
     if (reset_requested_) continue;  // by a watchdog: before the core does anything more, or sleeps on
     if (sent_) return Stop::Sent;
@@ -232,6 +234,12 @@ void System::run_deadlines() {
   }
 }
 
+void System::follow_sleep() {
+  if (core_->sleeps_deeply() == deeply_asleep_) return;
+  deeply_asleep_ = !deeply_asleep_;
+  for (Part& part : parts_) part.peripheral->core_sleeps(deeply_asleep_);
+}
+
 void System::find_next_deadline() {
   next_deadline_ = kNever;
   for (const Part& part : parts_) next_deadline_ = std::min(next_deadline_, part.deadline);
@@ -251,6 +259,7 @@ void System::reset() {
   core_->reset(firmware_.entry);
   cycles_before_reset_ -= core_->cycles();  // a core may go on counting
   base_cycles_ = core_->cycles();
+  deeply_asleep_ = false;
 }
 
 // ── Stops and observers ───────────────────────────────────────────────
@@ -408,6 +417,7 @@ const uint8_t* System::memory_for(size_t lane, uint32_t address, uint32_t size, 
 bool System::read_for_dma(size_t lane, uint32_t address, std::span<uint8_t> to) {
   Bus& bus = *lanes_[lane].bus;
   if (several() && !bus.free_for_dma(address, static_cast<uint32_t>(to.size()), /*write=*/false)) dma_race(address);
+  tell_caches(bus, address, static_cast<uint32_t>(to.size()), /*write=*/false);
   if (bus.read_block(address, to)) {
     show_programmed(address, to);
     return true;
@@ -425,6 +435,7 @@ bool System::read_for_dma(size_t lane, uint32_t address, std::span<uint8_t> to) 
 bool System::write_for_dma(size_t lane, uint32_t address, std::span<const uint8_t> from) {
   Bus& bus = *lanes_[lane].bus;
   if (several() && !bus.free_for_dma(address, static_cast<uint32_t>(from.size()), /*write=*/true)) dma_race(address);
+  tell_caches(bus, address, static_cast<uint32_t>(from.size()), /*write=*/true);
   if (bus.write_block(address, from)) return true;
   if (from.size() > 4) return false;
   uint32_t value = 0;
@@ -435,13 +446,29 @@ bool System::write_for_dma(size_t lane, uint32_t address, std::span<const uint8_
   return answered;
 }
 
+// Those cores that see the same memory there may have it in a cache.
+void System::tell_caches(const Bus& bus, uint32_t address, uint32_t size, bool write) {
+  for (Lane& lane : lanes_) {
+    if (lane.bus == &bus || &bus == &bus_) lane.core->dma_accessed(address, size, write);
+  }
+}
+
+void System::send_event() {
+  if (!several()) return core_->receive_event();
+  for (unsigned core = 0; core < lanes_.size(); ++core) influence({Influence::Kind::Event, core, 0, false});
+}
+
 void System::set_core_clock(uint64_t hz) {
-  if (hz == 0 || hz > 10 * kNsPerSecond) return unsupported(std::format("a core clock of {} Hz", hz));
+  if (hz > 10 * kNsPerSecond || (hz == 0 && several())) return unsupported(std::format("a core clock of {} Hz", hz));
   if (several()) {
     for (unsigned core = 0; core < lanes_.size(); ++core) influence({Influence::Kind::Clock, core, hz, false});
     return;
   }
-  if (hz == hz_) return;
+  if ((hz == 0) != clock_stopped_) {
+    clock_stopped_ = !clock_stopped_;
+    core_->stop_timers(clock_stopped_);
+  }
+  if (hz == hz_ || hz == 0) return;
   rebase();
   hz_ = hz;
   core_->request_stop();  // its budget was counted at the old speed
@@ -523,7 +550,8 @@ void System::state(StateIo& io) {
     io(part.deadline);
     part.peripheral->state(io);
   }
-  io(hz_, base_cycles_, base_time_, cycles_before_reset_, next_deadline_, sent_, reset_requested_, held_, status_, stopped_at_, failure_);
+  io(hz_, base_cycles_, base_time_, cycles_before_reset_, next_deadline_, sent_, reset_requested_, held_, deeply_asleep_, clock_stopped_, status_,
+     stopped_at_, failure_);
   for (Lane& lane : lanes_) io(lane.stands);
   if (several()) {
     state_of_several(io);

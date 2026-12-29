@@ -371,15 +371,15 @@ Flow CortexM::wait_for_event() {
   return Flow::Sync;
 }
 
+void CortexM::receive_event() {
+  event_ = true;
+  priority_changed();
+}
+
 Flow CortexM::send_event() {
   event_ = true;
   chip_.signal_event();
   return Flow::Next;
-}
-
-void CortexM::receive_event() {
-  event_ = true;
-  priority_changed();
 }
 
 // ── Other cores ───────────────────────────────────────────────────────

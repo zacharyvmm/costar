@@ -116,6 +116,7 @@ class Can final : public Model {
   }
 
   void receive(std::string_view, Frame bytes) override {
+    if (!works()) return;
     if (bytes.size() < 5) return warn_once(RF0R | 1, "a frame too short for CAN arrives: ignored");
     const uint32_t header = uint32_t{bytes[0]} << 24 | uint32_t{bytes[1]} << 16 | uint32_t{bytes[2]} << 8 | bytes[3];
     if ((header & kWireFd) != 0) return warn_once(RF0R | 2, "a CAN FD frame arrives, which bxCAN can't receive: ignored");
@@ -237,7 +238,7 @@ class Can final : public Model {
     // too, but Zephyr's driver doesn't, and works on the chips.
     if (init) status |= kInInit; else if (sleep) status |= kAsleep;
     if ((status & kAsleep) != 0 && !was_asleep) status |= kSleepInterrupt;
-    if (!sleep && !init && (was_in_init || was_asleep)) on_bus_at_ = chip_.now() + 11 * bit_time();
+    if (!sleep && !init && (was_in_init || was_asleep)) on_bus_at_ = time_add(chip_.now(), 11 * bit_time());
   }
 
   bool on_bus() const { return (reg_(MSR) & (kInInit | kAsleep)) == 0; }
@@ -421,7 +422,7 @@ class Can final : public Model {
     sending_ = next_to_send();
     const CanFrame frame = mailbox_frame(sending_);
     const Frame bytes = wire_format(frame);
-    done_at_ = at + can_length(bytes).total() * bit_time();
+    done_at_ = time_add(at, can_length(bytes).total() * bit_time());
     chip_.schedule(*this, done_at_);
     if (!silent && !on_medium()) chip_.send(name(), bytes);
   }
@@ -433,6 +434,12 @@ class Can final : public Model {
                 static_cast<uint8_t>(header), static_cast<uint8_t>(frame.length)};
     for (uint32_t i = 0; !remote && i < frame.length; ++i) bytes.push_back(static_cast<uint8_t>(frame.data[i / 4] >> 8 * (i % 4)));
     return bytes;
+  }
+
+  std::vector<Time*> deadlines() override { return {&done_at_, &on_bus_at_}; }
+  void deadlines_moved() override {
+    chip_.schedule(*this, sending_ != kNone ? done_at_ : requests_ != 0 ? on_bus_at_ : kNever);
+    take_part();  // on a bus that takes part: without a clock it isn't there
   }
 
   void on_time() override {

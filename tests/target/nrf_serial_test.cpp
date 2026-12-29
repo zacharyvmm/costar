@@ -319,6 +319,48 @@ TEST_CASE("nrf twis: answers once its buffers are ready") {
   CHECK(board.happened("serial1.EVENTS_STOPPED"));
 }
 
+TEST_CASE("nrf twis: a slave that is turned off or reset, or that the master gives up on, lets go of the bus") {
+  enum class By : uint8_t { TurnedOff, ChipReset, GivenUp };
+  for (const By by : {By::TurnedOff, By::ChipReset, By::GivenUp}) {
+    for (const bool reads : {true, false}) {
+      CAPTURE(static_cast<int>(by));
+      CAPTURE(reads);
+      NrfBoard board;
+      const auto start = [&] {
+        board.write("serial1.ENABLE", 9);
+        board.write("serial1.ADDRESS[0]", 0x33);
+        board.write("serial1.RXD.PTR", kRam);
+        board.write("serial1.RXD.MAXCNT", 4);
+      };
+      start();
+      board.receive("i2c1", from_hex(reads ? "0033 01 09 0002" : "0033 01 08 0002 aabb"));  // which hold the bus
+      board.run_ms(1);
+      CHECK(board.sent("i2c1").empty());  // the clock is held until there is a buffer
+      if (by == By::GivenUp) {
+        board.receive("i2c1", from_hex("0033 02 02 0000"));
+        CHECK(board.sent("i2c1").empty());
+        CHECK(board.happened("serial1.EVENTS_STOPPED"));
+      } else {
+        if (by == By::TurnedOff) board.write("serial1.ENABLE", 0);
+        else board.system().hold_in_reset(true), board.system().hold_in_reset(false);
+        REQUIRE(board.sent("i2c1").size() == 1);
+        CHECK(board.sent("i2c1")[0].frame == from_hex(reads ? "0033 01 00 ffff" : "0033 01 02"));
+        start();
+      }
+      // The next transaction begins as one, though its message doesn't say so.
+      const size_t before = board.sent("i2c1").size();
+      board.write("serial1.EVENTS_WRITE", 0);
+      board.receive("i2c1", from_hex("0033 03 02 0001 5a"));
+      CHECK(board.happened("serial1.EVENTS_WRITE"));
+      board.task("serial1.TASKS_PREPARERX");
+      board.run_ms(1);
+      REQUIRE(board.sent("i2c1").size() == before + 1);
+      CHECK(board.sent("i2c1").back().frame == from_hex("0033 03 00"));
+      CHECK(board.load(kRam, 1) == from_hex("5a"));
+    }
+  }
+}
+
 // ── QSPI ──────────────────────────────────────────────────────────────
 
 TEST_CASE("nrf qspi: the flash chip on it") {

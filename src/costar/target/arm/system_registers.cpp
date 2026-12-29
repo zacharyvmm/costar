@@ -29,7 +29,9 @@ enum Scs : uint32_t {
   kCpacr = 0xD88, kNsacr = 0xD8C, kMpu = 0xD90, kMpuEnd = 0xDC8, kSau = 0xDD0, kSauEnd = 0xDE4,
   kSfsr = 0xDE4, kSfar = 0xDE8, kDemcr = 0xDFC, kStir = 0xF00,
   kFpccr = 0xF34, kFpcar = 0xF38, kFpdscr = 0xF3C, kMvfr0 = 0xF40, kMvfr1 = 0xF44, kMvfr2 = 0xF48,
-  kTcmFirst = 0xF90, kTcmLast = 0xFA8,
+  kIciallu = 0xF50, kIcimvau = 0xF58, kDcimvac = 0xF5C, kDcisw = 0xF60, kDccmvau = 0xF64, kDccmvac = 0xF68,
+  kDccsw = 0xF6C, kDccimvac = 0xF70, kDccisw = 0xF74, kBpiall = 0xF78,
+  kItcmcr = 0xF90, kDtcmcr = 0xF94, kAhbpcr = 0xF98, kCacr = 0xF9C, kAhbscr = 0xFA0, kAbfsr = 0xFA8,
 };
 
 // ID_PFR0 to ID_ISAR5, from the technical reference manuals.
@@ -49,6 +51,18 @@ uint32_t id_register(const Isa& isa, bool has_caches, unsigned index) {
   const uint32_t* ids = isa.v8 ? (isa.dsp ? kIdM33 : kIdM33NoDsp) : has_caches ? kIdM7 : isa.dsp ? kIdM4 : kIdM3;
   const bool has_security = index == 1 && isa.security;
   return ids[index] | (has_security ? 0x10 : 0);
+}
+
+// CCSIDR of the Cortex-M7's caches: lines of 32 bytes; 4 ways of data, 2 of instructions.
+uint32_t cache_size_id(uint32_t kilobytes, uint32_t ways) {
+  if (kilobytes == 0) return 0;
+  const uint32_t sets = (kilobytes << 10) / 32 / ways;
+  return 0xF000'0000 | (sets - 1) << 13 | (ways - 1) << 3 | 1;
+}
+
+// ITCMCR and DTCMCR: the size, 2^(n - 1) KB, and enabled.
+uint32_t tcm_control(uint32_t kilobytes) {
+  return kilobytes == 0 ? 0 : static_cast<uint32_t>(std::countr_zero(kilobytes) + 1) << 3 | 1;
 }
 
 // A system exception's bits in SHCSR.
@@ -211,12 +225,18 @@ uint32_t CortexM::read_system(uint32_t offset, bool secure) {
     case kBfar: return faults_visible ? bus_fault_address_ : 0;
     case kSfsr: return secure ? secure_fault_status_ : 0;
     case kSfar: return secure ? secure_fault_address_ : 0;
-    case kClidr: return config_.has_caches ? 0x0900'0003 : 0;
+    case kClidr: {
+      const uint32_t caches = config_.has_caches ? (config_.dcache_kb != 0) << 1 | (config_.icache_kb != 0) : 0;
+      return caches == 0 ? 0 : 0x0900'0000 | caches;
+    }
     case kCtr: return config_.has_caches ? 0x8303'C003 : isa_.v8 ? 0x8000'C000 : 0;
-    case kCcsidr: return !config_.has_caches ? 0 : (cache_select_ & 1) != 0 ? 0xF01F'E009 : 0xF00F'E019;
+    case kCcsidr:
+      if (!config_.has_caches || cache_select_ > 1) return 0;
+      return cache_select_ == 1 ? cache_size_id(config_.icache_kb, 2) : cache_size_id(config_.dcache_kb, 4);
     case kCsselr: return cache_select_;
     default: break;
   }
+  if (config_.has_caches && offset >= kItcmcr && offset <= kAbfsr) return read_m7_control(offset);
   if (isa_.fp == Isa::None) return 0;
 
   const bool dp = isa_.fp == Isa::Double;
@@ -306,7 +326,8 @@ void CortexM::write_system(uint32_t offset, bool secure, uint32_t value) {
       return;
     case kCcr: {
       if (!isa_.mainline) return;
-      const uint32_t writable = isa_.v8 ? 0x41A : config_.has_caches ? 0x3'001B : 0x21B;
+      const uint32_t caches = (config_.icache_kb != 0) << 17 | (config_.dcache_kb != 0) << 16;
+      const uint32_t writable = isa_.v8 ? 0x41A : config_.has_caches ? 0x1B | caches : 0x21B;
       bank.ccr = (bank.ccr & ~writable) | (value & writable);
       if (faults_visible) shared.ccr = (shared.ccr & ~0x100u) | (value & 0x100);
       context_changed();
@@ -390,10 +411,8 @@ void CortexM::write_system(uint32_t offset, bool secure, uint32_t value) {
     }
     default: break;
   }
-  if (offset >= kTcmFirst && offset <= kTcmLast && config_.has_caches) {
-    chip_.unsupported(std::format("the TCM and cache control register at 0x{:08x} isn't modelled", 0xE000'E000 + offset));
-    return;
-  }
+  if (config_.has_caches && offset >= kIciallu && offset <= kBpiall) return maintain_caches(offset, value);
+  if (config_.has_caches && offset >= kItcmcr && offset <= kAbfsr) return write_m7_control(offset, value);
   if (isa_.fp == Isa::None) return;
 
   switch (offset) {
@@ -414,6 +433,50 @@ void CortexM::write_system(uint32_t offset, bool secure, uint32_t value) {
     }
     case kFpcar: bank.fpcar = value & ~7u; return;
     case kFpdscr: bank.fpdscr = value & 0x07C0'0000; return;
+    default: return;
+  }
+}
+
+// ── The Cortex-M7's caches, TCMs and ports ────────────────────────────
+
+uint32_t CortexM::read_m7_control(uint32_t offset) const {
+  switch (offset) {
+    case kItcmcr: return tcm_control(config_.itcm_kb);
+    case kDtcmcr: return tcm_control(config_.dtcm_kb);
+    case kAhbpcr: return peripheral_port_control_;
+    case kCacr: return cache_control_;
+    case kAhbscr: return bus_slave_control_;
+    default: return 0;  // ABFSR: bus errors are precise here
+  }
+}
+
+void CortexM::write_m7_control(uint32_t offset, uint32_t value) {
+  const auto must_stay = [&](const char* name, uint32_t enabled) {
+    if ((enabled & 1) == 0 || (value & 1) != 0) return;
+    chip_.unsupported(std::format("{} 0x{:x}: turning it off isn't modelled", name, value));
+  };
+  switch (offset) {
+    // Read-modify-write and retry are for ECC, which finds no errors here.
+    case kItcmcr: return must_stay("ITCMCR", tcm_control(config_.itcm_kb));
+    case kDtcmcr: return must_stay("DTCMCR", tcm_control(config_.dtcm_kb));
+    case kAhbpcr: return must_stay("AHBPCR", peripheral_port_control_);
+    case kCacr: cache_control_ = value & 7; return;
+    case kAhbscr: bus_slave_control_ = value & 0xFFFF; return;
+    default: return;
+  }
+}
+
+void CortexM::maintain_caches(uint32_t offset, uint32_t value) {
+  using enum CacheCheck::Upkeep;
+  if (!cache_check_) return;
+  switch (offset) {
+    case kDcimvac: return cache_check_->by_address(Invalidate, value);
+    case kDccmvau:
+    case kDccmvac: return cache_check_->by_address(Clean, value);
+    case kDccimvac: return cache_check_->by_address(CleanAndInvalidate, value);
+    case kDcisw: return cache_check_->by_set_and_way(Invalidate, value);
+    case kDccsw: return cache_check_->by_set_and_way(Clean, value);
+    case kDccisw: return cache_check_->by_set_and_way(CleanAndInvalidate, value);
     default: return;
   }
 }
@@ -595,6 +658,8 @@ void CortexM::restart_cycle_counter() {
   if (cycle_counter_running()) cycle_counter_ -= static_cast<uint32_t>(cycles());
 }
 
+void CortexM::report(uint32_t address, std::string text) { chip_.trace("warning", address, config_.name + ": " + std::move(text)); }
+
 uint32_t CortexM::read_trace_unit(uint32_t address) {
   const uint32_t offset = address & 0xFFF;
   if (address >> 12 == kDwt) {
@@ -605,6 +670,7 @@ uint32_t CortexM::read_trace_unit(uint32_t address) {
       return cycle_counter_running() ? cycle_counter_ + static_cast<uint32_t>(cycles()) : cycle_counter_;
     }
     if (offset == 0x1C) return 0xFFFF'FFFF;  // PCSR: not to be sampled
+    if (offset == 0xFB4 && config_.has_caches) return trace_unlocked_ ? 1 : 3;  // LSR
     return 0;
   }
   if (address >> 12 != kItm) return 0;
@@ -618,7 +684,14 @@ uint32_t CortexM::read_trace_unit(uint32_t address) {
 void CortexM::write_trace_unit(uint32_t address, unsigned size, uint32_t value) {
   const uint32_t offset = address & 0xFFF;
   if (address >> 12 == kDwt && isa_.mainline) {
-    if (offset == 0) {
+    // The Cortex-M7's ignores software until it is unlocked through LAR.
+    const bool locked = config_.has_caches && !trace_unlocked_;
+    if (offset == 0xFB0 && config_.has_caches) {
+      trace_unlocked_ = value == 0xC5AC'CE55;
+    } else if (locked) {
+      if (std::exchange(said_trace_locked_, true)) return;
+      report(address, "a write to DWT is ignored: it is locked until DWT->LAR is 0xC5ACCE55");
+    } else if (offset == 0) {
       sync_cycle_counter();
       cycle_counter_enabled_ = value & 1;
       restart_cycle_counter();

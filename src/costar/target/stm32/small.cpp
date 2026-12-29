@@ -1,5 +1,7 @@
 // The STM32 peripherals of a few registers: random numbers, CRC, debug support,
 // the device's own data, and those that costar doesn't model.
+#include <algorithm>
+#include <array>
 #include <format>
 
 #include "costar/target/stm32/flash.hpp"
@@ -26,6 +28,7 @@ class Rng final : public Model {
   void input(std::string_view, uint32_t reg, uint32_t value) override {
     if (reg < 2) outside_seed_[reg] = value;
   }
+  bool has_own_clock() const override { return true; }
   void clocks_changed() override { run(); }
 
  private:
@@ -62,14 +65,14 @@ class Rng final : public Model {
   // Work on the next word, if there is a clock to do it.
   void run() {
     const bool on = (reg_(CR) & kOn) != 0 && clock_hz() != 0;
-    const uint64_t hz = rcc() != nullptr ? rcc()->pll48() : 48'000'000;
+    const uint64_t hz = rcc() != nullptr ? rcc()->kernel_rate(*this) : 48'000'000;
     reg_(SR) &= ~kClockError;
     if (on && hz == 0) {
       reg_(SR) |= kClockError | kClockErrorFlag;
       warn_once(CR | 1, "the random number generator is on, but its 48 MHz clock is not");
     }
     const bool works = on && hz != 0 && (reg_(SR) & kReady) == 0;
-    chip_.schedule(*this, works ? chip_.now() + ticks_to_ns(40, hz) : kNever);
+    chip_.schedule(*this, works ? time_add(chip_.now(), ticks_to_ns(40, hz)) : kNever);
     update();
   }
 
@@ -114,19 +117,95 @@ class Crc final : public Model {
   }
 };
 
-// ── DBGMCU (RM0090 ch. 38): which chip this is ────────────────────────
+// ── The CRC unit of later chips (RM0433 ch. 21, RM0385 ch. 12) ────────
 //
-// Board parameter: idcode.  The freeze bits are kept and have no effect: costar
-// stops the whole machine under a debugger.
-class Dbgmcu final : public Model {
+// Any polynomial of 7, 8, 16 or 32 bits and initial value, data of 8, 16 or 32 bits,
+// and either order of bits.  Board parameter: idr_bits (32, or the 8 of the F7).
+class CrcV2 final : public Model {
  public:
-  Dbgmcu(Chip& chip, const PeripheralSpec& spec)
+  CrcV2(Chip& chip, const PeripheralSpec& spec)
       : Model(chip, spec,
-              {{IDCODE, "IDCODE", static_cast<uint32_t>(int_param(spec, "idcode", 0x1007'6413))}, {CR, "CR"},
-               {APB1FZ, "APB1_FZ"}, {APB2FZ, "APB2_FZ"}}) {}
+              {{DR, "DR", 0xFFFF'FFFF}, {IDR, "IDR"}, {CR, "CR"}, {INIT, "INIT", 0xFFFF'FFFF}, {POL, "POL", 0x04C1'1DB7}}),
+        idr_mask_(int_param(spec, "idr_bits", 32) == 8 ? 0xFF : ~0u) {}
 
  private:
-  enum : uint32_t { IDCODE = 0x00, CR = 0x04, APB1FZ = 0x08, APB2FZ = 0x0C };
+  enum : uint32_t { DR = 0x00, IDR = 0x04, CR = 0x08, INIT = 0x10, POL = 0x14 };
+
+  unsigned size() const {
+    static constexpr unsigned kSizes[] = {32, 16, 8, 7};
+    return kSizes[bits(reg_(CR), 3, 2)];
+  }
+  static uint32_t reversed(uint32_t value, unsigned count) {
+    uint32_t result = 0;
+    for (unsigned i = 0; i < count; ++i) result |= bits(value, i, 1) << (count - 1 - i);
+    return result;
+  }
+
+  void on_reset() override { remainder_ = ~0u; }
+  void on_state(StateIo& io) override { io(remainder_); }
+
+  uint32_t value(uint32_t reg) const override {
+    if (reg != DR) return reg_(reg);
+    const uint32_t result = bits(remainder_, 0, size());
+    return bits(reg_(CR), 7, 1) != 0 ? reversed(result, size()) : result;
+  }
+
+  void on_write(uint32_t reg, uint32_t value) override {
+    switch (reg) {
+      case DR: return add(bits(value, 0, 8 * access_width()), 8 * access_width());
+      case IDR: reg_(IDR) = value & idr_mask_; return;
+      case CR:
+        reg_(CR) = value & 0xF8;
+        if ((value & 1) != 0) remainder_ = reg_(INIT);
+        return;
+      case INIT:
+        reg_(INIT) = value;
+        remainder_ = value;  // "CRC_DR is automatically initialized upon the CRC_INIT register write access"
+        return;
+      default: reg_(reg) = value;
+    }
+  }
+
+  void add(uint32_t data, unsigned count) {
+    // The bits of each byte, halfword or word are turned around.
+    static constexpr unsigned kUnits[] = {1, 8, 16, 32};
+    const unsigned unit = std::min(kUnits[bits(reg_(CR), 5, 2)], count);
+    uint32_t input = 0;
+    for (unsigned at = 0; at < count; at += unit) input |= reversed(bits(data, at, unit), unit) << at;
+
+    const unsigned top = size() - 1;
+    const uint32_t polynomial = reg_(POL);
+    for (unsigned i = count; i-- > 0;) {
+      const bool subtract = (bits(remainder_, top, 1) ^ bits(input, i, 1)) != 0;
+      remainder_ = remainder_ << 1 ^ (subtract ? polynomial : 0);
+    }
+    remainder_ = bits(remainder_, 0, size());
+  }
+
+  const uint32_t idr_mask_;
+  uint32_t remainder_ = ~0u;
+};
+
+// ── DBGMCU (RM0090 ch. 38): which chip this is ────────────────────────
+//
+// Board parameters: idcode, and freeze = the names of the registers after CR
+// ("APB1_FZ APB2_FZ"), which follow it or start at freeze_at.  The freeze bits are kept and have no effect: costar stops the
+// whole machine under a debugger.
+class Dbgmcu final : public Model {
+ public:
+  Dbgmcu(Chip& chip, const PeripheralSpec& spec) : Model(chip, spec, table(spec)) {}
+
+ private:
+  enum : uint32_t { IDCODE = 0x00, CR = 0x04 };
+  static Registers table(const PeripheralSpec& spec) {
+    Registers all = {{IDCODE, "IDCODE", static_cast<uint32_t>(int_param(spec, "idcode", 0x1007'6413))}, {CR, "CR"}};
+    uint32_t at = static_cast<uint32_t>(int_param(spec, "freeze_at", 0x08));
+    for (const std::string& name : words(text_param(spec, "freeze", "APB1_FZ APB2_FZ"))) {
+      all.push_back({at, name});
+      at += 4;
+    }
+    return all;
+  }
   void on_write(uint32_t reg, uint32_t value) override {
     if (reg != IDCODE) reg_(reg) = value;
   }
@@ -140,17 +219,18 @@ class Dbgmcu final : public Model {
 class DeviceInfo final : public Peripheral {
  public:
   DeviceInfo(Chip& chip, const PeripheralSpec& spec) : Peripheral(chip, spec.name), base_(spec.base), bytes_(spec.size, 0xFF) {
+    const auto place = [&](const char* key, int64_t fallback) { return static_cast<uint32_t>(int_param(spec, key, fallback)); };
     const std::string uid = text_param(spec, "uid", "000000000000000000000001");
     if (uid.size() != 24 || uid.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
       throw std::invalid_argument(name() + ": uid must have 24 hexadecimal digits");
     }
-    for (uint32_t i = 0; i < 12; ++i) put(kUid + i, static_cast<uint32_t>(std::stoul(uid.substr(2 * (11 - i), 2), nullptr, 16)), 1);
-    put(kFlashSize, static_cast<uint32_t>(int_param(spec, "flash_kb", 1024)), 2);
+    for (uint32_t i = 0; i < 12; ++i) put(place("uid_at", 0x210) + i, static_cast<uint32_t>(std::stoul(uid.substr(2 * (11 - i), 2), nullptr, 16)), 1);
+    put(place("flash_size_at", 0x222), place("flash_kb", 1024), 2);
     // At 3.3 V: VREFINT is 1.21 V; the sensor gives 0.7725 V at 30 degrees and
     // 0.9725 V at 110, as the datasheet's slope has it.
-    put(kVrefint, 1501, 2);
-    put(kTemperature30, 958, 2);
-    put(kTemperature110, 1207, 2);
+    put(place("vrefint_at", 0x22A), place("vrefint", 1501), 2);
+    put(place("temperature30_at", 0x22C), place("temperature30", 958), 2);
+    put(place("temperature110_at", 0x22E), place("temperature110", 1207), 2);
   }
 
   uint32_t read(uint32_t offset, unsigned width) override { return peek(offset, width).value_or(0); }
@@ -167,8 +247,6 @@ class DeviceInfo final : public Peripheral {
   void state(StateIo&) override {}
 
  private:
-  static constexpr uint32_t kUid = 0x210, kFlashSize = 0x222, kVrefint = 0x22A, kTemperature30 = 0x22C, kTemperature110 = 0x22E;
-
   void put(uint32_t offset, uint32_t value, unsigned width) {
     for (unsigned i = 0; i < width && offset + i < bytes_.size(); ++i) bytes_[offset + i] = static_cast<uint8_t>(value >> 8 * i);
   }
@@ -199,6 +277,7 @@ class NotModelled final : public Peripheral {
 
 std::unique_ptr<Peripheral> make_rng(Chip& chip, const PeripheralSpec& spec) { return std::make_unique<Rng>(chip, spec); }
 std::unique_ptr<Peripheral> make_crc(Chip& chip, const PeripheralSpec& spec) { return std::make_unique<Crc>(chip, spec); }
+std::unique_ptr<Peripheral> make_crc_v2(Chip& chip, const PeripheralSpec& spec) { return std::make_unique<CrcV2>(chip, spec); }
 std::unique_ptr<Peripheral> make_dbgmcu(Chip& chip, const PeripheralSpec& spec) { return std::make_unique<Dbgmcu>(chip, spec); }
 std::unique_ptr<Peripheral> make_device_info(Chip& chip, const PeripheralSpec& spec) {
   return std::make_unique<DeviceInfo>(chip, spec);
