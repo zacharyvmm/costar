@@ -227,6 +227,121 @@ TEST_CASE("SiFive PWM: period and pulse for the outside, and interrupts at the c
   CHECK(bench.system.stopped());
 }
 
+namespace {
+
+constexpr uint32_t kPwmScaled = 0x10, kPwmCompare = 0x20;
+constexpr uint32_t kPwmSticky = 1 << 8, kPwmZero = 1 << 9, kPwmDeglitch = 1 << 10, kPwmRuns = 1 << 12;
+
+// PWM0 at 14.4 MHz: a cycle is 69.4 ns, its comparators have 8 bits and interrupt
+// at 40 to 43.  A run may end two cycles late.
+struct PwmBench : Bench {
+  PwmBench() : Bench(hifive1_with_ram()) {}
+  void compare(unsigned n, uint32_t value) { write(kPwm0 + kPwmCompare + 4 * n, value); }
+  void start(uint32_t config) {
+    begun = system.now();
+    write(kPwm0, config);
+  }
+  void run_to_cycle(uint64_t cycle) { run(begun + cycle * 1'000'000'000 / 14'400'000 + 1); }
+  uint32_t high() { return read(kPwm0) >> 28; }
+
+  Time begun = 0;
+};
+
+}  // namespace
+
+TEST_CASE("SiFive PWM: sticky interrupts stay until firmware clears them in pwmcfg") {
+  PwmBench bench;
+  bench.compare(0, 143);
+  bench.compare(1, 36);
+  bench.compare(2, 200);  // never reached
+  constexpr uint32_t kConfig = kPwmRuns | kPwmZero | kPwmSticky;
+  bench.start(kConfig);
+  bench.run_to_cycle(32);
+  CHECK(bench.high() == 0);
+  bench.run_to_cycle(40);
+  CHECK(bench.high() == 0b0010);
+  CHECK(bench.pending(41));
+  CHECK(!bench.pending(40));
+  // Comparator 0 is high for one cycle in 144, which nobody looks at.
+  bench.run_to_cycle(150);
+  CHECK(bench.read(kPwm0 + kPwmScaled) < 36);
+  CHECK(bench.high() == 0b0011);
+  CHECK(bench.pending(40));
+  bench.write(kPwm0, kConfig | 0b0010u << 28);  // clears one
+  CHECK(bench.high() == 0b0010);
+  bench.write(kPwm0, kConfig);
+  CHECK(bench.high() == 0);
+  bench.run_to_cycle(144 + 40);
+  CHECK(bench.high() == 0b0010);
+  bench.write(kPwm0, kConfig);  // while the count is past it: it is set again
+  CHECK(bench.high() == 0b0010);
+  bench.write(kPwm0, 1u << 28 | kConfig);  // firmware may set one
+  CHECK(bench.high() == 0b0011);
+  bench.compare(1, 140);
+  CHECK(bench.high() == 0b0011);
+  bench.write(kPwm0, kConfig & ~kPwmSticky);
+  CHECK(bench.high() == 0);
+}
+
+TEST_CASE("SiFive PWM: a deglitched interrupt doesn't fall before the counter starts over") {
+  PwmBench bench;
+  bench.compare(0, 143);
+  bench.compare(1, 36);
+  bench.start(kPwmRuns | kPwmZero | kPwmDeglitch);
+  bench.run_to_cycle(50);
+  CHECK(bench.high() == 0b0010);
+  bench.compare(1, 100);
+  CHECK(bench.high() == 0b0010);
+  bench.run_to_cycle(138);
+  CHECK(bench.high() == 0b0010);
+  bench.run_to_cycle(150);
+  CHECK(bench.high() == 0);
+  bench.run_to_cycle(144 + 95);
+  CHECK(bench.high() == 0);
+  bench.run_to_cycle(144 + 105);
+  CHECK(bench.high() == 0b0010);
+  bench.compare(0, 50);  // the count is past it: a new period
+  CHECK(bench.read(kPwm0 + kPwmScaled) == 0);
+  CHECK(bench.high() == 0);
+}
+
+TEST_CASE("SiFive PWM: without pwmzerocmp a period is the comparators' whole range") {
+  PwmBench bench;
+  bench.compare(1, 0x80);
+  for (const uint32_t mode : {0u, kPwmDeglitch}) {
+    bench.write(kPwm0 + 0x08, 0);
+    bench.start(kPwmRuns | mode);
+    bench.run_to_cycle(0x90);
+    CHECK(bench.high() == 0b0010);
+    bench.run_to_cycle(0x110);
+    CHECK(bench.high() == 0);
+    bench.run_to_cycle(0x190);
+    CHECK(bench.high() == 0b0010);
+  }
+}
+
+TEST_CASE("SiFive PWM: slices of time and a snapshot change nothing about sticky interrupts") {
+  const auto begin = [](PwmBench& bench) {
+    bench.compare(0, 143);
+    bench.compare(1, 36);
+    bench.start(kPwmRuns | kPwmZero | kPwmSticky);
+  };
+  PwmBench whole, sliced, second;
+  for (PwmBench* bench : {&whole, &sliced}) begin(*bench);
+  constexpr Time kEnd = 30'000;
+  whole.run(kEnd);
+  for (Time at = 1'000; at < kEnd; at += 700) {
+    sliced.run(at);
+    sliced.high();
+    if (at == 3'800) second.system.restore(sliced.system.save());
+  }
+  sliced.run(kEnd);
+  second.run(kEnd);
+  CHECK(sliced.system.save() == whole.system.save());
+  CHECK(second.system.save() == whole.system.save());
+  CHECK(second.high() == 0b0011);
+}
+
 TEST_CASE("SiFive AON: the watchdog resets the chip unless it is fed") {
   Bench bench(hifive1_with_ram());
   const auto unlocked = [&](uint32_t offset, uint32_t value) {
@@ -292,6 +407,24 @@ TEST_CASE("SiFive SPI: a byte is a request, and HOLD keeps the part selected") {
   bench.write(kSpi1 + kSpiTransmit, 0x01);
   CHECK(last_frame(bench, "spi1") == "tx 00 04 03 00 01 00 01 01");  // AUTO: alone
   bench.write(kSpi1 + 0x40, 8 << 16 | 2);  // quad
+  CHECK(bench.system.stopped());
+}
+
+TEST_CASE("SiFive SPI: txdata takes a byte, as Freedom Metal writes it") {
+  Bench bench(hifive1_with_ram());
+  const Time start = bench.system.now();
+  bench.write(kSpi1 + kSpiTransmit, 0x55, 1);
+  CHECK(last_frame(bench, "spi1") == "tx 00 01 03 00 01 00 01 55");
+  bench.system.receive("spi1", {0, 1, 0, 0xA5});
+  for (uint32_t byte = 0; byte < 8; ++byte) {
+    CHECK(bench.read(kSpi1 + kSpiTransmit) == 0);
+    bench.write(kSpi1 + kSpiTransmit, byte, 1);
+  }
+  CHECK(bench.read(kSpi1 + kSpiTransmit) == 1u << 31);  // full
+  bench.run(start + 5'000);                             // a byte is 4.4 us
+  CHECK(bench.read(kSpi1 + kSpiReceive) == 0xA5);
+  CHECK(!bench.system.stopped());
+  bench.write(kSpi1 + kSpiSelectMode, 2, 1);  // other registers are words
   CHECK(bench.system.stopped());
 }
 

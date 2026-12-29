@@ -2521,9 +2521,9 @@ from bit 16. The PLIC and the CLINT drive bits of `mip` by lines above 1024.
 | `riscv-clint`, `riscv-plic` | As in QEMU's `virt` and SiFive's chips. |
 | `riscv-clic` | Draft 0.9, machine mode: levels, selective hardware vectoring, `mnxti`, `mscratchcsw`, registers in memory or by `miselect`. |
 | `ns16550`, `sifive-uart` | A costar channel each, with the bit times that their divisors set. |
-| `sifive-prci`, `-gpio`, `-aon`, `-pwm`, `sifive-test` | The FE310's clocks, pins, watchdog, RTC and PWM; QEMU's exit device. |
+| `sifive-prci`, `-gpio`, `-aon`, `-pwm`, `sifive-test` | The FE310's clocks, pins, watchdog, RTC and PWM, and QEMU's exit device. PWM supports sticky and deglitched interrupts. Reported pulses describe the comparators before those bits are held. |
 
-| `sifive-spi`, `opencores-i2c` | A costar channel each, with the requests of `costar_spi.h` and `costar_i2c.h`. The SPI flash that the FE310 runs from is memory, not a part on its bus. |
+| `sifive-spi`, `opencores-i2c` | A costar channel each, with the requests of `costar_spi.h` and `costar_i2c.h`. SPI accepts byte writes to `txdata`. The SPI flash that the FE310 runs from is memory, not a part on its bus. |
 
 The boards are [`qemu_virt_riscv32`](../boards/qemu_virt_riscv32.toml), QEMU's `virt`
 without flash, PCI and virtio, and [`hifive1`](../boards/hifive1.toml), SiFive's

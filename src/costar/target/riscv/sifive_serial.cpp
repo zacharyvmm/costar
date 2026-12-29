@@ -66,6 +66,12 @@ class SifiveSpi final : public WordPeripheral {
 
   void state(StateIo& io) override { io(hz_, registers_, transmit_, received_, shifting_, awaiting_, open_, tag_, miso_, done_at_); }
 
+  // Freedom Metal writes one byte to txdata. Other accesses are still words.
+  void write(uint32_t offset, uint32_t value, unsigned width) override {
+    if (width == 1 && offset == kTransmit) return write_word(offset, value & 0xFF);
+    WordPeripheral::write(offset, value, width);
+  }
+
   void receive(std::string_view, Frame frame) override {
     const bool answers = frame.size() > COSTAR_SPI_REPLY_HEADER && frame[1] == tag_ && awaiting_;
     if (!answers) return;
