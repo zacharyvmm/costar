@@ -2554,8 +2554,11 @@ the former with `riscv::qemu_virt()`; one compares the two.
 [`miv`](../boards/miv.toml) follows the FreeRTOS SoftConsole demo for Renode.
 The UART and both timers have a 66 MHz bus clock (`clock_hz`). Timers 0 and 1
 drive PLIC sources 30 and 31. With `priority_bits = 0`, each source has fixed
-priority 1 and the lowest source number wins a tie. CoreGPIO and the flash
-controller are absent.
+priority 1 and the lowest source number wins a tie. The CoreGPIO input
+port drives source 29. Switches 0 to 2 pull the corresponding inputs low
+when pressed. The LEDs use the output port. There is no flash controller.
+For older images that write `medeleg` or `mideleg` at startup, set
+`legacy_delegation = true` in the board's `[core]` table.
 
 ### The Cortex-M cores
 
