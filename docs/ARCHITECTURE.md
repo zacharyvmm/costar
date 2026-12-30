@@ -3314,6 +3314,10 @@ The STM32H743 and H753 keep the two issue override bits in the AXI
 interconnect's `TARG7_FN_MOD` at `0x51008108`. This lets startup code apply
 the SRAM erratum workaround. It does not change bus timing.
 
+**H753 CRYP.** The AES engine supports ECB, CBC, CTR, GCM and CCM with polling,
+interrupts and DMA. Block timings are approximate, and saved context registers
+use the model's own representation. DES and triple DES stop the machine.
+
 **Low power.** One table for each family says what goes on in each mode, from run to
 shutdown: [`modes.hpp`](../src/costar/target/stm32/modes.hpp). RCC, PWR, the RTC and the
 independent watchdog all go by it.
