@@ -13,6 +13,7 @@
 
 #include "costar/target/image_file.hpp"
 #include "costar/world.hpp"
+#include "elf_file.hpp"
 #include "toy.hpp"
 
 using namespace costar::target;
@@ -119,6 +120,60 @@ Bytes uimage(const Bytes& data, uint32_t load, uint32_t entry, uint8_t architect
 }
 
 }  // namespace
+
+// Add a fourth section to elf_file(), with one vendor record and one scope.
+static Bytes with_attributes(const Bytes& data, uint8_t scope = 1) {
+  Bytes file = elf_file(ElfImage::kArm, 0x0800'0000, {0, 0, 0, 0}, {});
+  Bytes section = Bytes{'A', 0, 0, 0, 0, 'a', 'e', 'a', 'b', 'i', 0, scope, 0, 0, 0, 0} + data;
+  put(section, 1, section.size() - 1);
+  put(section, 12, section.size() - 11);
+  file[48] = 4;
+  put(file, 0xf8 + 4, 0x7000'0003);
+  put(file, 0xf8 + 16, file.size());
+  put(file, 0xf8 + 20, section.size());
+  return file + section;
+}
+
+TEST_CASE("Cortex-M boards reject Arm ELFs that require another profile before reset") {
+  const Directory dir;
+  const auto attempt = [&](const Bytes& data) {
+    const auto file = dir.write("app.elf", with_attributes(data));
+    return error_of([&] { load({{.file = file}}); });
+  };
+  CHECK(has(attempt({5, 'R', '8', 0, 6, 10, 7, 'R'}), "is for Cortex-R, and board small has a cortex-m4"));
+  CHECK(has(attempt({6, 10, 7, 'A'}), "Cortex-A"));
+  CHECK(has(attempt({6, 10, 7, 'S'}), "Cortex-A or Cortex-R"));
+  CHECK(has(attempt({6, 15, 7, 0}), "Cortex-R"));  // Armv8-R needs no explicit profile
+  CHECK(has(attempt({6, 14}), "Cortex-A"));
+  CHECK(attempt({6, 10}) == "no error");  // generic Armv7
+  CHECK(attempt({6, 17}) == "no error");
+  CHECK(attempt({6, 13, 7, 'M'}) == "no error");
+  CHECK(attempt({5, 7, 'R', 0, 6, 10, 7, 0}) == "no error");  // embedded in a name
+  CHECK(has(attempt({32, 1, 'v', 0, 128, 1, 128, 1, 7, 'R'}), "Cortex-R"));
+
+  Bytes other = with_attributes({7, 'R'});
+  other[other.size() - 13] = 'x';  // another vendor
+  CHECK(parse_elf(other, "vendor").arm_profile == 0);
+  CHECK(parse_elf(with_attributes({1, 0, 7, 'R'}, 2), "section").arm_profile == 0);
+  const auto symbols = dir.write("symbols.elf", with_attributes({7, 'A'}));
+  CHECK(has(error_of([&] { load({}, {{.file = symbols}}); }), "Cortex-A"));
+}
+
+TEST_CASE("Arm build attributes stay inside their vendor and file records") {
+  const auto malformed = [](const Bytes& file) {
+    return has(error_of([&] { parse_elf(file, "bad"); }), "malformed Arm build attributes");
+  };
+  CHECK(malformed(with_attributes({5, 'x'})));  // no terminator
+  CHECK(malformed(with_attributes({7, 128})));
+  CHECK(malformed(with_attributes({7, 128, 128, 128, 128, 16})));
+  Bytes file = with_attributes({7, 'M'});
+  put(file, file.size() - 6, 4);  // length smaller than the scope header
+  CHECK(malformed(file));
+  put(file, file.size() - 6, 8);  // extends beyond the vendor
+  CHECK(malformed(file));
+  put(file, file.size() - 17, 0);
+  CHECK(malformed(file));
+}
 
 TEST_CASE("Intel HEX loads its data, over all three kinds of addresses") {
   const Directory dir;

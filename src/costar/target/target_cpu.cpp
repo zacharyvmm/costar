@@ -19,8 +19,18 @@ std::vector<DeviceSpec> devices_of(const TargetSpec& spec) {
 }
 
 Firmware load_firmware(const std::filesystem::path& firmware, const TargetSpec& spec) {
-  if (spec.images.empty()) return load_firmware({{.file = firmware}}, spec.symbols, spec.board);
-  return load_firmware(spec.images, spec.symbols, spec.board);
+  std::vector<ImageFile> single;
+  if (spec.images.empty()) single.push_back({.file = firmware});
+  Firmware loaded = load_firmware(spec.images.empty() ? single : spec.images, spec.symbols, spec.board);
+  if (spec.entry) {
+    const auto riscv = [](const CoreSpec& core) { return core.type.starts_with("rv"); };
+    if (!riscv(spec.board.core) || !std::ranges::all_of(spec.board.other_cores, riscv)) {
+      throw std::invalid_argument("board " + spec.board.name + ": entry requires a RISC-V board");
+    }
+    if (*spec.entry & 1) throw std::invalid_argument("board " + spec.board.name + ": entry must be an even address");
+    loaded.image.entry = *spec.entry;
+  }
+  return loaded;
 }
 
 TargetCpu::TargetCpu(const std::filesystem::path& firmware, TargetSpec spec, Outside& machine)

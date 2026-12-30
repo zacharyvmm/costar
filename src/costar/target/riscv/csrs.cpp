@@ -10,13 +10,18 @@ namespace {
 
 enum Csr : uint32_t {
   kFflags = 0x001, kFrm = 0x002, kFcsr = 0x003,
-  kMstatus = 0x300, kMisa = 0x301, kMie = 0x304, kMtvec = 0x305, kMcounteren = 0x306, kMenvcfg = 0x30A,
+  kMstatus = 0x300, kMisa = 0x301, kMedeleg = 0x302, kMideleg = 0x303,
+  kMie = 0x304, kMtvec = 0x305, kMcounteren = 0x306, kMenvcfg = 0x30A,
   kMstatush = 0x310, kMenvcfgh = 0x31A, kMcountinhibit = 0x320, kMhpmevent3 = 0x323, kMhpmevent31 = 0x33F,
   kMscratch = 0x340, kMepc = 0x341, kMcause = 0x342, kMtval = 0x343, kMip = 0x344,
   kPmpcfg0 = 0x3A0, kPmpaddr0 = 0x3B0,
   // The CLIC's; mintstatus was 0x346 in the drafts before February 2023.
   kMtvt = 0x307, kMnxti = 0x345, kOldMintstatus = 0x346, kMintthresh = 0x347, kMscratchcsw = 0x348, kMscratchcswl = 0x349,
   kMiselect = 0x350, kMireg = 0x351, kMireg2 = 0x352, kMintstatus = 0xFB1,
+  // VexRiscv's ExternalInterruptArrayPlugin and DBusCachedPlugin.
+  kVexInterruptMask = 0xBC0, kVexInterruptsPending = 0xFC0, kVexDataCache = 0xCC0,
+  // Andes'.
+  kMxstatus = 0x7C4, kMcacheCtl = 0x7CA, kMmiscCtl = 0x7D0,
   kTselect = 0x7A0, kTdata1 = 0x7A1, kTdata2 = 0x7A2, kTdata3 = 0x7A3, kTinfo = 0x7A4,
   kMcycle = 0xB00, kMinstret = 0xB02, kMhpmcounter31 = 0xB1F,
   kCycle = 0xC00, kTime = 0xC01, kInstret = 0xC02, kHpmcounter31 = 0xC1F,
@@ -126,6 +131,10 @@ std::optional<uint32_t> Hart::read_csr(uint32_t number) const {
       return state_.mstatus | (dirty ? mstatus::kSd : 0);
     }
     case kMisa: return isa_.misa();
+    case kMedeleg:
+    case kMideleg:
+      if (legacy_delegation_) return 0;
+      return std::nullopt;
     case kMie: return clic_mode() ? 0 : mie_;
     case kMip: return clic_mode() ? 0 : lines_;
     case kMtvec: return mtvec_;
@@ -173,6 +182,8 @@ std::optional<uint32_t> Hart::read_csr(uint32_t number) const {
     const std::optional<uint64_t> value = read_user_counter(counter);
     if (value) return half(*value);
   }
+  if (const auto value = isa_.xvexriscv ? read_vex_csr(number) : std::nullopt) return value;
+  if (const auto value = isa_.xandes ? read_andes_csr(number) : std::nullopt) return value;
   return clic_ != nullptr ? read_clic_csr(number) : std::nullopt;
 }
 
@@ -261,6 +272,8 @@ void Hart::write_csr(uint32_t number, uint32_t value) {
   const unsigned shift = number == counter ? 0 : 32;
   if (counter == kMcycle) write_counter(mcycle_, cycles_, shift, value);
   if (counter == kMinstret) write_counter(minstret_, retired(), shift, value);
+  if (isa_.xvexriscv) write_vex_csr(number, value);
+  if (isa_.xandes) write_andes_csr(number, value);
   if (clic_ != nullptr) write_clic_csr(number, value);
 }
 
@@ -299,6 +312,51 @@ void Hart::write_mstatus(uint32_t value) {
   if (isa_.user && mpp_exists) writable |= mstatus::kMpp;
   state_.mstatus = (state_.mstatus & ~writable) | (value & writable);
   select_tlbs();
+}
+
+// ── VexRiscv ──────────────────────────────────────────────────────────
+
+// Its source masks what is pending before anyone reads it.
+std::optional<uint32_t> Hart::read_vex_csr(uint32_t number) const {
+  switch (number) {
+    case kVexInterruptMask: return vex_interrupts_.mask;
+    case kVexInterruptsPending: return vex_interrupts_.pending();
+    case kVexDataCache: return 0;  // of a way and a line: firmware that flushes them one by one is done at once
+    default: return std::nullopt;
+  }
+}
+
+void Hart::write_vex_csr(uint32_t number, uint32_t value) {
+  if (number != kVexInterruptMask) return;
+  vex_interrupts_.mask = value;
+  interrupts_changed();
+}
+
+// ── Andes V5 ──────────────────────────────────────────────────────────
+
+std::optional<uint32_t> Hart::read_andes_csr(uint32_t number) const {
+  switch (number) {
+    case kMcacheCtl: return andes_.cache;
+    case kMmiscCtl: return andes_.miscellaneous;
+    case kMxstatus: return 0;  // no throttling (PFT_EN), and no errors in caches (DME)
+    default: return std::nullopt;
+  }
+}
+
+// Caches, prefetching and prediction only remember that they are on.
+void Hart::write_andes_csr(uint32_t number, uint32_t value) {
+  // Bits 0 to 10 and DC_WAROUND.  DC_COHEN stays 0: there is no coherence
+  // manager, or firmware would wait for its DC_COHSTA.
+  constexpr uint32_t kCacheWritable = 0x67FF;
+  // VEC_PLIC stays 0: the PLIC has no vectored mode.
+  constexpr uint32_t kCompatible = 1 << 2, kNonBlockingLoads = 1 << 8;
+  constexpr uint32_t kMiscellaneousWritable =
+      kCompatible | AndesControl::kBranchPrediction | AndesControl::kMisaligned | kNonBlockingLoads;
+  if (number == kMcacheCtl) andes_.cache = value & kCacheWritable;
+  if (number != kMmiscCtl) return;
+  const bool misaligned = misaligned_allowed();
+  andes_.miscellaneous = value & kMiscellaneousWritable;
+  if (misaligned_allowed() != misaligned) forget_loops();  // a turn that went well may trap now
 }
 
 // ── Counters ──────────────────────────────────────────────────────────

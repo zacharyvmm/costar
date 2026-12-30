@@ -143,6 +143,106 @@ TEST_CASE("rp2040 clocks: from the crystal and the PLLs") {
   CHECK(started.read("clocks.CLK_REF_SELECTED") == 4);
 }
 
+TEST_CASE("rp2040 clocks: resus runs clk_sys from clk_ref when its PLL stops, until it is cleared") {
+  constexpr uint32_t kClearBit = bit(16), kEnableBit = bit(8);
+  PicoBoard board;
+  const uint32_t control = board.address("clocks.CLK_SYS_RESUS_CTRL");
+  const auto sys_khz = [&] {
+    board.write("clocks.FC0_SRC", 9);
+    return board.read("clocks.FC0_RESULT") >> 5;
+  };
+  // As the Pico SDK's clocks_enable_resus() does it.
+  board.write("clocks.INTE", 1);
+  board.write(control, kEnableBit | 6);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 0);
+  CHECK_FALSE(board.irq(17));
+
+  board.write("pll_sys.PWR", 0x2D);
+  CHECK_FALSE(board.system().stopped());
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 1);
+  CHECK(board.read("clocks.INTR") == 1);
+  CHECK(board.read("clocks.INTS") == 1);
+  CHECK(board.irq(17));
+  CHECK(sys_khz() == 12'000);
+  CHECK(board.read("clocks.CLK_SYS_CTRL") == 1);  // still what firmware chose
+  CHECK(board.read("clocks.CLK_SYS_SELECTED") == 1);
+  board.write("clocks.INTE", 0);
+  CHECK_FALSE(board.irq(17));
+  CHECK(board.read("clocks.INTR") == 1);
+  board.write("clocks.INTE", 1);
+  CHECK(board.irq(17));
+
+  // The PLL's return alone doesn't end it.
+  board.write("clocks.CLK_SYS_CTRL", 0);
+  board.pll("pll_sys", 125, 6, 2);
+  CHECK(board.irq(17));
+  CHECK(sys_khz() == 12'000);
+  board.write(control + kSet, kClearBit);
+  board.write(control + kClear, kClearBit);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 0);
+  CHECK_FALSE(board.irq(17));
+  board.write("clocks.CLK_SYS_CTRL", 1);
+  CHECK(sys_khz() == 125'000);
+  CHECK(board.read("clocks.CLK_SYS_SELECTED") == 2);
+
+  board.write("pll_sys.PWR", 0x2D);  // and once more
+  CHECK(board.irq(17));
+  CHECK(sys_khz() == 12'000);
+  CHECK_FALSE(board.system().stopped());
+}
+
+TEST_CASE("rp2040 clocks: resus is forced, or comes for a clk_sys too slow for its timeout") {
+  PicoBoard board;
+  board.write("clocks.CLK_SYS_RESUS_CTRL", bit(12) | 0xFF);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 1);
+  CHECK_FALSE(board.irq(17));  // not enabled
+  board.write("clocks.CLK_SYS_RESUS_CTRL", 0xFF);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 1);
+  board.write("clocks.CLK_SYS_RESUS_CTRL", bit(16) | 0xFF);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 0);
+  CHECK(board.read("clocks.CLK_SYS_SELECTED") == 2);
+
+  board.write("clocks.CLK_SYS_DIV", 125 << 8);  // 1 MHz, clk_ref being 12 MHz
+  board.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 24);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 0);
+  board.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 6);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 1);
+  CHECK_FALSE(board.system().stopped());
+}
+
+TEST_CASE("rp2040 clocks: a clk_sys that stops is unsupported without resus, or with clk_ref stopped too") {
+  PicoBoard without;
+  without.write("pll_sys.PWR", 0x2D);
+  CHECK(without.unsupported("clk_sys"));
+
+  PicoBoard both;
+  both.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 0xFF);
+  both.write("xosc.CTRL", 0xD1EAA0);  // the crystal, of clk_ref and the PLL
+  CHECK(both.unsupported("clk_sys"));
+
+  PicoBoard uncured;  // cleared before clk_sys has a clock again
+  uncured.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 0xFF);
+  uncured.write("pll_sys.PWR", 0x2D);
+  CHECK_FALSE(uncured.system().stopped());
+  uncured.write("clocks.CLK_SYS_RESUS_CTRL", bit(16) | bit(8) | 0xFF);
+  CHECK(uncured.unsupported("clk_sys"));
+}
+
+TEST_CASE("rp2040 clocks: a snapshot keeps a resus") {
+  check_snapshots(7, 1, [](PicoBoard& board, unsigned step) {
+    switch (step) {
+      case 0: board.write("clocks.INTE", 1); break;
+      case 1: board.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 6); break;
+      case 2: board.write("pll_sys.PWR", 0x2D); break;
+      case 3: board.write("clocks.CLK_PERI_DIV", 0); break;  // looks at every clock again
+      case 4: board.write("clocks.CLK_SYS_CTRL", 0); break;
+      case 5: board.write("clocks.CLK_SYS_RESUS_CTRL", bit(16) | bit(8) | 6); break;
+      default: board.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 6);
+    }
+    board.run_us(1);
+  });
+}
+
 TEST_CASE("rp2040 timer: 64 bits read in two halves, and four alarms") {
   PicoBoard board;
   board.write("timer.TIMELW", 0xFFFF'FFF0);
@@ -1160,6 +1260,123 @@ TEST_CASE("rp2040 watchdog: PSM.WDSEL chooses the chip, with or without its osci
   PicoBoard other;
   fire(other, bit(12));
   CHECK(other.unsupported("WDSEL"));
+}
+
+// ── What PSM turns off ────────────────────────────────────────────────
+
+namespace {
+constexpr uint32_t kSioStage = bit(14), kProc0Stage = bit(15), kProc1Stage = bit(16), kAllStages = 0x1FFFF;
+}
+
+TEST_CASE("rp2040 psm: firmware resets SIO and core 1 from core 0, as embassy-rp does before main()") {
+  PicoBoard board;
+  const auto resets = [&](unsigned core) { return dynamic_cast<SleepingCore&>(board.system().core(core)).resets; };
+  board.write("uart0.UARTIBRD", 67);
+  board.function(2, 5);
+  CHECK(board.read("sio.SPINLOCK31") == bit(31));  // a critical section that a reset cut short
+  board.write("sio.GPIO_OUT", bit(2));
+  board.write("sio.GPIO_OE", bit(2));
+  board.write("sio.GPIO_HI_OUT", 1);
+  board.write("sio.DIV_UDIVIDEND", 100);
+  board.write("sio.DIV_UDIVISOR", 7);
+  board.write("sio.INTERP0_BASE0", 9);
+  board.write("sio.INTERP1_CTRL_LANE0", bit(15));
+  for (int i = 0; i < 9; ++i) board.write("sio.FIFO_WR", 5);  // one too many
+  CHECK((board.read("sio.FIFO_ST") & 6) == 4);
+  CHECK(board.irq(15, 0));
+  CHECK(board.irq(16, 1));
+  CHECK(board.level(2) == 1);
+  const unsigned first = resets(0), second = resets(1);
+
+  board.write("psm.FRCE_ON", kProc0Stage);
+  CHECK(board.read("psm.DONE") == kAllStages);
+  board.write("psm.FRCE_OFF", kSioStage | kProc1Stage);
+  CHECK(board.read("psm.FRCE_OFF") == (kSioStage | kProc1Stage));
+  CHECK(board.read("psm.DONE") == (kAllStages & ~(kSioStage | kProc1Stage)));
+  CHECK_FALSE(board.system().in_reset(0));
+  CHECK(board.system().in_reset(1));
+  CHECK((board.output("gpio", 1) & bit(2)) == 0);  // the pin is let go at once
+  CHECK_FALSE(board.irq(15, 0));
+  CHECK(board.warnings("sio") == 0);
+  board.write("sio.GPIO_OE", bit(2));  // lost, and a bug
+  CHECK(board.warnings("sio") == 1);
+
+  board.write("psm.FRCE_OFF", 0);
+  CHECK(board.read("psm.DONE") == kAllStages);
+  board.write("psm.FRCE_ON", 0);
+  CHECK(board.read("psm.DONE") == kAllStages);
+  CHECK_FALSE(board.system().in_reset(0));
+  CHECK_FALSE(board.system().in_reset(1));
+  CHECK(resets(0) == first);
+  CHECK(resets(1) == second + 1);
+  CHECK_FALSE(board.irq(16, 1));
+
+  for (const char* const name : {"SPINLOCK_ST", "GPIO_OUT", "GPIO_OE", "GPIO_HI_OUT", "DIV_UDIVIDEND", "DIV_UDIVISOR",
+                                 "DIV_QUOTIENT", "INTERP0_BASE0", "INTERP1_CTRL_LANE0"}) {
+    CAPTURE(name);
+    CHECK(board.read(std::string("sio.") + name) == 0);
+  }
+  CHECK(board.read("sio.FIFO_ST") == 2);
+  CHECK(board.read("sio.DIV_CSR") == 1);
+  CHECK(board.read("sio.SPINLOCK31") == bit(31));
+  CHECK(board.read("uart0.UARTIBRD") == 67);  // nothing else was reset
+  CHECK(board.read("gpio.GPIO2_CTRL") == 5);
+  CHECK_FALSE(board.system().stopped());
+}
+
+TEST_CASE("rp2040 psm: a stage follows the one before it into reset, unless it is forced on") {
+  struct Case {
+    uint32_t on, off, in_reset;
+  };
+  for (const Case& it : {
+           Case{0, kSioStage, kSioStage | kProc0Stage | kProc1Stage},
+           Case{0, kProc0Stage, kProc0Stage | kProc1Stage},
+           Case{0, kProc1Stage, kProc1Stage},
+           Case{kProc0Stage, kSioStage, kSioStage},  // core 1 follows core 0, which runs
+           Case{kProc1Stage, kSioStage, kSioStage | kProc0Stage},
+           Case{kProc1Stage, kProc0Stage, kProc0Stage},
+           Case{kAllStages, kSioStage | kProc1Stage, kSioStage | kProc1Stage},  // off wins
+           Case{kAllStages, 0, 0},
+       }) {
+    CAPTURE(it.on);
+    CAPTURE(it.off);
+    PicoBoard board;
+    const auto check = [&](uint32_t in_reset) {
+      CHECK(board.read("psm.DONE") == (kAllStages & ~in_reset));
+      CHECK(board.system().in_reset(0) == ((in_reset & kProc0Stage) != 0));
+      CHECK(board.system().in_reset(1) == ((in_reset & kProc1Stage) != 0));
+    };
+    board.write("psm.FRCE_ON", it.on);
+    check(0);
+    board.write(board.address("psm.FRCE_OFF") + kSet, it.off);
+    check(it.in_reset);
+    board.write(board.address("psm.FRCE_OFF") + kClear, it.off);
+    check(0);
+  }
+
+  PicoBoard board;  // FRCE_ON is let go too early
+  board.write("psm.FRCE_ON", kProc0Stage);
+  board.write("psm.FRCE_OFF", kSioStage);
+  CHECK_FALSE(board.system().in_reset(0));
+  board.write("psm.FRCE_ON", 0);
+  CHECK(board.system().in_reset(0));
+  CHECK(board.system().in_reset(1));
+  // A watchdog that resets core 1 doesn't start it while the chain holds it.
+  board.write("psm.WDSEL", kProc1Stage);
+  board.write("watchdog.CTRL", bit(31));
+  CHECK(board.system().in_reset(1));
+  CHECK_FALSE(board.system().stopped());
+}
+
+TEST_CASE("rp2040 psm: turning anything before SIO off isn't supported") {
+  for (unsigned stage = 0; stage < 14; ++stage) {
+    CAPTURE(stage);
+    PicoBoard board;
+    board.write("psm.FRCE_ON", kAllStages);
+    board.write("psm.FRCE_OFF", bit(stage) | kProc1Stage);
+    CHECK(board.unsupported("FRCE_OFF"));
+    CHECK_FALSE(board.system().in_reset(1));
+  }
 }
 
 // ── Peripherals ───────────────────────────────────────────────────────

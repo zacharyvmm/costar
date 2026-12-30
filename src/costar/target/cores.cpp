@@ -181,7 +181,13 @@ bool System::run_present(Time until, bool in_turn) {
   const uint64_t budget = std::min(cycles_until(until), pause_at_ - cycles());
   if (budget == 0) return true;
   const uint64_t before = core_->cycles();
-  lane.bus->start_run(in_turn);
+  // A core may have run ahead privately before another core reset it. Let it
+  // reach the same point in every slicing, but give it no more turns on the
+  // shared bus before the reset takes effect at the end of the epoch.
+  const bool resetting = in_turn && !put_off_.empty() && std::ranges::any_of(put_off_, [&](const Influence& i) {
+    return i.core == present_ && i.kind == Influence::Kind::Hold;
+  });
+  lane.bus->start_run(in_turn && !resetting);
   running_ = true;
   ahead_ = !in_turn;
   run_core(budget);
@@ -192,7 +198,9 @@ bool System::run_present(Time until, bool in_turn) {
   const uint64_t passed = core_->cycles() - before;
   executed_ += passed;
   lane.executed += passed;
-  if (lane.bus->held() == Bus::Held::Epoch) lane.waits_for_epoch = true;
+  if (lane.bus->held() == Bus::Held::Epoch || (resetting && lane.bus->held() == Bus::Held::Turn)) {
+    lane.waits_for_epoch = true;
+  }
   lane.bus->start_run(/*has_turn=*/true);  // for whoever uses it between runs: a debugger
   const bool changed_itself = !own_.empty();
   for (const Influence& influence : std::exchange(own_, {})) apply(influence);

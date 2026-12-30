@@ -33,6 +33,7 @@ struct ElfImage {
   };
 
   uint16_t machine = 0;
+  uint8_t arm_profile = 0;  // Tag_CPU_arch_profile, zero if unknown
   uint32_t entry = 0;
   std::vector<Segment> segments;  // only those with bytes in the file
   std::vector<Symbol> symbols;    // by address; empty if stripped
@@ -53,7 +54,10 @@ struct ElfImage {
 };
 
 // Whether `file` starts as an ELF for a microcontroller: 32-bit, little-endian,
-// EM_ARM or EM_RISCV, and an executable (not a host shared object).
+// EM_ARM or EM_RISCV, and an executable (not a host shared object).  Also an Arm
+// ET_REL file with program headers, which object files don't have: load_elf()
+// takes it if it is a linked image that was flattened (Hubris's are), and says
+// why if not.
 bool is_target_elf(const std::filesystem::path& file);
 // Throws std::runtime_error naming the file if it isn't one or is malformed.
 ElfImage load_elf(const std::filesystem::path& file);

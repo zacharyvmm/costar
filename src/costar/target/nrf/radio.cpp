@@ -19,6 +19,7 @@
 // Parameters:
 //   coded      whether it has the coded PHY (false)
 //   ieee802154 whether it has IEEE 802.15.4 (false)
+//   rxidle_tx_ramp_ns fast 802.15.4 TXEN to TXREADY from RXIDLE (40100)
 #include <algorithm>
 #include <array>
 #include <format>
@@ -116,7 +117,11 @@ class Radio final : public Model, public PacketReceiver {
                {17, CCAIDLE, STOP}, {kTxreadyStart, TXREADY, START}, {kRxreadyStart, RXREADY, START}, {20, PHYEND, DISABLE},
                {21, PHYEND, START}}),
         has_coded_(param<bool>("coded", false)),
-        has_ieee802154_(param<bool>("ieee802154", false)) {
+        has_ieee802154_(param<bool>("ieee802154", false)),
+        rxidle_tx_ramp_(has_ieee802154_ ? param<int64_t>("rxidle_tx_ramp_ns", kFastRampUp) : kFastRampUp) {
+    if (rxidle_tx_ramp_ == 0 || rxidle_tx_ramp_ > UINT32_MAX) {
+      throw std::invalid_argument(spec.name + ": rxidle_tx_ramp_ns must be from 1 to 4294967295");
+    }
     accept({0x73C, 0x740, 0x774});  // erratum 102's, 106's, 107's, 158's and 164's workarounds
   }
 
@@ -265,7 +270,9 @@ class Radio final : public Model, public PacketReceiver {
       warn_once(TXEN | 3, "is enabled while the 32 MHz crystal is off: a real radio is off its frequency then");
     }
     const bool fast = (reg_(MODECNF0) & 1) != 0;
-    const Time ramp = fast ? kFastRampUp : timing(*mode).ramp_up;
+    const bool turnaround = transmits && state_ == State::RxIdle && *mode == Phy::Ieee802154;
+    const Time fast_ramp = turnaround ? rxidle_tx_ramp_ : kFastRampUp;
+    const Time ramp = fast ? fast_ramp : timing(*mode).ramp_up;
     state_ = ramp_up;
     changes_at_ = moment() + ramp;
 
@@ -745,6 +752,7 @@ class Radio final : public Model, public PacketReceiver {
   }
 
   const bool has_coded_, has_ieee802154_;
+  const Time rxidle_tx_ramp_;
   Clock* clock_ = nullptr;
   std::vector<PacketListener*> listeners_;
 
