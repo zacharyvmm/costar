@@ -36,6 +36,7 @@ std::unique_ptr<Peripheral> make_i2c(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_usart_v2(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_i2c_v2(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_adc(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_comp(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_adc_common(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_dac(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_iwdg(Chip& chip, const PeripheralSpec& spec);

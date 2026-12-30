@@ -3237,6 +3237,7 @@ models, plants and inputs work as they do for Zephyr's costar drivers (§5).
 | Ethernet | Channel; frames without FCS. `<name>-phy` register 0 pulls the cable out. |
 | GPIO | Registers: 0 the inputs, 1 the outputs, 16 to 31 one pin each (2: released) |
 | ADC, DAC | Registers: a channel each, in millivolts |
+| COMP on the WB55 | Registers. Input 16 × port + pin sets a voltage in millivolts (PA0 is 0). Write 0xFFFFFFFF to follow the pin again. Outputs 128 and 129 give the two comparator levels. |
 | Timers | Registers: PWM outputs as period and pulse in nanoseconds, capture inputs, an encoder's position |
 | SDIO, SDMMC | None: the card is part of the board (`card_mb`) |
 | QUADSPI | None: the flash chip is part of the board (`flash = "n25q128a"`) |
