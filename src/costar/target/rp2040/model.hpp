@@ -56,7 +56,7 @@ class Model : public Peripheral {
   // Through an alias it is the same register.
   std::string register_name(uint32_t offset) const override;
 
-  // ── For RESETS and CLOCKS ───────────────────────────────────────────
+  // ── For RESETS, PSM and CLOCKS ──────────────────────────────────────
   // This peripheral's bit in RESETS; -1: only a reset of the chip resets it.
   int reset_bit() const { return reset_bit_; }
   void hold_in_reset(bool on);

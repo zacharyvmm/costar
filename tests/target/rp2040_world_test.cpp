@@ -423,6 +423,55 @@ TEST_CASE("rp2040: firmware's reset comes at the same time in any slices, whatev
   }
 }
 
+TEST_CASE("rp2040: core 0 frees the spinlocks and starts core 1 anew through PSM, in any slices") {
+  constexpr uint32_t kPsm = 0x4001'0000, kSio = 0xD000'0000, kLock = kSio + 0x17C, kResult = 0x2001'0000,
+      kStarts = 0x2002'0000;
+  // Core 0 takes spinlock 31, and then finds it taken; after embassy-rp's sequence it is free.
+  const Code first = Code().nops(300).set(2, kLock).set(4, kResult).load(3, 2).load(3, 2).store(3, 4)
+                         .poke(kPsm, 1u << 15).poke(kPsm + 4, 1u << 14 | 1u << 16).poke(kPsm + 4, 0).poke(kPsm, 0)
+                         .load(3, 2).store(3, 4, 4).set(3, 1).store(3, 4, 8).stay();
+  const Code second = Code().set(2, kStarts).load(3, 2).raw({0x3301}).store(3, 2).stay();
+  for (const Time quantum : {Time{1}, Time{1000}}) {
+    std::optional<std::vector<uint8_t>> whole;
+    for (const Time slice : {Time{0}, Time{1'000}, Time{777}, Time{100}}) {
+      CAPTURE(quantum);
+      CAPTURE(slice);
+      Bare chip(quantum, first, second);
+      chip.run(1'000'000, slice);
+      CHECK(chip.system->failure() == "");
+      CHECK(chip.out.problems == "");
+      CHECK(chip.word(kResult) == 0);
+      CHECK(chip.word(kResult + 4) == 1u << 31);
+      CHECK(chip.word(kResult + 8) == 1);
+      CHECK(chip.word(kStarts) == 2);
+      const std::vector<uint8_t> state = chip.system->save();
+      if (!whole) whole = state;
+      CHECK((state == *whole));
+    }
+  }
+}
+
+TEST_CASE("rp2040: an awake core cannot retake a spinlock while PSM resets it") {
+  constexpr uint32_t kPsm = 0x4001'0000, kLock = 0xD000'017C, kResult = 0x2001'0000, kStarts = 0x2002'0000;
+  // On its first boot core 1 keeps trying to take the lock. On its second it just counts the boot.
+  const Code second = Code().set(2, kStarts).load(3, 2).raw({0x3301}).store(3, 2).set(2, kLock)
+                          .raw({0x2B01, 0xD000, 0xE7FE}).load(3, 2).raw({0xE7FD});
+  for (unsigned shift = 0; shift < 12; ++shift) {
+    CAPTURE(shift);
+    const Code first = Code().nops(300 + shift).set(2, kLock).set(4, kResult)
+                           .poke(kPsm, 1u << 15).poke(kPsm + 4, 1u << 14 | 1u << 16).poke(kPsm + 4, 0).poke(kPsm, 0)
+                           .nops(40).load(3, 2).store(3, 4, 4).stay();
+    for (const Time slice : {Time{0}, Time{777}}) {
+      CAPTURE(slice);
+      Bare chip(1'000, first, second);
+      chip.run(1'000'000, slice);
+      CHECK(chip.system->failure() == "");
+      CHECK(chip.word(kResult + 4) == 1u << 31);
+      CHECK(chip.word(kStarts) == 2);
+    }
+  }
+}
+
 TEST_CASE("rp2040 dma: a ring waits for the page it really goes to while a core is ahead with that") {
   constexpr uint32_t kRing = 0x2000'0000, kRom = 0x100;
   // Two words, to the ring's last and then to its first, where the second core stores all the time.  They
