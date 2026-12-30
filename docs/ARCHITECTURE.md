@@ -2464,6 +2464,11 @@ several (`images`). `image_file.*` tells the format from the contents:
 - **A raw binary** needs an `address`, and `format = "binary"` if it could be
   taken for one of the others.
 
+An Arm ELF can declare its architecture profile in the file attributes.
+Cortex-M boards reject images marked for Cortex-A or Cortex-R before reset.
+If the profile is missing or ambiguous, the loader still accepts the file.
+It does not try to infer the profile from the entry address.
+
 The core starts as the chip does. A Cortex-M reads its vector table where its
 reset does, and no file's entry point matters. A RISC-V core starts at the entry
 of the first file that has one. Set `entry` in `[[machine]]` to give a RISC-V

@@ -62,6 +62,7 @@ struct Contents {
   std::vector<Segment> segments = {};
   std::optional<uint32_t> entry = {};
   std::optional<uint16_t> machine = {};  // ElfImage::machine, where the format says
+  uint8_t arm_profile = 0;
 };
 
 // Gathers the pieces of a file, in any order, into segments.
@@ -343,9 +344,13 @@ std::string range_text(uint64_t from, uint64_t to) { return std::format("0x{:08x
 
 uint64_t end_of(const Segment& segment) { return uint64_t{segment.address} + segment.bytes.size(); }
 
-void check_machine(uint16_t machine, const std::string& name, const BoardSpec& board) {
+void check_machine(uint16_t machine, const std::string& name, const BoardSpec& board, uint8_t profile) {
   const bool arm = machine == ElfImage::kArm;
   const auto check = [&](const std::string& core) {
+    if (arm && core.starts_with("cortex-m") && (profile == 'A' || profile == 'R' || profile == 'S')) {
+      const char* target = profile == 'R' ? "Cortex-R" : profile == 'A' ? "Cortex-A" : "Cortex-A or Cortex-R";
+      throw std::invalid_argument(std::format("{} is for {}, and board {} has a {}", name, target, board.name, core));
+    }
     if ((!core.starts_with("cortex") || arm) && (!core.starts_with("rv") || !arm)) return;
     throw std::invalid_argument(
         std::format("{} is for {}, and board {} has a {}", name, arm ? "Arm" : "RISC-V", board.name, core));
@@ -495,7 +500,8 @@ Firmware load_firmware(const std::vector<ImageFile>& images, const std::vector<S
     switch (format.value_or(ImageFormat::Binary)) {
       case ImageFormat::Elf: {
         ElfImage elf = load_elf(image.file);
-        contents = {.segments = std::move(elf.segments), .entry = elf.entry, .machine = elf.machine};
+        contents = {.segments = std::move(elf.segments), .entry = elf.entry, .machine = elf.machine,
+                    .arm_profile = elf.arm_profile};
         std::optional<fs::path> separate;
         if (elf.symbols.empty()) separate = separate_symbols(image.file);
         const std::string module = image.module.empty() ? image.file.stem().string() : image.module;
@@ -513,7 +519,8 @@ Firmware load_firmware(const std::vector<ImageFile>& images, const std::vector<S
         break;
     }
     if (contents.machine) {
-      check_machine(*contents.machine, name, board);
+      check_machine(*contents.machine, name, board, contents.arm_profile);
+      if (contents.arm_profile) all.arm_profile = contents.arm_profile;
       all.machine = *contents.machine;
     }
     if (!entry) entry = contents.entry;
@@ -526,7 +533,7 @@ Firmware load_firmware(const std::vector<ImageFile>& images, const std::vector<S
   for (const SymbolFile& symbol_file : symbols) {
     const std::string name = symbol_file.file.string();
     ElfImage elf = load_elf(symbol_file.file);
-    check_machine(elf.machine, name, board);
+    check_machine(elf.machine, name, board, elf.arm_profile);
     if (elf.symbols.empty()) fail(name, "has no symbols");
     if (symbol_file.check) check_symbols(elf, name, loaded);
     if (all.machine == 0) all.machine = elf.machine;
