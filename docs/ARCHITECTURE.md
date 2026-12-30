@@ -2521,6 +2521,7 @@ from bit 16. The PLIC and the CLINT drive bits of `mip` by lines above 1024.
 | `riscv-clint`, `riscv-plic` | As in QEMU's `virt` and SiFive's chips. |
 | `riscv-clic` | Draft 0.9, machine mode: levels, selective hardware vectoring, `mnxti`, `mscratchcsw`, registers in memory or by `miselect`. |
 | `ns16550`, `sifive-uart` | A costar channel each, with the bit times that their divisors set. |
+| `litex-uart`, `litex-timer` | A UART channel and a countdown timer. Set `events` to match the gateware, and the timer's `csr_data_width` to 8 or 32. |
 | `sifive-prci`, `-gpio`, `-aon`, `-pwm`, `sifive-test` | The FE310's clocks, pins, watchdog, RTC and PWM; QEMU's exit device. |
 
 | `sifive-spi`, `opencores-i2c` | A costar channel each, with the requests of `costar_spi.h` and `costar_i2c.h`. The SPI flash that the FE310 runs from is memory, not a part on its bus. |

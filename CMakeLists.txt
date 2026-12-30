@@ -104,6 +104,7 @@ add_library(costar
   src/costar/target/riscv/hazard3_irqs.cpp
   src/costar/target/riscv/interrupts.cpp
   src/costar/target/riscv/isa.cpp
+  src/costar/target/riscv/litex.cpp
   src/costar/target/riscv/loops.cpp
   src/costar/target/riscv/peripherals.cpp
   src/costar/target/riscv/pmp.cpp

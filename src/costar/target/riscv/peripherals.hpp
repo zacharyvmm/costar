@@ -41,6 +41,8 @@ Time time_of_tick(uint64_t ticks, uint64_t hz);
 std::unique_ptr<Peripheral> make_clint(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_plic(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_ns16550(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_litex_uart(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_litex_timer(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sifive_uart(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sifive_test(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sifive_prci(Chip& chip, const PeripheralSpec& spec);
