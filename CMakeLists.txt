@@ -95,6 +95,7 @@ add_library(costar
   src/costar/target/line_table.cpp
   src/costar/target/loops.cpp
   src/costar/target/riscv/boards.cpp
+  src/costar/target/riscv/andes.cpp
   src/costar/target/riscv/clic.cpp
   src/costar/target/riscv/code_cache.cpp
   src/costar/target/riscv/csrs.cpp

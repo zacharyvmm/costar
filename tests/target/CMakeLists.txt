@@ -1,6 +1,7 @@
 # Target binaries on costar: cores, buses, peripherals and boards; and beside
 # an image built for the host.
 add_executable(costar_target_tests ../main.cpp
+  andes_test.cpp
   arm/conformance_test.cpp
   arm/core_test.cpp
   arm/debug_test.cpp
