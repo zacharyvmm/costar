@@ -217,6 +217,7 @@ void CortexM::reset(uint32_t) {
   aircr_ = nsacr_ = actlr_ = demcr_ = cache_select_ = 0;
   peripheral_port_control_ = 0x9;  // enabled, 512 MB
   cache_control_ = 0;
+  itcm_control_ = 1;
   bus_slave_control_ = 0x800;
   if (cache_check_) cache_check_->reset();
   sau_control_ = sau_region_ = 0;
@@ -748,7 +749,7 @@ bool CortexM::observe(InstructionObserver* observer) {
 uint32_t CortexM::next_instruction() const {
   if (!raised_ || raised_.lockup) return s.r[15];
   const uint32_t vector = bank_[raised_.secure].vtor + 4 * raised_.number;
-  return bus_.peek(vector, 4).value_or(0) & ~1u;
+  return in_disabled_tcm(vector) ? 0 : bus_.peek(vector, 4).value_or(0) & ~1u;
 }
 
 // ── Snapshots ─────────────────────────────────────────────────────────
@@ -762,7 +763,7 @@ void CortexM::state(StateIo& io) {
   io(irq_pending_, irq_enabled_, irq_active_, irq_level_, irq_non_secure_, irq_priority_);
   io(cycle_counter_enabled_, cycle_counter_, itm_control_, itm_enabled_, itm_privileged_, console_);
   if (config_.has_caches) {
-    io(peripheral_port_control_, cache_control_, bus_slave_control_, trace_unlocked_, said_trace_locked_);
+    io(peripheral_port_control_, cache_control_, bus_slave_control_, itcm_control_, trace_unlocked_, said_trace_locked_);
   }
   if (cache_check_) cache_check_->state(io);
   io(faults_told_, told_count_, stack_told_);

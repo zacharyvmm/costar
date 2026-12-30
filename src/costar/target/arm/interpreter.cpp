@@ -159,7 +159,7 @@ CortexM::Raised CortexM::check_fetch(uint32_t address, uint32_t& first, uint32_t
     bank_[mpu_secure].mem_fault_status |= mmfsr::kFetch;
     return create(kMemManage, mpu_secure, mmfsr::kFetch);
   }
-  if (bus_.fetch(address, 2) == nullptr) {
+  if (in_disabled_tcm(address) || bus_.fetch(address, 2) == nullptr) {
     bus_fault_status_ |= bfsr::kFetch;
     return create(kBusFault, secure_, bfsr::kFetch);
   }
@@ -695,6 +695,7 @@ void CortexM::use(std::shared_ptr<const translate::Library> library) {
 
 // Whether the present mode may access memory, for Tier.
 translate::Tier::Answer CortexM::allows(uint32_t address, bool write, bool fetch) {
+  if (in_disabled_tcm(address)) return {false, (config_.itcm_kb << 10) - 1};
   Attributes attributes;
   if (isa_.security) attributes = attribute(address, fetch, secure_);
   // A Secure access to Non-secure memory is checked by the Secure MPU, but

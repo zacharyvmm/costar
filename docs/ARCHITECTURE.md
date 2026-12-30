@@ -2604,6 +2604,10 @@ single- or double-precision FPU.
   by addresses, so it misses what a core and DMA do to one memory by two addresses. The
   warnings are the same for translated code and after a snapshot. With the check on, each
   access to cached memory takes the slow way.
+- **Instruction TCM.** Clearing `ITCMCR.EN` on an M7 disconnects the core from
+  its instruction RAM. On the boards here, core accesses there fault until
+  firmware enables it again. The contents survive. The size is read-only,
+  and the ECC controls read back without injecting errors.
 - **Consoles.** Semihosting (console, clock, exit; no host files) and ITM's
   stimulus ports.
 
@@ -3269,6 +3273,10 @@ called: a chip file says which model a part has, and how it is laid out.
 | L0 | `nucleo_l073rz` | M0+ | MSI, flash that erases to 0, data EEPROM, `CSELR` |
 | L4 | `nucleo_l476rg`, `nucleo_l432kc` | M4F | MSI, two PLLSAI, `CSELR`, stop 0 to 2, standby, shutdown, QUADSPI, bxCAN |
 | WB | `nucleo_wb55rg` | M4F | The L4's clocks and power, DMAMUX, semaphores. The second core, with the radio, isn't there: the first access to IPCC stops the machine |
+
+The STM32H743 and H753 keep the two issue override bits in the AXI
+interconnect's `TARG7_FN_MOD` at `0x51008108`. This lets startup code apply
+the SRAM erratum workaround. It does not change bus timing.
 
 **Low power.** One table for each family says what goes on in each mode, from run to
 shutdown: [`modes.hpp`](../src/costar/target/stm32/modes.hpp). RCC, PWR, the RTC and the

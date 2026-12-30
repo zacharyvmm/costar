@@ -466,7 +466,7 @@ void CortexM::write_system(uint32_t offset, bool secure, uint32_t value) {
 
 uint32_t CortexM::read_m7_control(uint32_t offset) const {
   switch (offset) {
-    case kItcmcr: return tcm_control(config_.itcm_kb);
+    case kItcmcr: return config_.itcm_kb == 0 ? 0 : (tcm_control(config_.itcm_kb) & ~1u) | itcm_control_;
     case kDtcmcr: return tcm_control(config_.dtcm_kb);
     case kAhbpcr: return peripheral_port_control_;
     case kCacr: return cache_control_;
@@ -482,7 +482,14 @@ void CortexM::write_m7_control(uint32_t offset, uint32_t value) {
   };
   switch (offset) {
     // Read-modify-write and retry are for ECC, which finds no errors here.
-    case kItcmcr: return must_stay("ITCMCR", tcm_control(config_.itcm_kb));
+    case kItcmcr: {
+      if (config_.itcm_kb == 0) return;
+      const uint32_t before = std::exchange(itcm_control_, value & 7);
+      if (((before ^ itcm_control_) & 1) == 0) return;
+      views_stale_ = true;  // direct accesses, code and windows of translated code
+      cut();
+      return;
+    }
     case kDtcmcr: return must_stay("DTCMCR", tcm_control(config_.dtcm_kb));
     case kAhbpcr: return must_stay("AHBPCR", peripheral_port_control_);
     case kCacr:

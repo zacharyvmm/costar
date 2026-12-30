@@ -386,6 +386,12 @@ class CortexM final : public Core {
   Raised check_fetch(uint32_t address, uint32_t& first, uint32_t& last);
   bool data_access(bool write, uint32_t address, unsigned size, unsigned flags, uint32_t& value);
   bool bus_access(bool write, uint32_t address, unsigned size, uint32_t& value);
+  // Whether firmware has turned off the instruction TCM there.  The core's accesses go to its AXI port
+  // instead, where no chip has anything at these addresses.  The Bus still has the memory with its
+  // contents, for debuggers, DMA and when it is turned on again.
+  bool in_disabled_tcm(uint32_t address) const {
+    return (itcm_control_ & 1) == 0 && address < config_.itcm_kb << 10;
+  }
   // The second half of access(): it is allowed.
   Raised reach(Access kind, bool write, uint32_t address, unsigned size, bool is_privileged, bool secure,
                uint32_t& value);
@@ -538,6 +544,7 @@ class CortexM final : public Core {
   uint32_t aircr_ = 0;  // PRIS, BFHFNMINS, SYSRESETREQS
   uint32_t nsacr_ = 0, actlr_ = 0, demcr_ = 0, cache_select_ = 0;
   uint32_t peripheral_port_control_ = 0, cache_control_ = 0, bus_slave_control_ = 0;  // Cortex-M7
+  uint32_t itcm_control_ = 1;  // ITCMCR without the size: EN, RMW, RETEN
   uint32_t sau_control_ = 0, sau_region_ = 0;
   std::array<uint32_t, 8> sau_base_{}, sau_limit_{};
 
