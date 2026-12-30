@@ -24,11 +24,17 @@
 //   line_errors   adds a registers device `<name>-line`: writing register 0
 //                 makes the next byte arrive with errors: 1 parity, 2 framing,
 //                 4 noise
+//   allow_brr_while_enabled
+//                 BRR can be written while the USART is on (CR1.UE), as Renode has
+//                 it.  The manuals want UE = 0 (RM0433, RM0440), so by default such
+//                 a write is ignored.  A byte on its way keeps its time.
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <deque>
 #include <format>
+#include <optional>
+#include <string>
 #include <utility>
 
 #include "costar/target/stm32/dma.hpp"
@@ -101,7 +107,8 @@ class UsartV2 final : public Model {
         depth_(static_cast<size_t>(int_param(spec, "fifo", 0))),
         lpuart_(flag_param(spec, "lpuart", false)),
         loopback_(flag_param(spec, "loopback", false)),
-        line_errors_(flag_param(spec, "line_errors", false)) {}
+        line_errors_(flag_param(spec, "line_errors", false)),
+        brr_while_on_(flag_param(spec, "allow_brr_while_enabled", false)) {}
 
   std::vector<DeviceSpec> devices() const override {
     std::vector<DeviceSpec> all{{.name = name(), .kind = DeviceKind::Channel}};
@@ -139,6 +146,7 @@ class UsartV2 final : public Model {
     stop_working();
     line_.clear();
     begins_ = line_free_ = next_receive_ = 0;
+    ignored_brr_.reset();
     transmit_dma_.reset();
     receive_dma_.reset();
     if (working_hz() != 0) kernel_hz_ = working_hz();
@@ -146,7 +154,7 @@ class UsartV2 final : public Model {
 
   void on_state(StateIo& io) override {
     io(line_, next_errors_, to_send_, received_, last_received_, shift_, shifting_, sending_break_, sent_at_, begins_, line_free_,
-       next_receive_, break_ends_, busy_until_, idle_at_, timeout_at_, held_back_, kernel_hz_);
+       next_receive_, break_ends_, busy_until_, idle_at_, timeout_at_, held_back_, kernel_hz_, ignored_brr_);
     transmit_dma_.state(io);
     receive_dma_.state(io);
   }
@@ -193,7 +201,7 @@ class UsartV2 final : public Model {
         if ((value & kIrda) != 0) return unsupported("IrDA mode (CR3.IREN)");
         reg_(CR3) = value;
         break;
-      case BRR: reg_(BRR) = allowed(BRR, value & (lpuart_ ? 0xF'FFFF : 0xFFFF), 0); break;
+      case BRR: write_divider(value & (lpuart_ ? 0xF'FFFF : 0xFFFF)); break;
       case PRESC: reg_(PRESC) = allowed(PRESC, value & 0xF, 0); break;
       case RQR: write_request(value); break;
       case ICR:
@@ -213,6 +221,24 @@ class UsartV2 final : public Model {
     if ((reg_(CR1) & kOn) == 0 || ((reg_(reg) ^ value) & ~free) == 0) return value;
     warn_once(reg | 1, register_name(reg) + "'s configuration is written while the USART is on (CR1.UE): ignored");
     return (reg_(reg) & ~free) | (value & free);
+  }
+
+  void write_divider(uint32_t value) {
+    ignored_brr_.reset();
+    if ((reg_(CR1) & kOn) == 0 || brr_while_on_ || value == reg_(BRR)) {
+      reg_(BRR) = value;
+      return;
+    }
+    ignored_brr_ = value;
+    warn_once(BRR | 1, std::format("BRR = 0x{:x} is written while the USART is on (CR1.UE): ignored, it stays 0x{:x} "
+                                   "(allow_brr_while_enabled = true accepts it)", value, reg_(BRR)));
+  }
+
+  // Why there is no bit rate.
+  std::string no_bit_rate() const {
+    if (!ignored_brr_) return "without a bit rate (BRR is 0)";
+    return std::format("without a bit rate (BRR is 0: the write of 0x{:x} was ignored, as the USART was on, CR1.UE; "
+                       "allow_brr_while_enabled = true accepts it)", *ignored_brr_);
   }
 
   void write_control(uint32_t value) {
@@ -374,7 +400,7 @@ class UsartV2 final : public Model {
   }
 
   void start_frame(Time at) {
-    if (frame_time() == 0) return unsupported("sends without a bit rate (BRR is 0)");
+    if (frame_time() == 0) return unsupported("sends " + no_bit_rate());
     shift_ = to_send_.front();
     to_send_.pop_front();
     if (to_send_.empty() && fifo()) reg_(ISR) |= kTransmitFifoEmpty;
@@ -387,7 +413,7 @@ class UsartV2 final : public Model {
   // Zeros for as long as a frame, or for 13 bits in LIN mode, and then two high
   // bits.  Whoever hears it, this USART too, is told as it begins.
   void start_break(Time at) {
-    if (frame_time() == 0) return unsupported("sends a break without a bit rate (BRR is 0)");
+    if (frame_time() == 0) return unsupported("sends a break " + no_bit_rate());
     const unsigned low = (reg_(CR2) & kLin) != 0 ? 13 : 1 + word_bits() + 1;
     shifting_ = sending_break_ = true;
     reg_(ISR) &= ~kComplete;
@@ -640,7 +666,7 @@ class UsartV2 final : public Model {
   }
 
   const size_t depth_;
-  const bool lpuart_, loopback_, line_errors_;
+  const bool lpuart_, loopback_, line_errors_, brr_while_on_;
   DmaRequest transmit_dma_, receive_dma_;
 
   std::deque<uint32_t> line_;  // arrived, not yet received: a byte, and above it its flags
@@ -661,6 +687,7 @@ class UsartV2 final : public Model {
   Time timeout_at_ = kNever;  // RTOR
   bool held_back_ = false;    // by RTS
   uint64_t kernel_hz_ = 0;    // the last rate that it worked with
+  std::optional<uint32_t> ignored_brr_;  // the last write to BRR, if the USART was on and it had no effect
 };
 
 }  // namespace

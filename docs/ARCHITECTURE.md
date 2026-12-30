@@ -2448,7 +2448,11 @@ firmware uses and a model doesn't have stops it with a message.
 What is in a machine's memories when the power comes on is one file (`image`) or
 several (`images`). `image_file.*` tells the format from the contents:
 
-- **ELF** for Arm or RISC-V, loaded at its physical addresses.
+- **ELF** for Arm or RISC-V, loaded at its physical addresses. Some flattened
+  Arm images, including Hubris, are marked `ET_REL` even after linking. They
+  can run if the load segments give fixed addresses, the sections agree, the
+  entry address points to Thumb code in the image and there are no symbols or
+  relocations. Ordinary object files still need a linker.
 - **Intel HEX** and **S-records**, with their checksums, record counts and end record.
 - **UF2.** Blocks that aren't for the main flash are left out, but count when the
   file says how many it has. If the file is for
@@ -2459,6 +2463,11 @@ several (`images`). `image_file.*` tells the format from the contents:
   binary where U-Boot looks for it.
 - **A raw binary** needs an `address`, and `format = "binary"` if it could be
   taken for one of the others.
+
+An Arm ELF can declare its architecture profile in the file attributes.
+Cortex-M boards reject images marked for Cortex-A or Cortex-R before reset.
+If the profile is missing or ambiguous, the loader still accepts the file.
+It does not try to infer the profile from the entry address.
 
 The core starts as the chip does. A Cortex-M reads its vector table where its
 reset does, and no file's entry point matters. A RISC-V core starts at the entry
@@ -2524,6 +2533,12 @@ bytes ─decode.hpp→ Insn ─code_cache→ CodePage ─Hart::interpret()→ op
   where its result is sure to be the same, flags included.
 - An instruction that traps takes a cycle but doesn't count in `minstret`.
   Taking an interrupt takes none.
+- A trap handler can itself fault. A repeated fault at its entry stops the
+  machine immediately. For faults further inside, the core checks every 256
+  consecutive exceptions at the same instruction for a direct path from the
+  handler entry or a steadily descending stack. Returning with `mret` or taking
+  an interrupt clears that history. The diagnostic includes the earlier fault
+  when available.
 - Semihosting works in the usual way (`slli`, `ebreak`, `srai`): console,
   time, exit and command line.
 
@@ -2615,6 +2630,10 @@ single- or double-precision FPU.
   by addresses, so it misses what a core and DMA do to one memory by two addresses. The
   warnings are the same for translated code and after a snapshot. With the check on, each
   access to cached memory takes the slow way.
+- **Instruction TCM.** Clearing `ITCMCR.EN` on an M7 disconnects the core from
+  its instruction RAM. On the boards here, core accesses there fault until
+  firmware enables it again. The contents survive. The size is read-only,
+  and the ECC controls read back without injecting errors.
 - **Consoles.** Semihosting (console, clock, exit; no host files) and ITM's
   stimulus ports.
 
@@ -3256,12 +3275,33 @@ models, plants and inputs work as they do for Zephyr's costar drivers (§5).
 | SDIO, SDMMC | None: the card is part of the board (`card_mb`) |
 | QUADSPI | None: the flash chip is part of the board (`flash = "n25q128a"`) |
 
+By default, a v2 USART ignores writes to the baud rate register (`BRR`) while
+`CR1.UE` is set. Some firmware written for Renode sets the divisor after
+enabling the port. To accept that sequence on USART2, put this board file
+beside `nucleo_h753zi.toml` and select it in the scenario.
+
+```toml
+include = "nucleo_h753zi.toml"
+
+[peripheral.usart2]
+allow_brr_while_enabled = true
+```
+
+The new divisor applies from the next frame. A byte already on the wire
+finishes at the previous rate.
+
 ### Time
 
 Bit times, conversions, DMA, flash programming and erasing, and oscillators
 starting take the time the registers and the datasheet say, in virtual time. The
 clock tree is whole: a timer, a UART or the RTC runs at the rate that RCC's
 registers give it.
+
+**STM32F746G Discovery.** The `stm32f746g_disco` board has a 25 MHz crystal
+and 8 MiB of SDRAM at `0xC0000000` after FMC initialization. DMA2D can copy,
+convert and blend pixels. LTDC models scan timing and checks the frame buffer
+without displaying it. DCMI and SPDIFRX allow driver setup and stop the machine
+on capture. The touch controller and audio codec are absent.
 
 ### The families
 
@@ -3273,13 +3313,17 @@ called: a chip file says which model a part has, and how it is laid out.
 | F0 | `nucleo_f072rb`, `nucleo_f091rc` | M0 | DMA channels with remap bits in SYSCFG, or `CSELR` (F091); a small ADC |
 | F1 | `nucleo_f103rb`, `stm32_min_dev` (F103C8) | M3 | `CRL`/`CRH` pins, AFIO, the RTC that is a counter, BKP, the first ADC; the USART, I2C, SPI, bxCAN and timers of the F4 |
 | F3 | `nucleo_f303re` | M4F | The F1's clocks and flash, ADCs with ranks |
-| F7 | `nucleo_f746zg`, `nucleo_f767zi` | M7 | The F4's clocks, flash, DMA, ADC, bxCAN, SDMMC and Ethernet; the newer USART and I2C with clocks of their own, LPTIM, QUADSPI |
+| F7 | `nucleo_f746zg`, `nucleo_f767zi`, `stm32f746g_disco` | M7 | The F4's clocks, flash, DMA, ADC, bxCAN, SDMMC and Ethernet; the newer USART and I2C with clocks of their own, LPTIM, QUADSPI |
 | G0 | `nucleo_g071rb`, `nucleo_g0b1re` | M0+ | EXTI with a pending register for each edge, DMAMUX, interrupts that parts share (`ITLINE`), RTC and TAMP; FDCAN (G0B1) |
 | G4 | `nucleo_g474re` | M4F | DMAMUX, five ADCs, four DACs, FDCAN, QUADSPI |
 | H7 | `nucleo_h743zi`, `nucleo_h753zi` | M7 | Three PLLs and three domains, two flash banks of 256-bit words, DMA behind DMAMUX, BDMA, MDMA, SPI with transfers of a set length, 16-bit ADCs, FDCAN, SDMMC and Ethernet with their own DMA, QUADSPI, semaphores |
 | L0 | `nucleo_l073rz` | M0+ | MSI, flash that erases to 0, data EEPROM, `CSELR` |
 | L4 | `nucleo_l476rg`, `nucleo_l432kc` | M4F | MSI, two PLLSAI, `CSELR`, stop 0 to 2, standby, shutdown, QUADSPI, bxCAN |
-| WB | `nucleo_wb55rg` | M4F | The L4's clocks and power, DMAMUX, semaphores. The second core, with the radio, isn't there: the first access to IPCC stops the machine |
+| WB | `nucleo_wb55rg` | M4F | The L4's clocks and power, DMAMUX, semaphores. Six IPCC channels each way, with receive and send interrupts for the first core. The second core is absent, so sent messages stay pending |
+
+The STM32H743 and H753 keep the two issue override bits in the AXI
+interconnect's `TARG7_FN_MOD` at `0x51008108`. This lets startup code apply
+the SRAM erratum workaround. It does not change bus timing.
 
 **Low power.** One table for each family says what goes on in each mode, from run to
 shutdown: [`modes.hpp`](../src/costar/target/stm32/modes.hpp). RCC, PWR, the RTC and the
@@ -3822,6 +3866,10 @@ Measured with QEMU 10.2.1 on a quiet laptop (Core i7-1065G7):
 models are in `src/costar/target/nrf/`, from the chips' product specifications.
 What §16 says about board files, mistakes, time and the outside holds here too.
 
+- **Bluetooth address.** By default each machine gets its own factory identity.
+  For a test that expects a particular peer, set `device_address = 0xC000AABBCCDD`
+  under `[peripheral.ficr]` on that peer's board. This sets the two `DEVICEADDR`
+  words without changing the chip's other identity registers.
 - **Tasks, events and shortcuts** are common to all of these peripherals, so
   `Model` has them: a model says what a task does, and calls `event()`. An event
   first starts the tasks that its shortcuts and PPI name, at the same instant and in
@@ -3834,7 +3882,11 @@ What §16 says about board files, mistakes, time and the outside holds here too.
   and its tails. Whitening, the CRC, address and device address matching, the bit
   counter, RSSI, energy detection and clear channel assessment are what the
   registers ask for. What isn't there stops the machine: direction finding and
-  the 802.15.4 header match.
+  the 802.15.4 header match. To test a driver's turnaround timing, a board can
+  set `rxidle_tx_ramp_ns` under `[peripheral.radio]`. This sets the delay from
+  TXEN to TXREADY only in IEEE 802.15.4 mode with fast ramp-up when the receiver
+  is already in RXIDLE. It defaults to 40,100 ns. Starting from DISABLED and
+  the interframe spacing set by TIFS are unchanged.
 
 | Part | Device |
 |---|---|
@@ -4033,6 +4085,12 @@ bus priorities, drive strengths, clock outputs on pins, and sleeping clocks.
 `DORMANT` stops the machine. A watchdog can reset the whole chip, with or without
 its oscillators, or a core, or what RESETS names; another choice in `PSM.WDSEL` is refused.
 
+Firmware can use `PSM.FRCE_OFF` to reset SIO, PROC0 or PROC1. A reset propagates
+through those stages in that order until it meets a stage kept on by
+`PSM.FRCE_ON`. For example, forcing PROC0 on lets firmware reset SIO and PROC1
+while core 0 continues to run. Resetting SIO releases the spinlocks and clears
+the FIFOs. Forcing earlier stages off stops the machine.
+
 **Two boards on one bus.** UART, SPI and I2C pass whole items, not levels, between a Pico and
 whatever is at the other end: another Pico, or a board with another chip. What follows from that:
 - *Settings of the two ends* aren't compared: a baud rate, parity or number of bits that differs, or
@@ -4074,6 +4132,9 @@ it does with the part of a count that has passed.
 counter has counted and the ADC is ready in the moment that firmware asks for it. On the
 chip that takes from a few cycles (a clock's glitch-free switch) to some 100 us (a PLL).
 Firmware that waits for the flag works in both; one that forgets to works only here.
+With clock resuscitation enabled, a stopped or too slow `clk_sys` switches to
+`clk_ref` and raises the resus interrupt if unmasked. The model checks the rates
+when they change and switches immediately, without waiting out `TIMEOUT`.
 The crystal takes its `STARTUP` time, and SIO's divider is busy for its 8 cycles, but its
 result can be read at once.
 

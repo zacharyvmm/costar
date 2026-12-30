@@ -70,7 +70,7 @@ bool Model::accessible(uint32_t reg, const char* what) {
   const std::string which = exists ? table_[index_[reg / 4]].name :
       std::format("offset 0x{:03x}, where it has no register", reg);
   if (held_) {
-    warn_once(reg, std::format("{} {} while RESETS holds it in reset", what, which));
+    warn_once(reg, std::format("{} {} while {} holds it in reset", what, which, reset_bit_ >= 0 ? "RESETS" : "PSM"));
     return false;
   }
   if (!exists) warn_once(reg | 1, std::format("{} {}", what, which));

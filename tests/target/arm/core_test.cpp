@@ -689,6 +689,212 @@ TEST_CASE("translate: Arm code gets the same warnings of the data cache whenever
   }
 }
 
+// ── The Cortex-M7's instruction TCM, turned off ───────────────────────
+
+namespace {
+
+constexpr uint32_t kItcmcr = 0xE000'EF90, kItcmOn = 0x19, kItcmOff = 0x18;  // of 4 KB
+// In the ITCM: a word, a function that reports r4 and one that writes r4 at r5, which may turn off its own memory.
+constexpr uint32_t kItcmWord = 0x800, kItcmReport = 0x840, kItcmStore = 0x880, kItcmValue = 0x1234'5678;
+constexpr uint32_t kFaultVectors = Machine::kRam + 0x8000;
+
+// 4 KB of ITCM at 0, below the code, and vectors in RAM.  Functions that report the word in
+// the ITCM, change it, and report ITCMCR; a fault in any goes on after its call.
+struct ItcmBoard {
+  // `inside`: the ITCM's functions are translated, too.
+  explicit ItcmBoard(const Code& program, bool inside = true, uint32_t vtor = kFaultVectors) {
+    BoardSpec& board = machine.board();
+    board.core.params["itcm_kb"] = int64_t{4};
+    board.core.params["vtor"] = int64_t{vtor};
+    for (MemorySpec& memory : board.memories) memory.size = 64 * 1024;  // snapshots are taken often
+    // Reports CFSR and BFAR, clears CFSR, and returns to the stacked LR.
+    machine.at(5, Code().set(0, 0xE000'ED28).set(2, Probe::kReport).load(1, 0).store(1, 0).store(1, 2).load(1, 0, 16).store(1, 2)
+                      .raw({0x9905, 0x2301, 0x4399, 0x9106}).give_back());
+    machine.at(11, Machine::report_number());
+    const Code report = Code().set(5, Probe::kReport).store(4, 5).give_back();
+    load = machine.at(100, Code().set(5, kItcmWord).load(4, 5).then(report));
+    add = machine.at(101, Code().set(5, kItcmWord).load(4, 5).raw({0x3401}).store(4, 5).give_back());
+    control = machine.at(102, Code().set(5, kItcmcr).load(4, 5).then(report));
+    set_control = machine.at(103, Code().set(5, kItcmcr).store(4, 5).give_back());
+    store = machine.at(104, Code().set(5, kItcmWord).store(4, 5).give_back());
+    start = machine.at(1, Code().poke(kShcsr, 7 << 16).then(program).stay());
+    spec = board;
+    image = machine.image();
+    ElfImage::Segment vectors = image.segments.at(0);
+    vectors.address = kFaultVectors;
+    image.segments.push_back(vectors);
+    const auto place = [&](uint32_t address, const std::vector<uint16_t>& halfwords) {
+      std::vector<uint8_t> bytes;
+      for (const uint16_t half : halfwords) bytes.insert(bytes.end(), {static_cast<uint8_t>(half), static_cast<uint8_t>(half >> 8)});
+      image.segments.push_back({address, bytes, true});
+    };
+    place(kItcmWord, {kItcmValue & 0xFFFF, kItcmValue >> 16});
+    place(kItcmReport, report.halfwords);
+    place(kItcmStore, Code().store(4, 5).nops(2).give_back().halfwords);
+    Functions functions = {load, add, control, set_control, store, start};
+    if (inside) functions.insert(functions.end(), {kItcmReport, kItcmStore});
+    image = with_functions(std::move(image), functions);
+  }
+
+  // The addresses of the functions, which are the same for every program.
+  static constexpr uint32_t kLoad = 0x1C00, kAdd = 0x2000, kControl = 0x2400, kSetControl = 0x2800, kStore = 0x2C00;
+  static Code turn(uint32_t value) { return Code().set(4, value).then(call(kSetControl)); }
+
+  Machine machine{"m7"};
+  uint32_t load, add, control, set_control, store, start;
+  BoardSpec spec;
+  ElfImage image;
+};
+
+struct ItcmRun {
+  explicit ItcmRun(const ItcmBoard& board) : system(board.spec, board.image, console, 0, board.machine.types()) {}
+  Values values() {
+    Values all;
+    for (const Probe::Report& report : dynamic_cast<Probe*>(system.find("probe"))->reports) all.push_back(report.value);
+    return all;
+  }
+  Console console;
+  System system;
+};
+
+constexpr uint32_t kDataFault = 0x8200, kFetchFault = 0x0100;  // CFSR: PRECISERR and BFARVALID; IBUSERR
+
+// Everything, each part often enough for translated code to be used and to have learnt its windows.
+Code itcm_program() {
+  using B = ItcmBoard;
+  return in_order({call(B::kLoad, 12), call(B::kAdd, 12), call(B::kLoad), B::turn(0), call(B::kControl, 12), call(B::kLoad, 2),
+                   call(B::kStore), call(kItcmReport), B::turn(7), call(B::kControl, 12), call(B::kLoad), call(kItcmReport, 2),
+                   Code().set(4, 6).set(5, kItcmcr), call(kItcmStore), call(B::kControl), B::turn(1), call(B::kLoad, 12)});
+}
+constexpr Time kItcmEnd = 1500;
+
+}  // namespace
+
+TEST_CASE("arm: a Cortex-M7's instruction TCM can be turned off, and has its contents when it is on again") {
+  using B = ItcmBoard;
+  const auto run = [](const Code& program, Time slice) {
+    const ItcmBoard board(program);
+    CHECK(Values{board.load, board.add, board.control, board.set_control, board.store} ==
+          Values{B::kLoad, B::kAdd, B::kControl, B::kSetControl, B::kStore});
+    ItcmRun run(board);
+    while (run.system.now() < kItcmEnd) run.system.run(std::min(kItcmEnd, run.system.now() + slice));
+    CHECK(run.console.problem == "");
+    // A debugger sees the memory all the time.
+    CHECK(run.system.bus().peek(kItcmWord, 4).has_value());
+    return run.values();
+  };
+  for (const Time slice : {kItcmEnd, Time{1}, Time{7}}) {
+    CAPTURE(slice);
+    // Loads, stores and instructions there fault; the size stays, and the other bits are kept.
+    CHECK(run(in_order({call(B::kLoad), call(B::kControl), B::turn(0xFFFF'FFF8), call(B::kControl), call(B::kLoad), call(B::kStore),
+                        call(kItcmReport), B::turn(7), call(B::kControl), call(B::kLoad), call(kItcmReport)}), slice) ==
+          Values{kItcmValue, kItcmOn, kItcmOff, kDataFault, kItcmWord, kDataFault, kItcmWord, kFetchFault, kItcmWord,
+                 kItcmOn | 6, kItcmValue, kItcmValue});
+    // Code there that turns it off gets no further.
+    CHECK(run(in_order({Code().set(4, 0).set(5, kItcmcr), call(kItcmStore), call(B::kControl)}), slice) ==
+          Values{kFetchFault, 0, kItcmOff});
+  }
+}
+
+TEST_CASE("arm: ignored faults of a disabled instruction TCM don't let the next access through") {
+  // CCR.BFHFNMIGN and FAULTMASK: loads read as zero, stores do nothing.
+  const Code program = in_order({Code().poke(kCcr, 0x4'0300), ItcmBoard::turn(0), Code().raw({0xB671}), call(ItcmBoard::kLoad, 3),
+                                 Code().set(4, 9), call(ItcmBoard::kStore, 3), ItcmBoard::turn(1), call(ItcmBoard::kLoad)});
+  ItcmRun run{ItcmBoard(program)};
+  run.system.run(kItcmEnd);
+  CHECK(run.values() == Values{0, 0, 0, kItcmValue});
+  CHECK(run.console.problem == "");
+}
+
+TEST_CASE("arm: a loop that may be skipped doesn't count in a disabled instruction TCM") {
+  // FAULTMASK and CCR.BFHFNMIGN again.  The turns are counted in r6, and in a word that is 0 and stays so:
+  // LDR r7, [r2], which makes it a loop that may wait; LDR r4, [r5]; ADDS r4, #1; STR r4, [r5]; B.
+  constexpr uint32_t kZero = 0xA00;
+  const Code program = in_order({Code().poke(kCcr, 0x4'0300), ItcmBoard::turn(0),
+                                 Code().raw({0xB671}).set(5, kZero).set(6, 0).set(2, kSystControl)
+                                     .raw({0x3601, 0x6817, 0x682C, 0x3401, 0x602C, 0xE7F9})});
+  const ItcmBoard board(program);
+  ItcmRun skipping(board), plain(board);
+  plain.system.core().skip_loops(false);
+  skipping.system.run(100'000), plain.system.run(100'000);
+  CHECK(skipping.system.core().read_register(6) > 15'000);
+  CHECK(skipping.system.bus().peek(kZero, 4) == 0u);
+  CHECK(skipping.system.save() == plain.system.save());
+}
+
+TEST_CASE("arm: exceptions don't find their vectors in a disabled instruction TCM") {
+  ItcmRun run{ItcmBoard(in_order({ItcmBoard::turn(0), Code().raw({0xDF00})}), true, 0)};  // SVC
+  run.system.run(kItcmEnd);
+  CHECK(run.system.stopped());
+  CHECK(run.values() == Values{});  // SVC's handler would report
+  CHECK(run.console.problem.find("lockup") != std::string::npos);
+}
+
+TEST_CASE("arm: a reset turns the instruction TCM on") {
+  // The reset vectors are in it, and a word in RAM counts the starts.
+  const Code count = Code().set(2, Machine::kRam).load(3, 2).raw({0x3301}).store(3, 2);
+  const Code program = Code(count).then(call(ItcmBoard::kControl)).then(call(ItcmBoard::kLoad)).then(ItcmBoard::turn(6))
+                           .then(call(ItcmBoard::kControl)).set(2, Machine::kRam).load(3, 2)
+                           .raw({0x2B02, 0xD008}).poke(0xE000'ED0C, 0x05FA'0004).stay();
+  ItcmRun run{ItcmBoard(program, true, 0)};
+  run.system.run(kItcmEnd);
+  CHECK(run.console.problem == "");
+  CHECK(run.values() == Values{kItcmOn, kItcmValue, kItcmOff | 6, kItcmOn, kItcmValue, kItcmOff | 6});
+}
+
+TEST_CASE("arm: a snapshot has whether the instruction TCM is on") {
+  const ItcmBoard board(itcm_program());
+  ItcmRun whole(board);
+  whole.system.run(kItcmEnd);
+  std::vector<Time> different;
+  for (Time at = 1; at < kItcmEnd; at += 13) {
+    ItcmRun first(board), second(board);
+    first.system.run(at);
+    second.system.run(kItcmEnd - at);  // it may be on in one and off in the other, and has been used
+    second.system.restore(first.system.save());
+    first.system.run(kItcmEnd), second.system.run(kItcmEnd);
+    if (first.system.save() != whole.system.save() || second.system.save() != whole.system.save()) different.push_back(at);
+  }
+  CHECK(different == std::vector<Time>{});
+}
+
+TEST_CASE("translate: Arm code finds the instruction TCM off and on at the same instruction") {
+  if (!can_translate()) return;
+  for (const bool inside : {false, true}) {
+    CAPTURE(inside);
+    const ItcmBoard board(itcm_program(), inside);
+    ItcmRun whole(board);
+    const auto translation = translation_of(whole.system);
+    REQUIRE(translation->failure() == "");
+    const auto library = translation->poll(0);
+    REQUIRE(library != nullptr);
+    whole.system.run(kItcmEnd);
+    CHECK(whole.values().size() > 60);
+    CHECK(whole.console.problem == "");
+    for (const Time slice : {Time{1}, Time{7}, Time{100}, kItcmEnd}) {
+      CAPTURE(slice);
+      ItcmRun interpreted(board), translated(board);
+      translated.system.core().use(library);
+      check_same(interpreted.system, translated.system, slice, kItcmEnd);
+      CHECK(translated.values() == whole.values());
+      CHECK(translated.console.problem == "");
+    }
+    // It may be ready at any time, and go on from another's snapshot.
+    std::vector<Time> different;
+    for (Time at = 1; at < kItcmEnd; at += 29) {
+      ItcmRun first(board), second(board);
+      second.system.core().use(library);
+      second.system.run(kItcmEnd - at);
+      first.system.run(at);
+      second.system.restore(first.system.save());
+      first.system.core().use(library);
+      first.system.run(kItcmEnd), second.system.run(kItcmEnd);
+      if (first.system.save() != whole.system.save() || second.system.save() != whole.system.save()) different.push_back(at);
+    }
+    CHECK(different == std::vector<Time>{});
+  }
+}
+
 // ── What isn't modelled is refused ────────────────────────────────────
 
 TEST_CASE("arm: what can't be done stops the machine and says so") {

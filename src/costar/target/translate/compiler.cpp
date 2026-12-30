@@ -147,7 +147,9 @@ std::optional<fs::path> Compiler::compile(const std::vector<std::string>& files,
   std::vector<std::string> link = command_;
   for (size_t index = 0; index < files.size(); ++index) {
     const fs::path source = directory / std::format("{}.cpp", index);
-    const std::string object = std::format("{}.o", index);
+    // Two runs of the same firmware can sample different hot functions.
+    // Resume a partial build only where the generated code still agrees.
+    const std::string object = std::format("{}-{}.o", index, Digest().add(files[index]).hex());
     link.push_back((directory / object).string());
     if (fs::exists(directory / object)) continue;
     write_file(source, files[index]);

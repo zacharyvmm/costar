@@ -164,6 +164,10 @@ add_library(costar
   src/costar/target/stm32/eth_v2.cpp
   src/costar/target/stm32/exti.cpp
   src/costar/target/stm32/exti_v2.cpp
+  src/costar/target/stm32/f746_dma2d.cpp
+  src/costar/target/stm32/f746_fmc.cpp
+  src/costar/target/stm32/f746_ltdc.cpp
+  src/costar/target/stm32/f746_receivers.cpp
   src/costar/target/stm32/fdcan.cpp
   src/costar/target/stm32/flash_f1.cpp
   src/costar/target/stm32/flash_f4.cpp
@@ -173,6 +177,7 @@ add_library(costar
   src/costar/target/stm32/gpio.cpp
   src/costar/target/stm32/gpio_f1.cpp
   src/costar/target/stm32/hsem.cpp
+  src/costar/target/stm32/ipcc.cpp
   src/costar/target/stm32/i2c.cpp
   src/costar/target/stm32/i2c_v2.cpp
   src/costar/target/stm32/lptim.cpp

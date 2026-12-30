@@ -29,8 +29,12 @@ class ClockSource : public Model {
 // its divider.  The cores run at clk_sys.
 //
 // Changes take effect at once.  The frequency counter's answer is exact, and
-// ready at once.  Unsupported: clocks from GPIO pins, the "resus" watchdog of
-// clk_sys.  Clocks stopped by WAKE_EN or SLEEP_EN go on.
+// ready at once.  Unsupported: clocks from GPIO pins.  Clocks stopped by WAKE_EN
+// or SLEEP_EN go on.
+//
+// Resus runs clk_sys from clk_ref once it stops, or is too slow for an edge in
+// TIMEOUT periods of clk_ref, until firmware writes CLEAR.  It does so at once
+// too: the cores don't stand still for the TIMEOUT.
 //
 // Board: `irqs` = the resus interrupt.
 class Clocks final : public Model {
@@ -54,11 +58,13 @@ class Clocks final : public Model {
   void on_write(uint32_t reg, uint32_t value) override;
   uint32_t value(uint32_t reg) const override;
   std::optional<Time> steady_until(uint32_t) const override { return kNever; }
-  void on_state(StateIo& io) override { io(hz_); }
+  void on_state(StateIo& io) override { io(hz_, resussed_); }
 
   uint64_t rate(Clock clock) const;
   uint64_t auxiliary(Clock clock) const;
   uint64_t counted() const;
+  bool needs_resus() const;
+  void update_irq();
   void refresh();
 
   ClockSource* rosc_ = nullptr;
@@ -67,6 +73,7 @@ class Clocks final : public Model {
   ClockSource* pll_usb_ = nullptr;
   std::vector<Model*> models_;
   std::array<uint64_t, kClocks> hz_{};
+  bool resussed_ = false;
 };
 
 }  // namespace costar::target::rp2040

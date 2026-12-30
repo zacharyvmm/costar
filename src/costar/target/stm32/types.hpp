@@ -17,6 +17,12 @@ std::unique_ptr<Peripheral> make_exti_v2(Chip& chip, const PeripheralSpec& spec)
 std::unique_ptr<Peripheral> make_dma_v1(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_dmamux(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_rcc_f7(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_f746_fmc(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_f746_sdram_window(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_f746_ltdc(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_f746_dma2d(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_f746_dcmi(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_f746_spdifrx(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_rcc_h7(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_pwr_f7(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_pwr_h7(Chip& chip, const PeripheralSpec& spec);
@@ -27,6 +33,7 @@ std::unique_ptr<Peripheral> make_syscfg_h7(Chip& chip, const PeripheralSpec& spe
 std::unique_ptr<Peripheral> make_mdma(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_lptim(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_crc_v2(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_ipcc(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_hsem(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_usart(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_spi(Chip& chip, const PeripheralSpec& spec);
