@@ -62,6 +62,8 @@ void add_types(Catalog& types) {
   types.peripherals["egis-et171-aosmu"] = make_egis_aosmu;
   types.peripherals["riscv-clic"] = make_clic;
   types.peripherals["ns16550"] = make_ns16550;
+  types.peripherals["litex-uart"] = make_litex_uart;
+  types.peripherals["litex-timer"] = make_litex_timer;
   types.peripherals["sifive-uart"] = make_sifive_uart;
   types.peripherals["sifive-test"] = make_sifive_test;
   types.peripherals["sifive-prci"] = make_sifive_prci;

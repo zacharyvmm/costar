@@ -17,6 +17,7 @@ add_executable(costar_target_tests ../main.cpp
   gdb_test.cpp
   image_file_test.cpp hooks_test.cpp profile_test.cpp unmodelled_test.cpp
   links_test.cpp
+  litex_test.cpp
   usb_test.cpp
   lookahead_test.cpp
   loops_test.cpp

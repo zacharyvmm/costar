@@ -48,6 +48,8 @@ std::unique_ptr<Peripheral> make_andes_wdt(Chip& chip, const PeripheralSpec& spe
 std::unique_ptr<Peripheral> make_andes_gpio(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_egis_aosmu(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_ns16550(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_litex_uart(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_litex_timer(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sifive_uart(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sifive_test(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sifive_prci(Chip& chip, const PeripheralSpec& spec);
