@@ -203,10 +203,99 @@ TEST_CASE("stm32 usart v2: what firmware does wrong, and what isn't modelled") {
   board.write("usart2.CR1", kOn | kReceiver | kTransmitter);
   board.write("usart2.BRR", 80);
   CHECK(board.read("usart2.BRR") == 160);
-  CHECK(board.warnings("BRR's configuration is written while the USART is on") == 1);
+  CHECK(board.warnings("BRR = 0x50 is written while the USART is on (CR1.UE): ignored, it stays 0xa0") == 1);
   board.write("usart2.CR1", 0);
   board.write("usart2.CR2", 1u << 20);
   CHECK(board.unsupported("automatic baud rate"));
+}
+
+TEST_CASE("stm32 usart v2: a send without a bit rate names the write to BRR that was ignored") {
+  constexpr const char* kIgnored = "BRR is 0: the write of 0x21 was ignored, as the USART was on, CR1.UE; allow_brr_while_enabled = true";
+  NewerParts board;
+  board.write("usart2.CR1", kOn);
+  board.write("usart2.BRR", 0x21);
+  CHECK(board.read("usart2.BRR") == 0);
+  CHECK(board.warnings("BRR = 0x21 is written while the USART is on (CR1.UE): ignored, it stays 0x0") == 1);
+  SUBCASE("a byte") {
+    board.set("usart2.CR1", kTransmitter);
+    board.write("usart2.TDR", 'a');
+    CHECK(board.unsupported(kIgnored));
+    CHECK(board.sent("usart2").empty());
+  }
+  SUBCASE("a break") {
+    board.set("usart2.CR1", kTransmitter);
+    board.write("usart2.RQR", 1u << 1);
+    CHECK(board.unsupported(kIgnored));
+  }
+  SUBCASE("after a restore") {
+    NewerParts after;
+    after.system().restore(board.system().save());
+    after.set("usart2.CR1", kTransmitter);
+    after.write("usart2.TDR", 'a');
+    CHECK(after.unsupported(kIgnored));
+  }
+  SUBCASE("not after a reset") {
+    board.write("rcc.APB1RSTR", 1u << 17);
+    board.write("rcc.APB1RSTR", 0);
+    board.write("usart2.CR1", kOn | kTransmitter);
+    board.write("usart2.TDR", 'a');
+    CHECK(board.unsupported("sends without a bit rate (BRR is 0)"));
+  }
+  SUBCASE("not after a write that counts") {
+    board.write("usart2.CR1", 0);
+    board.write("usart2.BRR", 160);
+    board.write("usart2.BRR", 0);
+    board.write("usart2.CR1", kOn | kTransmitter);
+    board.write("usart2.TDR", 'a');
+    CHECK(board.unsupported("sends without a bit rate (BRR is 0)"));
+  }
+}
+
+TEST_CASE("stm32 usart v2: allow_brr_while_enabled has BRR change while the USART is on") {
+  const Params allowed{{"allow_brr_while_enabled", true}};
+  NewerParts before(allowed), after(allowed);
+  before.write("usart2.CR1", kOn);
+  before.write("usart2.BRR", 160);  // 100 us a byte
+  before.set("usart2.CR1", kTransmitter);
+  before.write("usart2.TDR", 'a');
+  before.write("usart2.TDR", 'b');
+  before.run_us(50);
+  before.write("usart2.BRR", 320);  // 'a' keeps its time, 'b' takes 200 us
+  CHECK(before.read("usart2.BRR") == 320);
+
+  bool restored = false;
+  SUBCASE("") {}
+  SUBCASE("restored") { restored = true; }
+  if (restored) after.system().restore(before.system().save());
+  NewerParts& board = restored ? after : before;
+  CHECK(board.wait("usart2.ISR", kComplete, kComplete) == doctest::Approx(250'000).epsilon(0.01));
+  CHECK(board.sent("usart2").back().frame == Frame{'b'});
+  CHECK(board.sent("usart2").back().at == before.sent("usart2").front().at + 100'000);
+  board.write("usart2.BRR", 80);
+  CHECK(board.read("usart2.BRR") == 80);
+  CHECK(board.warnings() == 0);
+
+  board.write("usart2.CR2", 1u << 19);  // the rest of the configuration still can't
+  CHECK(board.read("usart2.CR2") == 0);
+  CHECK(board.warnings("CR2's configuration is written while the USART is on") == 1);
+
+  board.write("rcc.APB1RSTR", 1u << 17);
+  board.write("rcc.APB1RSTR", 0);
+  CHECK(board.read("usart2.BRR") == 0);
+  board.write("usart2.CR1", kOn);
+  board.write("usart2.BRR", 160);  // the board's choice outlives a reset
+  CHECK(board.read("usart2.BRR") == 160);
+}
+
+TEST_CASE("stm32 usart v2: allow_brr_while_enabled is for one USART of the board") {
+  TestBoard board("nucleo_g474re", [](BoardSpec& b) { part_of(b, "usart3").params["allow_brr_while_enabled"] = true; });
+  board.clock({"usart2", "usart3"});
+  for (const std::string usart : {"usart2", "usart3"}) {
+    board.write(usart + ".CR1", kOn);
+    board.write(usart + ".BRR", 160);
+  }
+  CHECK(board.read("usart2.BRR") == 0);
+  CHECK(board.read("usart3.BRR") == 160);
 }
 
 TEST_CASE("stm32 usart v2: a break is sent after the byte on the line and before those that wait, and LIN mode makes it longer") {
