@@ -2459,7 +2459,11 @@ several (`images`). `image_file.*` tells the format from the contents:
 
 The core starts as the chip does. A Cortex-M reads its vector table where its
 reset does, and no file's entry point matters. A RISC-V core starts at the entry
-of the first file that has one. If the vector table is blank, the machine stops
+of the first file that has one. Set `entry` in `[[machine]]` to give a RISC-V
+machine a different reset PC, for instance when starting where a bootloader would
+have jumped. This changes neither the load addresses nor the symbols.
+
+If the vector table is blank, the machine stops
 and says so: then the bootloader is missing, or the application was linked to run
 behind one.
 

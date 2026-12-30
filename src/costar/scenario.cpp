@@ -403,7 +403,7 @@ class Parser {
       if (other.name == spec.name) fail("two machines are named '" + spec.name + "'");
     }
     if (t.contains("qemu")) return qemu_machine(t, std::move(spec), what);
-    allow_keys(t, what, {"name", "image", "images", "symbols", "board", "devices", "stack_check", "cpu", "translate",
+    allow_keys(t, what, {"name", "image", "images", "symbols", "entry", "board", "devices", "stack_check", "cpu", "translate",
                          "svd", "unmodelled", "log_calls", "log_returns", "log_accesses"});
     std::vector<target::ImageFile> images = image_files(t, what);
     if (!images.empty()) spec.image = images.front().file;
@@ -412,7 +412,7 @@ class Parser {
     });
     if (target_binary) return target_machine(t, std::move(spec), std::move(images), what);
     if (images.size() > 1) fail(what + ": images are files for a microcontroller's memories, and none of these is one");
-    for (const char* key : {"symbols", "svd", "unmodelled", "log_calls", "log_returns", "log_accesses"}) {
+    for (const char* key : {"symbols", "entry", "svd", "unmodelled", "log_calls", "log_returns", "log_accesses"}) {
       if (t.contains(key)) fail(what + ": " + key + " is for target binaries (an ELF for Arm or RISC-V)");
     }
     if (t.contains("board")) {
@@ -615,6 +615,9 @@ class Parser {
     if (!mode) fail(what + ": translate is \"off\", \"auto\" or \"wait\", not \"" + translate + "\"");
     target::TargetSpec target{.board = load_board(*board, what), .types = boards_.types, .translate = *mode,
                               .images = std::move(images), .symbols = symbol_files(t, what)};
+    if (const auto entry = optional_integer(t, "entry", what, 0, UINT32_MAX)) {
+      target.entry = static_cast<uint32_t>(*entry);
+    }
     if (const auto svd = optional_string(t, "svd", what)) {
       try {
         target.board.svd = target::shared_svd(find_image(*svd, what + ": svd"));

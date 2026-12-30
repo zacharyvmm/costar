@@ -702,6 +702,33 @@ TEST_CASE("the registers of a target machine's CPU are read, and changed by inpu
   CHECK_THROWS_AS(session.read_registers(2), std::invalid_argument);  // it has no firmware
 }
 
+TEST_CASE("a RISC-V machine can start at a different address without moving its image") {
+  const auto file = std::filesystem::path(COSTAR_TARGET_TEST_DATA) / "tooling" / "tooling.elf";
+  const std::string text = "[[machine]]\nname = \"cpu\"\nboard = \"hifive1\"\nimage = " + quoted(file) + "\n";
+  const auto scenario = [&](const std::string& more) { return parse_scenario(text + more, "test.toml", {COSTAR_BOARDS_DIR}); };
+  const auto load = [&](const std::string& more) {
+    const Scenario s = scenario(more);
+    return target::load_firmware(file, *s.machines.front().target).image;
+  };
+  const auto original = load("");
+  CHECK(original.entry == 0x2001'0000);
+  const auto changed = load("entry = 0x20010002");
+  CHECK(changed.entry == 0x2001'0002);
+  REQUIRE_FALSE(original.segments.empty());
+  REQUIRE(changed.segments.size() == original.segments.size());
+  CHECK(changed.segments.front().address == original.segments.front().address);
+  CHECK(load("entry = 0").entry == 0);
+  CHECK_THROWS_WITH_AS(load("entry = 1"), doctest::Contains("even address"), std::invalid_argument);
+  CHECK_THROWS_AS(scenario("entry = -1"), std::runtime_error);
+  CHECK_THROWS_AS(scenario("entry = 0x100000000"), std::runtime_error);
+  CHECK_THROWS_AS(parse("[[machine]]\nname = \"host\"\nentry = 0"), std::runtime_error);
+
+  const auto arm = toy::counter().write("entry_arm");
+  const auto s = parse(target_machine("arm", arm, "entry = 0"));
+  CHECK_THROWS_WITH_AS(target::load_firmware(arm, *s.machines.front().target), doctest::Contains("RISC-V board"),
+                       std::invalid_argument);
+}
+
 TEST_CASE("a bit field's size is that of its own bytes, not of its type") {
   const std::filesystem::path firmware = std::filesystem::path(COSTAR_TARGET_TEST_DATA) / "tooling" / "tooling.elf";
   const std::string text = "[[machine]]\nname = \"mcu\"\nboard = \"hifive1\"\nimage = " + quoted(firmware) + "\n";
