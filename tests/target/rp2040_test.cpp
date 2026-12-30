@@ -143,6 +143,106 @@ TEST_CASE("rp2040 clocks: from the crystal and the PLLs") {
   CHECK(started.read("clocks.CLK_REF_SELECTED") == 4);
 }
 
+TEST_CASE("rp2040 clocks: resus runs clk_sys from clk_ref when its PLL stops, until it is cleared") {
+  constexpr uint32_t kClearBit = bit(16), kEnableBit = bit(8);
+  PicoBoard board;
+  const uint32_t control = board.address("clocks.CLK_SYS_RESUS_CTRL");
+  const auto sys_khz = [&] {
+    board.write("clocks.FC0_SRC", 9);
+    return board.read("clocks.FC0_RESULT") >> 5;
+  };
+  // As the Pico SDK's clocks_enable_resus() does it.
+  board.write("clocks.INTE", 1);
+  board.write(control, kEnableBit | 6);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 0);
+  CHECK_FALSE(board.irq(17));
+
+  board.write("pll_sys.PWR", 0x2D);
+  CHECK_FALSE(board.system().stopped());
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 1);
+  CHECK(board.read("clocks.INTR") == 1);
+  CHECK(board.read("clocks.INTS") == 1);
+  CHECK(board.irq(17));
+  CHECK(sys_khz() == 12'000);
+  CHECK(board.read("clocks.CLK_SYS_CTRL") == 1);  // still what firmware chose
+  CHECK(board.read("clocks.CLK_SYS_SELECTED") == 1);
+  board.write("clocks.INTE", 0);
+  CHECK_FALSE(board.irq(17));
+  CHECK(board.read("clocks.INTR") == 1);
+  board.write("clocks.INTE", 1);
+  CHECK(board.irq(17));
+
+  // The PLL's return alone doesn't end it.
+  board.write("clocks.CLK_SYS_CTRL", 0);
+  board.pll("pll_sys", 125, 6, 2);
+  CHECK(board.irq(17));
+  CHECK(sys_khz() == 12'000);
+  board.write(control + kSet, kClearBit);
+  board.write(control + kClear, kClearBit);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 0);
+  CHECK_FALSE(board.irq(17));
+  board.write("clocks.CLK_SYS_CTRL", 1);
+  CHECK(sys_khz() == 125'000);
+  CHECK(board.read("clocks.CLK_SYS_SELECTED") == 2);
+
+  board.write("pll_sys.PWR", 0x2D);  // and once more
+  CHECK(board.irq(17));
+  CHECK(sys_khz() == 12'000);
+  CHECK_FALSE(board.system().stopped());
+}
+
+TEST_CASE("rp2040 clocks: resus is forced, or comes for a clk_sys too slow for its timeout") {
+  PicoBoard board;
+  board.write("clocks.CLK_SYS_RESUS_CTRL", bit(12) | 0xFF);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 1);
+  CHECK_FALSE(board.irq(17));  // not enabled
+  board.write("clocks.CLK_SYS_RESUS_CTRL", 0xFF);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 1);
+  board.write("clocks.CLK_SYS_RESUS_CTRL", bit(16) | 0xFF);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 0);
+  CHECK(board.read("clocks.CLK_SYS_SELECTED") == 2);
+
+  board.write("clocks.CLK_SYS_DIV", 125 << 8);  // 1 MHz, clk_ref being 12 MHz
+  board.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 24);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 0);
+  board.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 6);
+  CHECK(board.read("clocks.CLK_SYS_RESUS_STATUS") == 1);
+  CHECK_FALSE(board.system().stopped());
+}
+
+TEST_CASE("rp2040 clocks: a clk_sys that stops is unsupported without resus, or with clk_ref stopped too") {
+  PicoBoard without;
+  without.write("pll_sys.PWR", 0x2D);
+  CHECK(without.unsupported("clk_sys"));
+
+  PicoBoard both;
+  both.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 0xFF);
+  both.write("xosc.CTRL", 0xD1EAA0);  // the crystal, of clk_ref and the PLL
+  CHECK(both.unsupported("clk_sys"));
+
+  PicoBoard uncured;  // cleared before clk_sys has a clock again
+  uncured.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 0xFF);
+  uncured.write("pll_sys.PWR", 0x2D);
+  CHECK_FALSE(uncured.system().stopped());
+  uncured.write("clocks.CLK_SYS_RESUS_CTRL", bit(16) | bit(8) | 0xFF);
+  CHECK(uncured.unsupported("clk_sys"));
+}
+
+TEST_CASE("rp2040 clocks: a snapshot keeps a resus") {
+  check_snapshots(7, 1, [](PicoBoard& board, unsigned step) {
+    switch (step) {
+      case 0: board.write("clocks.INTE", 1); break;
+      case 1: board.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 6); break;
+      case 2: board.write("pll_sys.PWR", 0x2D); break;
+      case 3: board.write("clocks.CLK_PERI_DIV", 0); break;  // looks at every clock again
+      case 4: board.write("clocks.CLK_SYS_CTRL", 0); break;
+      case 5: board.write("clocks.CLK_SYS_RESUS_CTRL", bit(16) | bit(8) | 6); break;
+      default: board.write("clocks.CLK_SYS_RESUS_CTRL", bit(8) | 6);
+    }
+    board.run_us(1);
+  });
+}
+
 TEST_CASE("rp2040 timer: 64 bits read in two halves, and four alarms") {
   PicoBoard board;
   board.write("timer.TIMELW", 0xFFFF'FFF0);

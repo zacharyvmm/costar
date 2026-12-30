@@ -18,7 +18,8 @@ enum : uint32_t {
   SLEEP_EN0 = 0xA8, SLEEP_EN1 = 0xAC, ENABLED0 = 0xB0, ENABLED1 = 0xB4, INTR = 0xB8, INTE = 0xBC, INTF = 0xC0,
   INTS = 0xC4,
 };
-constexpr uint32_t kEnable = bit(11), kKill = bit(10), kResusEnable = bit(8);
+constexpr uint32_t kEnable = bit(11), kKill = bit(10);
+constexpr uint32_t kResusClear = bit(16), kResusForce = bit(12), kResusEnable = bit(8);
 
 Registers clock_table() {
   Registers all;
@@ -69,6 +70,7 @@ void Clocks::notify() {
 
 void Clocks::on_reset() {
   hz_ = {};
+  resussed_ = false;
   refresh();
 }
 
@@ -106,7 +108,7 @@ uint64_t Clocks::rate(Clock clock) const {
     const uint32_t source = bits(control, 0, 2);
     from = source == 0 ? rosc_->hz() : source == 2 ? xosc_->hz() : auxiliary(clock);
   } else if (clock == kSys) {
-    from = (control & 1) == 0 ? hz_[kRef] : auxiliary(clock);
+    from = resussed_ || (control & 1) == 0 ? hz_[kRef] : auxiliary(clock);
   } else if ((control & (kEnable | kKill)) == kEnable) {
     from = auxiliary(clock);
   }
@@ -117,11 +119,29 @@ uint64_t Clocks::rate(Clock clock) const {
   return from * 256 / by;
 }
 
+// Whether resus takes clk_sys over: no edge of it comes in TIMEOUT periods of
+// clk_ref, or firmware forces it.
+bool Clocks::needs_resus() const {
+  const uint32_t control = reg_(RESUS_CTRL);
+  if ((control & kResusClear) != 0) return false;
+  if ((control & kResusForce) != 0) return true;
+  return (control & kResusEnable) != 0 && hz_[kSys] * bits(control, 0, 8) < hz_[kRef];
+}
+
+void Clocks::update_irq() { set_irq(0, value(INTS) != 0); }
+
 void Clocks::refresh() {
   if (rosc_ == nullptr) return;  // the board is still being built
   const std::array<uint64_t, kClocks> before = hz_;
   // clk_ref and clk_sys first: others can run from them.
-  for (const Clock clock : {kRef, kSys, kPeri, kUsb, kAdc, kRtc, kGpout0, kGpout1, kGpout2, kGpout3}) hz_[clock] = rate(clock);
+  hz_[kRef] = rate(kRef);
+  hz_[kSys] = rate(kSys);
+  if (!resussed_ && needs_resus()) {
+    resussed_ = true;
+    hz_[kSys] = rate(kSys);
+  }
+  for (const Clock clock : {kPeri, kUsb, kAdc, kRtc, kGpout0, kGpout1, kGpout2, kGpout3}) hz_[clock] = rate(clock);
+  update_irq();
   if (hz_[kSys] == 0) {
     hz_[kSys] = before[kSys];
     if (!power_on()) unsupported("clk_sys has no clock: its source is stopped, or a GPIO pin");
@@ -150,7 +170,7 @@ uint32_t Clocks::value(uint32_t reg) const {
   if (reg < RESUS_CTRL && reg % kStride == SELECTED) {
     const auto clock = static_cast<Clock>(reg / kStride);
     const uint32_t control = reg_(clock * kStride + CTRL);
-    return clock == kRef ? bit(bits(control, 0, 2)) : clock == kSys ? bit(control & 1) : 1;
+    return clock == kRef ? bit(bits(control, 0, 2)) : clock == kSys ? bit(resussed_ ? 0 : control & 1) : 1;
   }
   switch (reg) {
     case FC0_STATUS: {
@@ -162,16 +182,18 @@ uint32_t Clocks::value(uint32_t reg) const {
     case FC0_RESULT: return static_cast<uint32_t>(counted() * 32 / 1000);
     case ENABLED0: return reg_(WAKE_EN0);
     case ENABLED1: return reg_(WAKE_EN1);
-    case INTS: return reg_(INTF);
+    case RESUS_STATUS:
+    case INTR: return resussed_ ? 1 : 0;
+    case INTS: return (value(INTR) & reg_(INTE)) | reg_(INTF);
     default: return reg_(reg);
   }
 }
 
 void Clocks::on_write(uint32_t reg, uint32_t value) {
-  if (reg == RESUS_CTRL && (value & kResusEnable) != 0) return unsupported("the resus feature (CLK_SYS_RESUS_CTRL.ENABLE)");
   reg_(reg) = value;
-  if (reg < RESUS_CTRL) refresh();
-  if (reg == INTF) set_irq(0, value != 0);
+  if (reg == RESUS_CTRL && (value & kResusClear) != 0) resussed_ = false;
+  if (reg <= RESUS_CTRL) refresh();
+  if (reg == INTE || reg == INTF) update_irq();
 }
 
 // ── Oscillators and PLLs ──────────────────────────────────────────────
