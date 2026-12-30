@@ -89,6 +89,7 @@ void add_types(PeripheralTypes& types) {
   add("stm32-fdcan-ccu", make_fdcan_ccu);
   add("stm32-rng", make_rng, {"seed"});
   add("stm32-crc", make_crc);
+  add("stm32-comp", make_comp, {"plus1", "minus1", "plus2", "minus2", "exti_lines", "vdd_mv", "vrefint_mv"});
   add("stm32-crc-v2", make_crc_v2, {"idr_bits"});
   add("stm32-crs", make_crs, {"trim_bits"});
   add("stm32-lptim", make_lptim, {"reset_counter", "options"});
