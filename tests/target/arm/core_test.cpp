@@ -264,6 +264,124 @@ TEST_CASE("arm: a fault in HardFault locks up, with a message that says where") 
   CHECK(m.console.problem.find(std::format("pc 0x{:08x}, in the handler of exception 3", handler + 2)) != std::string::npos);
 }
 
+TEST_CASE("arm: a fault is told as its handler is entered, with its place and cause") {
+  // `enabled`: SHCSR.  The handler stays there without a word.
+  const auto faults = [](const std::string& core, const Code& code, uint32_t enabled = 0) {
+    Machine m(core);
+    const uint32_t start = m.at(1, Code().poke(kShcsr, enabled).then(code).stay());
+    for (const unsigned number : {3, 4, 5, 6}) m.at(number, Code().stay());
+    m.start();
+    m.run(1000);
+    CHECK(!m.system().stopped());
+    CHECK(m.console.problem == "");
+    REQUIRE(m.console.faults.size() == 1);
+    CHECK(m.console.faults[0].find(std::format(" at pc 0x{:08x}, lr 0xffffffff, in Thread mode: ",
+                                               start + 2 * (10 - 1) + 2 * code.halfwords.size() - 2)) != std::string::npos);
+    return m.console.faults[0];
+  };
+  const auto has = [](const std::string& text, std::string_view part) {
+    CAPTURE(text);
+    CHECK(text.find(part) != std::string::npos);
+  };
+  const Code load = Code().set(0, 0x7000'6080).load(1, 0);
+  const std::string own = faults("m4", load, 1 << 17), escalated = faults("m4", load);
+  has(own, "fault: BusFault at");
+  has(own, "data access to 0x70006080");
+  CHECK(own.find("HardFault") == std::string::npos);
+  has(escalated, "data access to 0x70006080; taken as HardFault");
+  has(faults("m3", Code().raw({0xDE00})), "fault: UsageFault at");
+  has(faults("m3", Code().raw({0xDE00})), "undefined instruction");
+  has(faults("m3", Code().raw({0xB672, 0xDF00})), "fault: SVCall at");
+}
+
+TEST_CASE("arm: faults that firmware recovers from are told once for each place, and not without end") {
+  // The handler skips the instruction, and each turn has as many UDFs.
+  const auto run = [](unsigned places, Time slice) {
+    Machine m("m3");
+    Code code;
+    for (unsigned n = 0; n < places; ++n) code.raw({0xDE00});
+    m.at(1, code.back(places));
+    m.at(3, Code().raw({0x9806, 0x3002, 0x9006}).give_back());  // the stacked PC += 2
+    m.start();
+    m.run(20'000, slice);
+    CHECK(!m.system().stopped());
+    CHECK(m.console.problem == "");
+    return m.console.faults;
+  };
+  CHECK(run(2, 0).size() == 2);
+  CHECK(run(2, 7) == run(2, 0));
+  const auto many = run(20, 0);
+  REQUIRE(many.size() == 8);
+  CHECK(many[6].find("not reported") == std::string::npos);
+  CHECK(many[7].find("faults at further places are not reported") != std::string::npos);
+}
+
+TEST_CASE("arm: resets and snapshots don't tell of a fault again") {
+  Machine m("m3");
+  m.at(1, Code().raw({0xDE00}));
+  m.at(3, Code().poke(0xE000'ED0C, 0x05FA'0004).stay());  // SYSRESETREQ
+  System& system = m.start();
+  m.run(500);
+  const auto saved = system.save();
+  m.run(1000);
+  system.restore(saved);
+  m.run(2000);
+  CHECK(m.console.faults.size() == 1);
+  CHECK(m.console.problem == "");
+}
+
+TEST_CASE("arm: exceptions that aren't faults, BKPT and the end of a program are no faults") {
+  Machine m("m3");
+  m.at(1, Code().raw({0xDF00}).poke(kIcsr, 1u << 31).poke(kIcsr, 1 << 28).nops(4).raw({0xBE00}));  // SVC, NMI, PendSV
+  for (const unsigned number : {2, 11, 14}) m.at(number, Machine::report_number());
+  m.at(3, Code().finish());
+  m.start();
+  m.run(1000);
+  CHECK(m.values() == Values{11, 2, 14});
+  CHECK(m.system().status() == 0);
+  CHECK(m.console.problem == "");
+  CHECK(m.console.faults.empty());
+}
+
+TEST_CASE("arm: an initial stack pointer outside RAM is a warning") {
+  const auto problem = [](uint32_t stack, bool resets = false) {
+    Machine m("m3");
+    m.at(1, resets ? Code().poke(0xE000'ED0C, 0x05FA'0004).stay() : Code().stay());
+    System& system = m.start();
+    system.bus().load(0, std::array<uint8_t, 4>{static_cast<uint8_t>(stack), static_cast<uint8_t>(stack >> 8),
+                                               static_cast<uint8_t>(stack >> 16), static_cast<uint8_t>(stack >> 24)});
+    m.console.problem.clear();
+    system.reset();
+    m.run(1000);
+    CHECK(!system.stopped());
+    CHECK(m.console.faults.empty());
+    return m.console.problem;
+  };
+  constexpr uint32_t kEnd = Machine::kRam + (4 << 20);
+  CHECK(problem(kEnd) == "");  // full descending: the first word is below it
+  CHECK(problem(Machine::kRam + 4) == "");
+  CHECK(problem(0) == "");  // the code sets it
+  for (const uint32_t stack : {kEnd + 4, kEnd + 0x1'0000, Machine::kRam}) {
+    const std::string text = problem(stack);
+    CAPTURE(text);
+    CHECK(text.starts_with(std::format("warning={:x} ", stack)));
+    CHECK(text.find(std::format("the initial stack pointer, 0x{:08x}, isn't in or at the end of RAM", stack)) != std::string::npos);
+    CHECK(problem(stack, true) == text);  // once, whatever the resets
+  }
+}
+
+TEST_CASE("arm: a blank vector table is only a lockup") {
+  Machine m("m3");
+  System& system = m.start();
+  system.bus().load(0, std::vector<uint8_t>(64, 0xFF));
+  system.reset();
+  m.run(1000);
+  CHECK(system.stopped());
+  CHECK(m.console.problem.starts_with("lockup="));
+  CHECK(m.console.problem.find("stack pointer") == std::string::npos);
+  CHECK(m.console.faults.empty());
+}
+
 TEST_CASE("arm: BFHFNMIGN lets a HardFault handler probe addresses") {
   Machine m("m4");
   m.at(1, Code().poke(kCcr, 0x300).raw({0xDE00}));

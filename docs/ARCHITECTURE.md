@@ -2570,6 +2570,10 @@ single- or double-precision FPU.
   register that would need something not modelled stops the machine with a
   message: single-stepping by DebugMonitor, AIRCR's `VECTRESET`. SysTick also
   runs in deep sleep, unless the chip stops the core's clock. Peripherals can't see whether an access was Secure.
+- A `fault` trace gives the Cortex-M exception, PC and cause, including faults
+  the firmware handles and recovers from. The core reports each kind at each
+  PC once, up to eight per power cycle. A `warning` at reset reports a nonzero
+  initial stack pointer when the word just below it is outside writable memory.
 - **The Cortex-M7's caches** have no contents of their own: the core always reads what is
   in memory. Firmware sees their registers (`CCSIDR`, `CLIDR`, `CCR.DC`, the maintenance
   operations) and those of the TCMs and the peripheral port. What that hides is the

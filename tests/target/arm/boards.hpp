@@ -54,16 +54,19 @@ inline BoardSpec plain_board(const std::string& core) {
   return board;
 }
 
-// Collects console text, and what stopped the machine if that wasn't firmware.
+// Collects console text, the faults that firmware met (and may recover from),
+// and what stopped the machine if that wasn't firmware.
 struct Console : Outside {
   std::string text;
   std::string problem;
+  std::vector<std::string> faults;
 
   void send(Time, std::string_view, Frame frame) override {
     for (const uint8_t byte : frame) text += static_cast<char>(byte);
   }
   void set_output(Time, std::string_view, uint32_t, uint32_t) override {}
   void trace(Time, std::string_view label, uint32_t value, std::string what) override {
+    if (label == "fault") return faults.push_back(std::move(what));
     problem += std::format("{}={:x} {}\n", label, value, what);
   }
   void log(Time, std::string_view more) override { text += more; }

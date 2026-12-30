@@ -375,6 +375,7 @@ class CortexM final : public Core {
     bool lockup = false;
     bool terminal = false;       // reading the vector failed: the exception can't be entered
     bool while_entering = false; // in enter(), after the frame was stacked
+    uint32_t status = 0;         // the bits it set in the original fault's status register
     explicit operator bool() const { return number != kNone; }
   };
   Attributes attribute(uint32_t address, bool fetch, bool from_secure) const;
@@ -415,9 +416,12 @@ class CortexM final : public Core {
   void priority_changed();  // the execution priority
   bool wakes() const;
 
-  Raised create(unsigned number, bool secure) const;
+  Raised create(unsigned number, bool secure, uint32_t status = 0) const;
   Raised more_urgent(const Raised& a, const Raised& b) const;
   void pend(const Raised& raised);
+  void report_fault(const Raised& raised);
+  std::string describe_fault(const Raised& raised) const;
+  std::string mode_name() const;  // for messages
   bool raise(const Raised& raised);  // for the current instruction; always false
   bool hold();                       // the same
   bool claim(uint32_t address, uint32_t size, bool write);
@@ -452,6 +456,7 @@ class CortexM final : public Core {
   Limit stack_limit(bool secure, bool process) const;
   Raised set_entry_sp(bool secure, bool process, uint32_t value);
   void lockup(const std::string& why);
+  void check_initial_stack();
 
   bool coprocessor_enabled(unsigned number, bool is_privileged, bool secure, bool& fault_secure) const;
   Raised check_fp_enabled(bool is_privileged, bool secure);
@@ -556,6 +561,11 @@ class CortexM final : public Core {
   std::string console_;
 
   std::optional<CacheCheck> cache_check_;
+
+  // What was said since power-up: exception << 32 | pc, and an initial stack pointer (0: none).
+  std::array<uint64_t, 8> faults_told_{};
+  uint32_t told_count_ = 0;
+  uint32_t stack_told_ = 0;
 
   // Debugging, none of it state.  Watchpoints cost nothing elsewhere: memory
   // with one is never accessed directly, and access() looks for them.
