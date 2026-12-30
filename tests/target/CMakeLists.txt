@@ -224,6 +224,11 @@ if(Python3_FOUND)
                      --data ${CMAKE_CURRENT_SOURCE_DIR}/tooling --out ${out}/cli_tools ${with_gdb} ${tool})
     set_tests_properties(cli_tools_${tool} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 LABELS riscv)
   endforeach()
+  if(COSTAR_COVERAGE)
+    # Saving and restoring several snapshots with atomic gcov counters can take
+    # over five minutes in total. cli_tools.py still limits each command to 60 s.
+    set_tests_properties(cli_tools_state PROPERTIES TIMEOUT 900)
+  endif()
   if(COSTAR_QEMU_RISCV32)
     costar_add_target_script(riscv_random riscv_random.py --qemu ${COSTAR_QEMU_RISCV32} --out ${out}/random --rounds 4)
     costar_add_target_script(riscv_time riscv_random.py --qemu ${COSTAR_QEMU_RISCV32} --out ${out}/time --time --rounds 4)
