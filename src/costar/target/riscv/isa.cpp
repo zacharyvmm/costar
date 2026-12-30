@@ -36,6 +36,8 @@ bool enable(Isa& isa, std::string_view name) {
   if (name == "zbc") return on(isa.zbc);
   if (name == "zbs") return on(isa.zbs);
   if (name == "zbkb") return on(isa.zbkb);
+  if (name == "xvexriscv") return on(isa.xvexriscv);
+  if (name == "xandes") return on(isa.xandes);
   // Always there, or hints that need nothing done.
   return name == "zicsr" || name == "zifencei" || name == "zicntr" || name == "zihpm" || name == "zihintpause" || name == "zihintntl";
 }
@@ -83,6 +85,9 @@ Isa parse_isa(std::string_view text) {
   }
   if (isa.zcmp && isa.zcd) {
     throw std::invalid_argument(std::format("RISC-V ISA \"{}\": zcmp and zcd share encodings", text));
+  }
+  if (isa.xvexriscv && isa.xandes) {
+    throw std::invalid_argument(std::format("RISC-V ISA \"{}\": xvexriscv and xandes share CSR numbers", text));
   }
   return isa;
 }

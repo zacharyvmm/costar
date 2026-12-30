@@ -833,6 +833,9 @@ Nothing in Zephyr or in twister is patched. Upstream suites pass:
   answers; the SPI bus model clocks each frame's bytes through the part on
   its chip select, opening and closing transactions as the frame's flags
   say.
+  - `i2c-bus` takes only `bus`. Use it to model an empty bus with pull-ups.
+    It NACKs every address until you add parts. An unconnected channel
+    still gives no reply, so a controller can time out.
   - `i2c-registers`: a part whose registers are a registers device
     (register *n* at register address *n*). A write sets the register
     address (1 or 2 bytes), then writes registers (1–4 bytes each, MSB
@@ -1087,7 +1090,7 @@ csv = "drive.csv"
 columns = { accel = "board.imu[0]" }
 
 [[model]]                             # a part on a bus that answers the firmware
-type = "i2c-registers"                # i2c-registers | i2c-eeprom | spi-nor | part
+type = "i2c-registers"                # i2c-bus | i2c-registers | i2c-eeprom | spi-nor | part
 bus = "board.i2c"                     # a channel of a passive machine
 address = 0x48                        # 7-bit I2C address
 registers = "board.tmp112"            # i2c-registers: its registers device;
@@ -2459,7 +2462,11 @@ several (`images`). `image_file.*` tells the format from the contents:
 
 The core starts as the chip does. A Cortex-M reads its vector table where its
 reset does, and no file's entry point matters. A RISC-V core starts at the entry
-of the first file that has one. If the vector table is blank, the machine stops
+of the first file that has one. Set `entry` in `[[machine]]` to give a RISC-V
+machine a different reset PC, for instance when starting where a bootloader would
+have jumped. This changes neither the load addresses nor the symbols.
+
+If the vector table is blank, the machine stops
 and says so: then the bootloader is missing, or the application was linked to run
 behind one.
 
@@ -2492,6 +2499,15 @@ PMP. The core type's name in the board says which of them it has
 There is no supervisor mode, no vector unit and no debug triggers: `tselect`
 reads as a core without any.
 
+On `rv32`, append `_xvexriscv` or `_xandes` to the board's `isa` to select
+vendor registers. VexRiscv has an array of 32 interrupt lines, a mask at
+0xBC0 and the masked pending bits at 0xFC0. Andes V5 has `mcache_ctl`,
+`mmisc_ctl` and `mxstatus`, including the switch for misaligned accesses.
+Other cores still trap on these register numbers.
+For older cores without supervisor mode, `legacy_delegation = true` in
+`[core]` makes `medeleg` and `mideleg` read as zero and ignore writes as
+in privileged ISA 1.9.1. Both registers are absent by default.
+
 ```
 bytes ─decode.hpp→ Insn ─code_cache→ CodePage ─Hart::interpret()→ ops.hpp on HartState
 ```
@@ -2519,8 +2535,11 @@ from bit 16. The PLIC and the CLINT drive bits of `mip` by lines above 1024.
 | Peripheral type | |
 |---|---|
 | `riscv-clint`, `riscv-plic` | As in QEMU's `virt` and SiFive's chips. |
+| `andes-nceplic100`, `andes-plic-sw`, `andes-plmt100` | Andes external interrupts, software interrupts and machine timer. |
+| `andes-atcpit100`, `andes-atcwdt200`, `andes-atcgpio100`, `egis-et171-aosmu` | Interval timer, watchdog, GPIO and the ET171 system controller. |
 | `riscv-clic` | Draft 0.9, machine mode: levels, selective hardware vectoring, `mnxti`, `mscratchcsw`, registers in memory or by `miselect`. |
 | `ns16550`, `sifive-uart` | A costar channel each, with the bit times that their divisors set. |
+| `litex-uart`, `litex-timer` | A UART channel and a countdown timer. Set `events` to match the gateware, and the timer's `csr_data_width` to 8 or 32. |
 | `sifive-prci`, `-gpio`, `-aon`, `-pwm`, `sifive-test` | The FE310's clocks, pins, watchdog, RTC and PWM; QEMU's exit device. |
 | `sifive-spi`, `opencores-i2c` | A costar channel each, with the requests of `costar_spi.h` and `costar_i2c.h`. The SPI flash that the FE310 runs from is memory, not a part on its bus. |
 | `miv-coreuart` | CoreUARTapb, polled, without FIFOs. A channel with timing from the programmed divisor and frame format. |
@@ -2578,6 +2597,10 @@ single- or double-precision FPU.
   register that would need something not modelled stops the machine with a
   message: single-stepping by DebugMonitor, AIRCR's `VECTRESET`. SysTick also
   runs in deep sleep, unless the chip stops the core's clock. Peripherals can't see whether an access was Secure.
+- A `fault` trace gives the Cortex-M exception, PC and cause, including faults
+  the firmware handles and recovers from. The core reports each kind at each
+  PC once, up to eight per power cycle. A `warning` at reset reports a nonzero
+  initial stack pointer when the word just below it is outside writable memory.
 - **The Cortex-M7's caches** have no contents of their own: the core always reads what is
   in memory. Firmware sees their registers (`CCSIDR`, `CLIDR`, `CCR.DC`, the maintenance
   operations) and those of the TCMs and the peripheral port. What that hides is the
@@ -3220,10 +3243,12 @@ models, plants and inputs work as they do for Zephyr's costar drivers (§5).
 | USART | Channel; one frame per byte, sent when its start bit goes out. Bytes that arrive in one frame are received at the bit rate, each as its start bit comes; the line is busy (`BUSY`) until the end of its stop bit, and `IDLE` and the receiver's time-out, which is two samples longer than `RTOR` says, count from there. A frame in which the receiver is switched off is lost. A break (`SBK`, or `SBKRQ` of the newer one) is a frame of its own, longer in LIN mode, which detects one, too. It is sent as it begins: the receiver has its byte, with `FE`, a frame later, `LBD` or `LBDF` when the line goes high, and what follows after that. On a wire with a bit rate a frame arrives as it ends, so all of this is as much later. |
 | CAN | Channel; the frames of the Zephyr driver. On a `[[can]]` bus, bxCAN's error counters, error codes, bus-off and arbitration losses are the bus's. |
 | USB OTG FS and HS | Channel; a cable's end for `[[usb]]`. Device mode at full speed, without the HS core's DMA. |
+| USB FS on the WB55 | Channel for `[[usb]]`. The device controller uses packet memory and eight endpoints. |
 | I2C, SPI | Channel; the requests of `costar_i2c.h` and `costar_spi.h`. The I2C controller sends each byte as a request that holds the bus (`COSTAR_I2C_MSG_HOLD`), and stretches the clock until it is answered. A SPI answer must arrive before the data frame ends: over a wire that takes no time, or no more than half a data frame's. As a slave, the controller answers when the last data frame begins (`costar_spi.h`), and a request without data, such as the end of a chip select, at once; that end drops what is left of a request that isn't over. A master's data that isn't a whole number of the slave's data frames stops the machine. An I2C slave that is turned off or reset in the middle of a request lets go of the bus: the master reads 1s, or has its byte refused. A master that is turned off or reset in the middle of a transaction ends it with a stop. |
 | Ethernet | Channel; frames without FCS. `<name>-phy` register 0 pulls the cable out. |
 | GPIO | Registers: 0 the inputs, 1 the outputs, 16 to 31 one pin each (2: released) |
 | ADC, DAC | Registers: a channel each, in millivolts |
+| COMP on the WB55 | Registers. Input 16 × port + pin sets a voltage in millivolts (PA0 is 0). Write 0xFFFFFFFF to follow the pin again. Outputs 128 and 129 give the two comparator levels. |
 | Timers | Registers: PWM outputs as period and pulse in nanoseconds, capture inputs, an encoder's position |
 | SDIO, SDMMC | None: the card is part of the board (`card_mb`) |
 | QUADSPI | None: the flash chip is part of the board (`flash = "n25q128a"`) |

@@ -126,14 +126,17 @@ struct PartSpec {
   std::vector<NackWindow> nacks = {};          // I2C
 };
 
+// A bus can answer even when there are no parts on it.
+struct I2cBusSpec {};
+
 // A device model as a scenario describes it: the channel it answers (its
 // bus) and the part.  Several parts can share a bus (of one kind: I2C or SPI).
 struct ModelSpec {
   Endpoint bus;
-  std::variant<I2cRegistersSpec, I2cEepromSpec, SpiNorSpec, PartSpec> part;
+  std::variant<I2cRegistersSpec, I2cEepromSpec, SpiNorSpec, PartSpec, I2cBusSpec> part;
 
   bool is_spi() const;
-  // Its (first) I2C address or its chip select.
+  // For a part, its (first) I2C address or its chip select.
   uint8_t address() const;
 };
 

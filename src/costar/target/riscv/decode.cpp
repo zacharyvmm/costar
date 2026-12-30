@@ -217,6 +217,8 @@ Insn decode_32(uint32_t word, const Isa& isa) {
     case 0x33: return r_type(alu_op(f, isa), f);
     case 0x0F:
       if (f.funct3 == 0) return {.op = Fence};
+      // VexRiscv: invalidate a line of the data cache, or all of it.  There is none here.
+      if (isa.xvexriscv && f.funct3 == 5 && f.rs2 == 0) return {.op = Fence};
       return f.funct3 == 1 ? Insn{.op = FenceI} : Insn{};
     case 0x73: return decode_system(f);
     case 0x2F: return decode_atomic(f, isa);

@@ -96,9 +96,18 @@ class Clint final : public WordPeripheral, public Timer {
 // Parameters: sources, the highest source number (52); priority_bits (3);
 // contexts (1). With no priority bits, all sources have fixed priority
 // one and the threshold is zero, as on Mi-V.
-class Plic final : public WordPeripheral, public InterruptController {
+//
+// Andes' NCEPLIC100 has more: firmware sets pending bits by writing ones to them,
+// which is all that raises an interrupt of the software one (PLIC_SW), and there
+// are registers for how sources trigger (all by level here) and how many there are.
+// Its own extensions, preemption and vectors, are off at reset and unsupported.
+enum class PlicKind { Sifive, Andes };
+
+class Plic : public WordPeripheral {
  public:
-  Plic(Chip& chip, const PeripheralSpec& spec) : WordPeripheral(chip, spec.name) {
+  // `interrupt`: the hart's, which it drives.
+  Plic(Chip& chip, const PeripheralSpec& spec, PlicKind kind, unsigned interrupt)
+      : WordPeripheral(chip, spec.name), kind_(kind), interrupt_(interrupt) {
     ParamReader params(spec.params, spec.name);
     sources_ = params.number("sources", 52);
     const uint32_t priority_bits = params.number("priority_bits", 3);
@@ -112,7 +121,8 @@ class Plic final : public WordPeripheral, public InterruptController {
     contexts_.resize(contexts);
   }
 
-  void set_source(unsigned source, bool level) override {
+ protected:
+  void set_level(unsigned source, bool level) {
     if (source == 0 || source > sources_) return unsupported(std::format("interrupt source {}: it has 1 to {}", source, sources_));
     if (bit(level_, source) == level) return;
     set_bit(level_, source, level);
@@ -120,6 +130,7 @@ class Plic final : public WordPeripheral, public InterruptController {
     update();
   }
 
+ public:
   void reset() override {
     std::ranges::fill(priority_, largest_priority_ == 0 ? 1u : 0u);
     priority_[0] = 0;  // no interrupt
@@ -139,6 +150,7 @@ class Plic final : public WordPeripheral, public InterruptController {
     Bits enabled{};
     uint32_t threshold = 0;
   };
+  static constexpr uint32_t kFeatures = 0x0, kTriggers = 0x1080, kNumbers = 0x1100;  // Andes'
   static constexpr uint32_t kPending = 0x1000, kEnable = 0x2000, kEnableStride = 0x80, kContext = 0x20'0000,
                             kContextStride = 0x1000, kClaim = 4;
 
@@ -176,6 +188,8 @@ class Plic final : public WordPeripheral, public InterruptController {
       return source <= sources_ ? priority_[source] : 0;
     }
     if (offset < kPending + kEnableStride) return pending_[(offset - kPending) / 4];
+    if (kind_ == PlicKind::Andes && offset < kTriggers + kEnableStride) return 0;
+    if (kind_ == PlicKind::Andes && offset == kNumbers) return static_cast<uint32_t>(contexts_.size()) << 16 | sources_;
     if (offset >= kEnable && offset < kEnable + kEnableStride * contexts_.size()) {
       return contexts_[(offset - kEnable) / kEnableStride].enabled[offset % kEnableStride / 4];
     }
@@ -198,6 +212,10 @@ class Plic final : public WordPeripheral, public InterruptController {
   }
 
   void write_word(uint32_t offset, uint32_t value) override {
+    if (kind_ == PlicKind::Andes && offset == kFeatures) {
+      if (value != 0) unsupported(std::format("preemption or vectors (0x{:x} in its feature enable register)", value));
+      return;
+    }
     if (offset < kPending) {
       const uint32_t source = offset / 4;
       if (source != 0 && source <= sources_ && largest_priority_ != 0) priority_[source] = value & largest_priority_;
@@ -211,6 +229,9 @@ class Plic final : public WordPeripheral, public InterruptController {
     } else if (offset >= kEnable) {
       const uint32_t word = offset % kEnableStride / 4;
       contexts_[(offset - kEnable) / kEnableStride].enabled[word] = value & existing(word);
+    } else if (kind_ == PlicKind::Andes && offset < kTriggers) {
+      const uint32_t word = (offset - kPending) / 4;
+      pending_[word] |= value & existing(word);
     }
     update();
   }
@@ -225,14 +246,23 @@ class Plic final : public WordPeripheral, public InterruptController {
 
   void update() {
     const Context& machine = contexts_[0];
-    chip_.set_irq(kHartLines + kExternalInterrupt, best(machine, machine.threshold) != 0);
+    chip_.set_irq(kHartLines + interrupt_, best(machine, machine.threshold) != 0);
   }
 
+  const PlicKind kind_;
+  const unsigned interrupt_;
   uint32_t sources_;
   uint32_t largest_priority_;
   std::vector<uint32_t> priority_;
   std::vector<Context> contexts_;
   Bits level_{}, pending_{}, in_service_{};
+};
+
+// The one that takes the board's interrupt lines.
+class SourcePlic final : public Plic, public InterruptController {
+ public:
+  SourcePlic(Chip& chip, const PeripheralSpec& spec, PlicKind kind) : Plic(chip, spec, kind, kExternalInterrupt) {}
+  void set_source(unsigned source, bool level) override { set_level(source, level); }
 };
 
 }  // namespace
@@ -241,7 +271,13 @@ std::unique_ptr<Peripheral> make_clint(Chip& chip, const PeripheralSpec& spec) {
   return std::make_unique<Clint>(chip, spec);
 }
 std::unique_ptr<Peripheral> make_plic(Chip& chip, const PeripheralSpec& spec) {
-  return std::make_unique<Plic>(chip, spec);
+  return std::make_unique<SourcePlic>(chip, spec, PlicKind::Sifive);
+}
+std::unique_ptr<Peripheral> make_andes_plic(Chip& chip, const PeripheralSpec& spec) {
+  return std::make_unique<SourcePlic>(chip, spec, PlicKind::Andes);
+}
+std::unique_ptr<Peripheral> make_andes_plic_sw(Chip& chip, const PeripheralSpec& spec) {
+  return std::make_unique<Plic>(chip, spec, PlicKind::Andes, kSoftwareInterrupt);
 }
 
 }  // namespace costar::target::riscv

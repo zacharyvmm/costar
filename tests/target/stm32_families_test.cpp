@@ -92,6 +92,18 @@ void start_calendar(TestBoard& board, const std::string& dbp, uint32_t rtcsel, u
 
 }  // namespace
 
+TEST_CASE("stm32: F0, F1 and F3 clock control ignores reserved and read-only bits") {
+  for (const char* name : {"nucleo_f072rb", "nucleo_f091rc", "nucleo_f103rb", "nucleo_f303re"}) {
+    CAPTURE(name);
+    TestBoard board(name);
+    const uint32_t reset = board.read("rcc.CR");
+    board.write("rcc.CR", reset | 0xFEF2'FF04u);  // reserved bits, HSICAL and the ready flags
+    CHECK(board.read("rcc.CR") == reset);
+    board.write("rcc.CR", 1 | 5u << 3 | 1u << 18);
+    CHECK(board.read("rcc.CR") == ((reset & 0xFF03u) | 5u << 3 | 1u << 18));
+  }
+}
+
 TEST_CASE("stm32 families: each runs at its full speed, with the wait states that it needs") {
   for (const FullSpeed& speed : kFullSpeeds) {
     CAPTURE(speed.board);

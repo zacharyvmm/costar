@@ -157,11 +157,11 @@ CortexM::Raised CortexM::check_fetch(uint32_t address, uint32_t& first, uint32_t
   last = std::min(last, permission.last);
   if (!permission.allowed) {
     bank_[mpu_secure].mem_fault_status |= mmfsr::kFetch;
-    return create(kMemManage, mpu_secure);
+    return create(kMemManage, mpu_secure, mmfsr::kFetch);
   }
   if (bus_.fetch(address, 2) == nullptr) {
     bus_fault_status_ |= bfsr::kFetch;
-    return create(kBusFault, secure_);
+    return create(kBusFault, secure_, bfsr::kFetch);
   }
   return {};
 }

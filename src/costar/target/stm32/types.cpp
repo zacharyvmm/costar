@@ -89,6 +89,7 @@ void add_types(PeripheralTypes& types) {
   add("stm32-fdcan-ccu", make_fdcan_ccu);
   add("stm32-rng", make_rng, {"seed"});
   add("stm32-crc", make_crc);
+  add("stm32-comp", make_comp, {"plus1", "minus1", "plus2", "minus2", "exti_lines", "vdd_mv", "vrefint_mv"});
   add("stm32-crc-v2", make_crc_v2, {"idr_bits"});
   add("stm32-crs", make_crs, {"trim_bits"});
   add("stm32-lptim", make_lptim, {"reset_counter", "options"});
@@ -97,6 +98,7 @@ void add_types(PeripheralTypes& types) {
   add("stm32-sdmmc-v2", make_sdmmc_v2, {"card_mb", "card_access_us", "card_program_us"});
   add("stm32-eth", make_eth, {"phy", "phy_address", "link_up_ms"});
   add("stm32-otg", make_otg, {"endpoints", "fifo_words", "guid", "high_speed", "release", "hwcfg2", "hwcfg3", "hwcfg4"});
+  add("stm32-usb-fs", make_usb_fs, {"pma_bytes"});
   add("stm32-eth-v2", make_eth_v2, {"phy", "phy_address", "link_up_ms"});
   add("stm32-quadspi", make_quadspi, {"flash"});
   add("stm32-quadspi-window", make_quadspi_window, {"controller"});

@@ -32,6 +32,7 @@ struct TargetSpec {
   std::vector<ImageFile> images = {};
   std::vector<SymbolFile> symbols = {};
   std::vector<Hook> hooks = {};
+  std::optional<uint32_t> entry = {};  // RISC-V reset PC, overriding the firmware's entry
 };
 
 // `firmware` as TargetSpec::images and symbols say.

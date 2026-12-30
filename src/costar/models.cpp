@@ -578,7 +578,9 @@ void add_models(World& world, const std::vector<ModelSpec>& specs) {
     return size;
   };
   for (const ModelSpec& spec : specs) {
-    if (const auto* part = std::get_if<I2cRegistersSpec>(&spec.part)) {
+    if (std::holds_alternative<I2cBusSpec>(spec.part)) {
+      bus(spec.bus, std::type_identity<I2cBus>{});
+    } else if (const auto* part = std::get_if<I2cRegistersSpec>(&spec.part)) {
       world.machine(part->registers.machine).devices().get<Registers>(part->registers.device);  // throws if missing
       bus(spec.bus, std::type_identity<I2cBus>{}).add(std::make_shared<I2cRegisters>(*part), part->nacks);
     } else if (const auto* part = std::get_if<I2cEepromSpec>(&spec.part)) {

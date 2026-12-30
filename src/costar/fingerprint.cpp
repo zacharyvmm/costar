@@ -162,6 +162,7 @@ class Print {
     const auto& [from, until] = window;
     all(from, until);
   }
+  void put(const I2cBusSpec&) {}  // the variant tag identifies the bus
   void put(const I2cRegistersSpec& part) {
     const auto& [address, registers, address_bytes, register_bytes, little_endian, auto_increment, nacks] = part;
     all(address, registers, address_bytes, register_bytes, little_endian, auto_increment, nacks);
@@ -261,9 +262,9 @@ std::vector<FingerprintPart> fingerprint(const Scenario& scenario, World& world)
     const std::string its = "machine '" + machine + "' has ";
     parts.push_back({its + "other devices", Print::of(devices)});
     if (!target) continue;
-    const auto& [board, device_names, types, translate, images, symbols, hooks] = *target;
+    const auto& [board, device_names, types, translate, images, symbols, hooks, entry] = *target;
     parts.push_back({its + "another board", Print::of(board, device_names)});
-    parts.push_back({its + "other firmware", Print::of(world.machine(id).target_cpu().firmware().image)});  // images and symbols
+    parts.push_back({its + "other firmware", Print::of(world.machine(id).target_cpu().firmware().image)});  // images, symbols and entry
     parts.push_back({its + "other hooks, calls to log or expected calls", Print::of(hooks)});
   }
   parts.push_back({"it has other wires", Print::of(wires, gpio_wires, can_wires, lins, usb_hosts)});
