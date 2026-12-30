@@ -2525,6 +2525,7 @@ from bit 16. The PLIC and the CLINT drive bits of `mip` by lines above 1024.
 | `sifive-spi`, `opencores-i2c` | A costar channel each, with the requests of `costar_spi.h` and `costar_i2c.h`. The SPI flash that the FE310 runs from is memory, not a part on its bus. |
 | `miv-coreuart` | CoreUARTapb, polled, without FIFOs. A channel with timing from the programmed divisor and frame format. |
 | `miv-coretimer` | CoreTimer, a prescaled 32-bit down counter with one-shot and periodic operation and one interrupt. |
+| `coregpio` | CoreGPIO on a 32-bit bus. Set `pins` (default 32) and the `pulled_up` mask. Connect one interrupt per port or per pin. Register 0 drives the inputs, 1 reads the outputs and 32 + n drives pin n. |
 
 [`qemu_virt_riscv32`](../boards/qemu_virt_riscv32.toml) is QEMU's `virt`
 without flash, PCI and virtio, and [`hifive1`](../boards/hifive1.toml) is SiFive's

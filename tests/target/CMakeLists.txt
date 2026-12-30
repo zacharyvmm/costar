@@ -7,6 +7,7 @@ add_executable(costar_target_tests ../main.cpp
   arm/freertos_test.cpp
   arm/translate_test.cpp
   board_file_test.cpp
+  coregpio_test.cpp
   cores_test.cpp
   coreuart_test.cpp
   bus_test.cpp

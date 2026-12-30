@@ -65,6 +65,7 @@ void add_types(Catalog& types) {
   types.peripherals["opencores-i2c"] = make_opencores_i2c;
   types.peripherals["miv-coretimer"] = make_miv_coretimer;
   types.peripherals["miv-coreuart"] = make_miv_coreuart;
+  types.peripherals["coregpio"] = make_coregpio;
 }
 
 }  // namespace costar::target::riscv
