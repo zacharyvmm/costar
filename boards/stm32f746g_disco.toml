@@ -1,0 +1,70 @@
+# ST's STM32F746G-DISCO (MB1191), which Zephyr calls stm32f746g_disco.
+#
+# LED: PI1 green.  Button: PI11, high when pressed.  Console: usart1 (PA9, PB7), to the ST-LINK.
+# Arduino header: usart6 (PC6, PC7), spi2 with its chip select on PI0 (D10), i2c1 (PB8, PB9).
+# Ethernet: a LAN8742A on RMII.  Quad-SPI flash: an N25Q128A.
+#
+# 8 MB of SDRAM at 0xC0000000 (half of an MT48LC4M32B2, of which the board connects 16 data
+# lines) are there once firmware has initialized them through the FMC; before, using them stops
+# the machine.  DMA2D copies, converts and blends.  LTDC keeps time, reloads its registers and
+# checks that it can read the frame buffer, but no picture leaves it.
+#
+# Registers only, for drivers that set them up at the start: dcmi and spdifrx, which stop the
+# machine when they are told to receive.  Not modelled: the touch controller and the audio
+# codec (i2c3 has neither), SAI and USB.
+include = "chips/stm32f746xg.toml"
+
+[peripheral.rcc]
+hse_hz = 25_000_000
+lse_hz = 32_768
+
+[memory.sdram]  # the array, in addresses that the chip reserves; the FMC shows it at 0xC0000000
+base = 0xF0000000
+size = 0x800000
+
+[peripheral.sdram_window]
+type = "stm32-f746-sdram-window"
+base = 0xC0000000
+size = 0x800000
+
+[peripheral.fmc]
+type = "stm32-f746-fmc"
+irqs = [48]
+clock = "ahb3:0"
+sdram_array = 0xF0000000
+
+[peripheral.ltdc]
+type = "stm32-f746-ltdc"
+irqs = [88, 89]
+clock = "apb2:26"
+hse_hz = 25_000_000  # as RCC's: the pixel clock comes from PLLSAI
+out_of_reach = "0x0-0x3fff 0x40000000-0x5fffffff"
+
+[peripheral.dma2d]
+type = "stm32-f746-dma2d"
+irqs = [90]
+clock = "ahb1:23"
+out_of_reach = "0x0-0x3fff 0x40000000-0x5fffffff"
+
+[peripheral.dcmi]
+type = "stm32-f746-dcmi"
+irqs = [78]
+clock = "ahb2:0"
+
+[peripheral.spdifrx]
+type = "stm32-f746-spdifrx"
+irqs = [97]
+clock = "apb1:16"
+
+[peripheral.spi2]
+cs = "gpioi.0"
+
+[peripheral.quadspi]
+flash = "n25q128a"
+
+[peripheral.eth]
+phy = "lan8742"
+phy_address = 0
+
+[peripheral.sdmmc1]
+card_mb = 0  # the slot is empty: give a size to insert a card

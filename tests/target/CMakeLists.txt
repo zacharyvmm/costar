@@ -1,6 +1,7 @@
 # Target binaries on costar: cores, buses, peripherals and boards; and beside
 # an image built for the host.
 add_executable(costar_target_tests ../main.cpp
+  andes_test.cpp
   arm/conformance_test.cpp
   arm/core_test.cpp
   arm/debug_test.cpp
@@ -16,6 +17,7 @@ add_executable(costar_target_tests ../main.cpp
   gdb_test.cpp
   image_file_test.cpp hooks_test.cpp profile_test.cpp unmodelled_test.cpp
   links_test.cpp
+  litex_test.cpp
   usb_test.cpp
   lookahead_test.cpp
   loops_test.cpp
@@ -31,6 +33,7 @@ add_executable(costar_target_tests ../main.cpp
   riscv_interrupts_test.cpp
   riscv_peripherals_test.cpp
   riscv_replay_test.cpp
+  riscv_vendor_test.cpp
   rp2040_test.cpp
   rp2040_world_test.cpp
   serial_world_test.cpp
@@ -38,10 +41,13 @@ add_executable(costar_target_tests ../main.cpp
   session_test.cpp
   spoilt_messages_test.cpp
   stm32_bus_test.cpp
+  stm32_comp_test.cpp
   stm32_core_test.cpp
   stm32_f1_test.cpp
+  stm32_f746_test.cpp
   stm32_f7_h7_test.cpp
   stm32_h7_flow_test.cpp
+  stm32_ipcc_test.cpp
   stm32_events_test.cpp
   stm32_families_test.cpp
   stm32_models_test.cpp
@@ -51,6 +57,7 @@ add_executable(costar_target_tests ../main.cpp
   stm32_newer_parts_test.cpp
   stm32_storage_net_test.cpp
   stm32_timer_test.cpp
+  stm32_usb_fs_test.cpp
   stm32_v2_test.cpp
   stm32_world_test.cpp
   system_test.cpp
@@ -223,6 +230,11 @@ if(Python3_FOUND)
                      --data ${CMAKE_CURRENT_SOURCE_DIR}/tooling --out ${out}/cli_tools ${with_gdb} ${tool})
     set_tests_properties(cli_tools_${tool} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 LABELS riscv)
   endforeach()
+  if(COSTAR_COVERAGE)
+    # Saving and restoring several snapshots with atomic gcov counters can take
+    # over five minutes in total. cli_tools.py still limits each command to 60 s.
+    set_tests_properties(cli_tools_state PROPERTIES TIMEOUT 900)
+  endif()
   if(COSTAR_QEMU_RISCV32)
     costar_add_target_script(riscv_random riscv_random.py --qemu ${COSTAR_QEMU_RISCV32} --out ${out}/random --rounds 4)
     costar_add_target_script(riscv_time riscv_random.py --qemu ${COSTAR_QEMU_RISCV32} --out ${out}/time --time --rounds 4)

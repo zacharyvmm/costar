@@ -220,7 +220,8 @@ class Wdt final : public Model {
 // two of the same board are two devices: it follows from the machine's number.
 //
 // Parameters: part, variant, package, ram_kb, flash_kb; revision, which chip of
-// the family and which build code it is, for Nordic's workarounds.
+// the family and which build code it is, for Nordic's workarounds.  A board
+// can give the 48 bits of DEVICEADDR as device_address.
 class Ficr final : public Peripheral {
  public:
   Ficr(Chip& chip, const PeripheralSpec& spec) : Peripheral(chip, spec.name) {
@@ -240,12 +241,20 @@ class Ficr final : public Peripheral {
               {0x110, flash_kb},
               {0x130, word("chip", 0x08)},
               {0x134, word("revision", 0x03)}};
-    params.finish();
     const uint32_t identity[] = {0x060, 0x064, 0x080, 0x084, 0x088, 0x08C, 0x090, 0x094, 0x098, 0x09C, 0x0A4, 0x0A8};
     for (const uint32_t offset : identity) {
       const uint64_t seed = chip.serial() << 12 | offset;
       words_[offset] = static_cast<uint32_t>(mixed(seed) >> 32);
     }
+    if (spec.params.contains("device_address")) {
+      const int64_t address = params.get<int64_t>("device_address", 0);
+      if (address < 0 || address > 0xFFFF'FFFF'FFFF) {
+        throw std::invalid_argument(spec.name + ": device_address must fit in 48 bits");
+      }
+      words_[0x0A4] = static_cast<uint32_t>(address);
+      words_[0x0A8] = static_cast<uint32_t>(address >> 32);
+    }
+    params.finish();
   }
 
   uint32_t read(uint32_t offset, unsigned width) override { return *peek(offset, width); }

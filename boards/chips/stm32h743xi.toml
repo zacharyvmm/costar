@@ -839,10 +839,24 @@ type = "stm32-not-modelled"
 base = 0x50001000
 size = 0x1000
 
+# The AXI interconnect's registers, of which one is modelled: startup code limits the reads that
+# the AXI SRAM (target 7) is issued, for an erratum of revision Y (ES0392).  The bits are kept
+# and have no effect, as costar has no such timing.
 [peripheral.axi]
 type = "stm32-not-modelled"
 base = 0x51000000
-size = 0x100000
+size = 0x8108
+
+[peripheral.axi_targ7]
+type = "stub"
+base = 0x51008108
+size = 4
+registers = [{ name = "FN_MOD", offset = 0, writable = 0x3 }]  # READ_ISS_OVERRIDE, WRITE_ISS_OVERRIDE
+
+[peripheral.axi_after_targ7]
+type = "stm32-not-modelled"
+base = 0x5100810C
+size = 0xF7EF4
 
 [peripheral.dma2d]
 type = "stm32-not-modelled"

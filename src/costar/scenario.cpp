@@ -403,7 +403,7 @@ class Parser {
       if (other.name == spec.name) fail("two machines are named '" + spec.name + "'");
     }
     if (t.contains("qemu")) return qemu_machine(t, std::move(spec), what);
-    allow_keys(t, what, {"name", "image", "images", "symbols", "board", "devices", "stack_check", "cpu", "translate",
+    allow_keys(t, what, {"name", "image", "images", "symbols", "entry", "board", "devices", "stack_check", "cpu", "translate",
                          "svd", "unmodelled", "log_calls", "log_returns", "log_accesses"});
     std::vector<target::ImageFile> images = image_files(t, what);
     if (!images.empty()) spec.image = images.front().file;
@@ -412,7 +412,7 @@ class Parser {
     });
     if (target_binary) return target_machine(t, std::move(spec), std::move(images), what);
     if (images.size() > 1) fail(what + ": images are files for a microcontroller's memories, and none of these is one");
-    for (const char* key : {"symbols", "svd", "unmodelled", "log_calls", "log_returns", "log_accesses"}) {
+    for (const char* key : {"symbols", "entry", "svd", "unmodelled", "log_calls", "log_returns", "log_accesses"}) {
       if (t.contains(key)) fail(what + ": " + key + " is for target binaries (an ELF for Arm or RISC-V)");
     }
     if (t.contains("board")) {
@@ -615,6 +615,9 @@ class Parser {
     if (!mode) fail(what + ": translate is \"off\", \"auto\" or \"wait\", not \"" + translate + "\"");
     target::TargetSpec target{.board = load_board(*board, what), .types = boards_.types, .translate = *mode,
                               .images = std::move(images), .symbols = symbol_files(t, what)};
+    if (const auto entry = optional_integer(t, "entry", what, 0, UINT32_MAX)) {
+      target.entry = static_cast<uint32_t>(*entry);
+    }
     if (const auto svd = optional_string(t, "svd", what)) {
       try {
         target.board.svd = target::shared_svd(find_image(*svd, what + ": svd"));
@@ -900,7 +903,10 @@ class Parser {
       if (!address) fail(what + " needs its 7-bit I2C address");
       return static_cast<uint8_t>(*address);
     };
-    if (type == "i2c-registers") {
+    if (type == "i2c-bus") {
+      allow_keys(t, what, {"type", "bus"});
+      spec.part = I2cBusSpec{};
+    } else if (type == "i2c-registers") {
       allow_keys(t, what, {"type", "bus", "address", "registers", "address_bytes", "register_bytes", "little_endian",
                            "auto_increment", "faults"});
       spec.part = I2cRegistersSpec{
@@ -945,7 +951,7 @@ class Parser {
     } else if (type == "part") {
       spec.part = part(t, bus, what);
     } else {
-      fail(what + ": type must be i2c-registers, i2c-eeprom, spi-nor or part");
+      fail(what + ": type must be i2c-bus, i2c-registers, i2c-eeprom, spi-nor or part");
     }
     // The other models on its bus are of its kind, and answer other
     // addresses or chip selects.
@@ -965,6 +971,7 @@ class Parser {
   // The I2C addresses (or SPI chip selects) a model answers: the first, and
   // how many.
   std::pair<uint32_t, uint32_t> addresses(const ModelSpec& spec) const {
+    if (std::holds_alternative<I2cBusSpec>(spec.part)) return {0, 0};
     if (const auto* part = std::get_if<I2cEepromSpec>(&spec.part)) {
       return {part->address, i2c_eeprom_address_count(*part, device_of(part->memory).size)};
     }

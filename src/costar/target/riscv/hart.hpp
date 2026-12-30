@@ -28,15 +28,25 @@ namespace costar::target::riscv {
 // A RISC-V hardware thread: RV32 with machine and user mode.
 //
 // The board's interrupt lines go to the peripheral "plic" or "clic", if there
-// is one, else to the core's own controller (xh3irq), else to mip from bit 16.
+// is one, else to the core's own controller (xh3irq or xvexriscv), else to mip
+// from bit 16.
 // The CLIC works once firmware sets mtvec's mode to 3.
+//
+// Extensions of vendors, in the ISA string:
+//   xvexriscv  VexRiscv as in LiteX: 32 level-sensitive interrupts behind the
+//              machine external one, with a mask (CSR 0xBC0) and those pending
+//              that it lets through (0xFC0); the data cache's size (0xCC0), 0
+//   xandes     Andes V5: mcache_ctl (0x7CA), mmisc_ctl (0x7D0), mxstatus (0x7C4).
+//              Its instructions and other CSRs are missing, and trap.
 //
 // Parameters (CoreSpec::params):
 //   isa            "rv32imac_zicsr_...", if the core type's name doesn't say it
 //   user_mode      whether the core has user mode (true)
 //   pmp_regions    0 to 64 (16)
 //   pmp_granule    smallest PMP region in bytes (4)
-//   misaligned     whether loads and stores may be misaligned (false: they trap)
+//   misaligned     whether loads and stores may be misaligned (false: they trap,
+//                  unless Andes' mmisc_ctl.MSA_UNA allows them)
+//   legacy_delegation  hardwire medeleg and mideleg to zero as in Priv. 1.9.1 (false)
 //   time_csr       whether the time CSR exists; it reads the CLINT's mtime (true)
 //   semihosting    whether EBREAK can call the host (true)
 //   xh3irq         interrupts of Hazard3's controller (0: it is another core)
@@ -122,6 +132,17 @@ class Hart final : public Core {
     uint8_t threshold = 0;       // mintthresh
     bool table_fault = false;    // mcause.minhv: mepc is the address of a vector
   };
+  // VexRiscv's ExternalInterruptArrayPlugin, for machine mode.
+  struct VexInterrupts {
+    uint32_t lines = 0, mask = 0;
+    uint32_t pending() const { return lines & mask; }
+  };
+  // Andes' control registers.  Only mmisc_ctl.MSA_UNA does something here.
+  struct AndesControl {
+    static constexpr uint32_t kBranchPrediction = 1 << 3, kMisaligned = 1 << 6;
+    uint32_t cache = 0;                          // mcache_ctl
+    uint32_t miscellaneous = kBranchPrediction;  // mmisc_ctl
+  };
   // What translated code may use directly, in one privilege mode.
   struct DirectMemory {
     bool known = false;
@@ -179,6 +200,9 @@ class Hart final : public Core {
   // ── Traps (hart.cpp) ────────────────────────────────────────────────
   Next raise(Cause cause, uint32_t value);
   void take_exception(uint32_t pc);
+  void note_exception(uint32_t pc);
+  bool handler_always_reaches(uint32_t pc) const;
+  std::string trap_loop(uint32_t pc) const;
   void report_entry();
   void take_interrupt();
   void enter_trap(uint32_t cause, uint32_t value, uint32_t return_to);
@@ -199,6 +223,12 @@ class Hart final : public Core {
     return enabled && interrupt_wanted();
   }
   void interrupts_changed();
+  void set_external_pending(bool pending);
+  // The board's lines go to VexRiscv's array: there is no other controller.
+  bool vex_interrupts_used() const { return isa_.xvexriscv && controller_ == nullptr; }
+  bool misaligned_allowed() const {
+    return misaligned_allowed_ || (andes_.miscellaneous & AndesControl::kMisaligned) != 0;
+  }
   void set_privilege(Privilege privilege);
   void select_tlbs();
 
@@ -211,6 +241,10 @@ class Hart final : public Core {
   std::optional<uint32_t> read_clic_csr(uint32_t number) const;
   void write_clic_csr(uint32_t number, uint32_t value);
   void write_mcause(uint32_t value);
+  std::optional<uint32_t> read_vex_csr(uint32_t number) const;
+  void write_vex_csr(uint32_t number, uint32_t value);
+  std::optional<uint32_t> read_andes_csr(uint32_t number) const;
+  void write_andes_csr(uint32_t number, uint32_t value);
   std::optional<uint32_t> read_float_csr(uint32_t number) const;
   std::optional<uint64_t> read_user_counter(uint32_t number) const;
   uint64_t read_counter(const Counter& counter, uint64_t counted) const;
@@ -223,7 +257,7 @@ class Hart final : public Core {
   Chip& chip_;
   Bus& bus_;
   const Isa isa_;
-  bool misaligned_allowed_, time_csr_, semihosting_enabled_;
+  bool misaligned_allowed_, legacy_delegation_, time_csr_, semihosting_enabled_;
   uint32_t mvendorid_, marchid_, mimpid_, mhartid_;
   Timer* timer_ = nullptr;                    // the board's, if it has one
   InterruptController* controller_ = nullptr;
@@ -243,9 +277,23 @@ class Hart final : public Core {
     bool now = false;              // since then no trap has returned
   };
   Interrupted interrupted_;
+  // Exceptions at one instruction, one after another, since the last MRET,
+  // interrupt or exception elsewhere.
+  struct Repeated {
+    uint32_t pc = 0, cause = 0, stack = 0;  // of the last one, and its sp
+    uint32_t count = 0;
+    uint32_t step = 0, falls = 0;  // sp fell by `step` each of the last `falls` times
+    // The exception before them, whose handler the first one may have been in.
+    uint32_t first_pc = 0, first_cause = 0, first_value = 0;
+    bool nested = false;  // there was one
+    uint32_t value = 0;   // mtval of the last one
+  };
+  Repeated repeated_;
   uint32_t mcounteren_ = 0, menvcfg_ = 0;
   ClicState clic_state_;
   std::optional<Hazard3Irqs> hazard3_irqs_;
+  VexInterrupts vex_interrupts_;
+  AndesControl andes_;
   Counter mcycle_, minstret_;
   Pmp pmp_;
   Semihosting semihosting_;

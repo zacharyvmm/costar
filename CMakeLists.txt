@@ -95,6 +95,7 @@ add_library(costar
   src/costar/target/line_table.cpp
   src/costar/target/loops.cpp
   src/costar/target/riscv/boards.cpp
+  src/costar/target/riscv/andes.cpp
   src/costar/target/riscv/clic.cpp
   src/costar/target/riscv/code_cache.cpp
   src/costar/target/riscv/csrs.cpp
@@ -104,6 +105,7 @@ add_library(costar
   src/costar/target/riscv/hazard3_irqs.cpp
   src/costar/target/riscv/interrupts.cpp
   src/costar/target/riscv/isa.cpp
+  src/costar/target/riscv/litex.cpp
   src/costar/target/riscv/loops.cpp
   src/costar/target/riscv/peripherals.cpp
   src/costar/target/riscv/pmp.cpp
@@ -149,6 +151,7 @@ add_library(costar
   src/costar/target/stm32/adc.cpp
   src/costar/target/stm32/adc_v3.cpp
   src/costar/target/stm32/can.cpp
+  src/costar/target/stm32/comp.cpp
   src/costar/target/stm32/crs.cpp
   src/costar/target/stm32/dac.cpp
   src/costar/target/stm32/dma.cpp
@@ -158,6 +161,10 @@ add_library(costar
   src/costar/target/stm32/eth_v2.cpp
   src/costar/target/stm32/exti.cpp
   src/costar/target/stm32/exti_v2.cpp
+  src/costar/target/stm32/f746_dma2d.cpp
+  src/costar/target/stm32/f746_fmc.cpp
+  src/costar/target/stm32/f746_ltdc.cpp
+  src/costar/target/stm32/f746_receivers.cpp
   src/costar/target/stm32/fdcan.cpp
   src/costar/target/stm32/flash_f1.cpp
   src/costar/target/stm32/flash_f4.cpp
@@ -167,6 +174,7 @@ add_library(costar
   src/costar/target/stm32/gpio.cpp
   src/costar/target/stm32/gpio_f1.cpp
   src/costar/target/stm32/hsem.cpp
+  src/costar/target/stm32/ipcc.cpp
   src/costar/target/stm32/i2c.cpp
   src/costar/target/stm32/i2c_v2.cpp
   src/costar/target/stm32/lptim.cpp
@@ -201,6 +209,7 @@ add_library(costar
   src/costar/target/stm32/tim.cpp
   src/costar/target/stm32/types.cpp
   src/costar/target/stm32/otg.cpp
+  src/costar/target/stm32/usb_fs.cpp
   src/costar/target/stm32/usart.cpp
   src/costar/target/stm32/usart_v2.cpp
   src/costar/target/stm32/watchdog.cpp

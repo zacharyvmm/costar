@@ -86,7 +86,7 @@ sram_kb = 256
 type = "stm32-exti-v2"
 base = 0x58000800
 size = 0x400
-irqs = [6, 7, 8, 9, 10, 23, 40, 1, 41, 2, 3, 64]
+irqs = [6, 7, 8, 9, 10, 23, 40, 1, 41, 2, 3, 22]
 layout = "wb"
 lines = "0 1 2 3 4 5-9 10-15 16+31+33 17 18 19 20-21"
 edges1 = "0-21 31"
@@ -376,15 +376,12 @@ size = 0x400
 clock = "apb1:24"
 irqs = [42]
 
-[peripheral.usb]
-type = "stm32-not-modelled"
+[peripheral.usb]  # and its packet memory, from 0x40006C00
+type = "stm32-usb-fs"
 base = 0x40006800
-size = 0x400
-
-[peripheral.usbram]
-type = "stm32-not-modelled"
-base = 0x40006C00
-size = 0x400
+size = 0x800
+irqs = [20, 19]
+clock = "apb1:26"
 
 [peripheral.vrefbuf]
 type = "stm32-not-modelled"
@@ -392,9 +389,14 @@ base = 0x40010030
 size = 0x10
 
 [peripheral.comp]
-type = "stm32-not-modelled"
+type = "stm32-comp"
 base = 0x40010200
 size = 0x100
+plus1 = "gpioc.5 gpiob.2 gpioa.1"
+minus1 = "gpioa.9 gpioc.4 gpioa.0 gpioa.4 gpioa.5"
+plus2 = "gpiob.4 gpiob.6 gpioa.3"
+minus2 = "gpiob.3 gpiob.7 gpioa.2 gpioa.4 gpioa.5"
+exti_lines = "20 21"
 
 [peripheral.sai1]
 type = "stm32-not-modelled"
@@ -411,10 +413,12 @@ type = "stm32-not-modelled"
 base = 0x50060000
 size = 0x400
 
-[peripheral.ipcc]
-type = "stm32-not-modelled"
+[peripheral.ipcc]  # nothing answers: the second core isn't there
+type = "stm32-ipcc"
 base = 0x58000C00
 size = 0x400
+irqs = [44, 45]
+clock = "ahb3:20"
 
 [peripheral.hsem]
 type = "stm32-hsem"

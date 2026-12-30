@@ -22,8 +22,10 @@ class Resets final : public Model {
   std::optional<Time> steady_until(uint32_t) const override { return kNever; }
 };
 
-// PSM (datasheet 2.13), the power-on state machine.  Firmware can only turn the
-// cores off here: what else FRCE_OFF names isn't supported.
+// PSM (datasheet 2.13), the power-on state machine: a chain of stages that ends
+// with SIO, PROC0 and PROC1.  One is in reset while FRCE_OFF names it, or while
+// the one before it is in reset and FRCE_ON doesn't name it.  Firmware can only
+// turn those three off here: what else FRCE_OFF names isn't supported.
 class Psm final : public Model {
  public:
   Psm(Chip& chip, const PeripheralSpec& spec);
@@ -37,9 +39,12 @@ class Psm final : public Model {
   void on_write(uint32_t reg, uint32_t value) override;
   uint32_t value(uint32_t reg) const override;
   std::optional<Time> steady_until(uint32_t) const override { return kNever; }
+  // The stages that are in reset now, as FRCE_ON and FRCE_OFF have them.
+  uint32_t in_reset() const;
 
   ClockSource* rosc_ = nullptr;
   ClockSource* xosc_ = nullptr;
+  Model* sio_ = nullptr;
 };
 
 // WATCHDOG (datasheet 4.7), with the tick that it, TIMER and nothing else

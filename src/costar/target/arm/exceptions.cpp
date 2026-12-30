@@ -243,9 +243,10 @@ void CortexM::set_irq(unsigned line, bool level) {
 // ── Raising exceptions ────────────────────────────────────────────────
 
 // CreateException(), with ExceptionDetails().  `secure`: the state a banked
-// exception is for.
-CortexM::Raised CortexM::create(unsigned number, bool secure) const {
+// exception is for; `status`: what the fault just added to its status register.
+CortexM::Raised CortexM::create(unsigned number, bool secure, uint32_t status) const {
   Raised raised;
+  raised.status = status;
   if (!is_banked(number)) secure = targets_secure(number, secure);
   raised.number = raised.original = number;
   raised.secure = raised.original_secure = secure;
@@ -270,8 +271,65 @@ CortexM::Raised CortexM::more_urgent(const Raised& a, const Raised& b) const {
 }
 
 void CortexM::pend(const Raised& raised) {
+  report_fault(raised);
   if (raised.number == kHardFault && raised.original != kHardFault) hard_fault_status_ |= hfsr::kForced;
   set_pending(raised.number, raised.secure, true);
+}
+
+// What a fault was, in words.  Its address registers are as it left them.
+std::string CortexM::describe_fault(const Raised& raised) const {
+  if (raised.terminal) return "an exception's vector can't be read";
+  const uint32_t status = raised.status;
+  const auto has = [&](uint32_t bit) { return (status & bit) != 0; };
+  const auto access = [&](uint32_t address) {
+    return has(mmfsr::kFetch)       ? std::string("no instruction can be fetched there")
+           : has(mmfsr::kStacking)  ? std::format("an exception's frame can't be stacked, sp 0x{:08x}", s.r[13])
+           : has(mmfsr::kUnstacking) ? std::string("an exception's frame can't be unstacked")
+           : has(mmfsr::kLazyFp)    ? std::string("the floating-point registers can't be stacked")
+                                    : std::format("data access to 0x{:08x}", address);
+  };
+  static_assert(mmfsr::kFetch == bfsr::kFetch && mmfsr::kStacking == bfsr::kStacking &&
+                mmfsr::kUnstacking == bfsr::kUnstacking && mmfsr::kLazyFp == bfsr::kLazyFp);
+  switch (raised.original) {
+    case kMemManage: return access(bank_[raised.original_secure].mem_fault_address) + " (MPU or memory map)";
+    case kBusFault: return access(bus_fault_address_);
+    case kUsageFault:
+      return has(ufsr::kUndefined)       ? "undefined instruction"
+             : has(ufsr::kInvalidState)  ? "not in Thumb state: a branch target or vector had bit 0 clear"
+             : has(ufsr::kInvalidPc)     ? "invalid exception return"
+             : has(ufsr::kNoCoprocessor) ? "the coprocessor or FPU is off or missing"
+             : has(ufsr::kStackOverflow) ? "the stack pointer went below its limit"
+             : has(ufsr::kUnaligned)     ? "unaligned access"
+                                         : "division by zero";
+    case kSecureFault:
+      return has(sfsr::kAddressValid) ? std::format("access to Secure memory at 0x{:08x}", secure_fault_address_)
+                                      : std::format("SFSR 0x{:02x}", status);
+    case kSvCall: return "SVC where its priority doesn't allow it";
+    default: return std::format("exception {}", raised.original);
+  }
+}
+
+// Firmware may mean to recover from a fault, or spin in its handler for ever
+// without a word, and entering the handler looks the same: so say it as a fact,
+// once for each place.  Resets don't start that again, or firmware that resets
+// itself after a fault would fill the trace.
+void CortexM::report_fault(const Raised& raised) {
+  if (raised.number < kHardFault || raised.number > kSecureFault) return;
+  if (raised.original == kHardFault && !raised.terminal) return;  // BKPT: meant for a debugger, or the end
+  const uint64_t place = uint64_t{raised.original} << 32 | s.r[15];
+  const auto end = faults_told_.begin() + told_count_;
+  if (told_count_ == faults_told_.size() || std::find(faults_told_.begin(), end, place) != end) return;
+  faults_told_[told_count_++] = place;
+
+  const auto name = [](unsigned number) {
+    constexpr const char* kNames[] = {"HardFault", "MemManage fault", "BusFault", "UsageFault", "SecureFault"};
+    return number == kSvCall ? "SVCall" : number <= kSecureFault ? kNames[number - kHardFault] : "exception";
+  };
+  std::string text = std::format("fault: {} at pc 0x{:08x}, lr 0x{:08x}, in {}: {}", name(raised.original), s.r[15],
+                                 s.r[14], mode_name(), describe_fault(raised));
+  if (raised.number != raised.original) text += "; taken as HardFault";
+  if (told_count_ == faults_told_.size()) text += "; faults at further places are not reported";
+  chip_.trace("fault", s.r[15], std::move(text));
 }
 
 bool CortexM::raise(const Raised& raised) {
@@ -288,12 +346,12 @@ bool CortexM::raise(const Raised& raised) {
 
 bool CortexM::raise_usage_fault(uint32_t status) {
   bank_[secure_].usage_fault_status |= status;
-  return raise(create(kUsageFault, secure_));
+  return raise(create(kUsageFault, secure_, status));
 }
 
 CortexM::Raised CortexM::secure_fault(uint32_t status) {
   secure_fault_status_ |= status;
-  return create(kSecureFault, true);
+  return create(kSecureFault, true, status);
 }
 
 Flow CortexM::undefined() {
@@ -421,7 +479,7 @@ CortexM::Raised CortexM::set_entry_sp(bool secure, bool process, uint32_t value)
   }
   write_sp(secure, process, limit.value);
   bank_[secure_].usage_fault_status |= ufsr::kStackOverflow;
-  return create(kUsageFault, secure_);
+  return create(kUsageFault, secure_, ufsr::kStackOverflow);
 }
 
 // Stack(): a word of an exception's frame.
@@ -453,7 +511,7 @@ uint8_t* CortexM::direct_frame(const StackName& stack, uint32_t frame, bool writ
 // Vector[]
 CortexM::Raised CortexM::read_vector(unsigned number, bool secure, uint32_t& vector) {
   const uint32_t address = bank_[secure].vtor + 4 * number;
-  if (const uint8_t* const memory = isa_.security ? nullptr : bus_.direct_read(address, 4)) {
+  if (const uint8_t* const memory = isa_.security || in_disabled_tcm(address) ? nullptr : bus_.direct_read(address, 4)) {
     std::memcpy(&vector, memory, 4);
     return {};
   }
@@ -507,7 +565,7 @@ CortexM::Raised CortexM::push_frame(uint32_t return_address) {
       fp_raised = secure_fault(sfsr::kLazyState);
     } else if (!fp_allowed) {
       bank_[1].usage_fault_status |= ufsr::kNoCoprocessor;
-      fp_raised = create(kUsageFault, true);
+      fp_raised = create(kUsageFault, true, ufsr::kNoCoprocessor);
     } else if ((shared_fpccr & kLazy) == 0) {
       if (!raised) raised = check_fp_enabled(privileged(), secure_);
       for (uint32_t n = 0; n < 16; ++n) push(0x20 + 4 * n, s.s[n]);
@@ -717,7 +775,7 @@ CortexM::Raised CortexM::end_exception(uint32_t& exc_return) {
   if (secure_status != 0) return secure_fault(secure_status);
   if (fault == 0) return {};
   bank_[secure_].usage_fault_status |= fault;
-  return create(kUsageFault, secure_);
+  return create(kUsageFault, secure_, fault);
 }
 
 // ExceptionReturn(), and what InstructionAdvance() does with its faults.
@@ -796,7 +854,7 @@ CortexM::Raised CortexM::pop_frame(uint32_t exc_return) {
   if (to_thread != ((new_psr & 0x1FF) == 0)) {
     s.r[15] = words[6] & ~1u;
     bank_[secure_].usage_fault_status |= ufsr::kInvalidPc;
-    return create(kUsageFault, secure_);
+    return create(kUsageFault, secure_, ufsr::kInvalidPc);
   }
 
   const bool has_fp = isa_.fp != Isa::None && (exc_return & kReturnNoFp) == 0;
@@ -929,7 +987,7 @@ Flow CortexM::function_return() {
   const bool consistent = (ipsr_ == 0 && number == 0) || (ipsr_ == 1 && number != 0);
   if (!raised && !consistent) {
     bank_[1].usage_fault_status |= ufsr::kInvalidPc;
-    raised = create(kUsageFault, true);
+    raised = create(kUsageFault, true, ufsr::kInvalidPc);
   }
   if (raised) {
     raise(raised);
@@ -982,7 +1040,7 @@ CortexM::Raised CortexM::check_fp_enabled(bool is_privileged, bool secure) {
   bool fault_secure;
   if (coprocessor_enabled(10, is_privileged, secure, fault_secure)) return {};
   bank_[fault_secure].usage_fault_status |= ufsr::kNoCoprocessor;
-  return create(kUsageFault, fault_secure);
+  return create(kUsageFault, fault_secure, ufsr::kNoCoprocessor);
 }
 
 // ExecuteFPCheck(), before the first floating-point instruction of a context.
@@ -1070,6 +1128,8 @@ bool CortexM::save_lazy_fp() {
       return false;
     }
     if (!ready) hard_fault_status_ |= hfsr::kForced;
+    raised.number = number;
+    report_fault(raised);
     set_pending(number, target, true);
     if (now) return false;
   }
@@ -1089,7 +1149,7 @@ Flow CortexM::lazy_store_fp(uint32_t address) {
   if (!raised && lazy_fp_active()) raised = secure_fault(sfsr::kLazyState);
   if (!raised && (address & 7) != 0) {
     bank_[1].usage_fault_status |= ufsr::kUnaligned;
-    raised = create(kUsageFault, true);
+    raised = create(kUsageFault, true, ufsr::kUnaligned);
   }
   if (!raised && (bank_[1].fpccr & kLazy) == 0) {
     if (!claim(address, kFpFrame, true)) return hold(), Flow::Fault;
@@ -1126,7 +1186,7 @@ Flow CortexM::lazy_load_fp(uint32_t address) {
   } else {
     if (!raised && (address & 7) != 0) {
       bank_[1].usage_fault_status |= ufsr::kUnaligned;
-      raised = create(kUsageFault, true);
+      raised = create(kUsageFault, true, ufsr::kUnaligned);
     }
     if (!raised && !claim(address, kFpFrame, false)) return hold(), Flow::Fault;
     const bool all_registers = (bank_[1].fpccr & kTreatAsSecure) != 0;

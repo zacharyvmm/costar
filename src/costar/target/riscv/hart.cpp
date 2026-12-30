@@ -34,6 +34,28 @@ Insn plain_branch(const Insn& slot) {
   return branch;
 }
 
+// "exception 2 (illegal instruction 0x30305073, CSR 0x303)"
+std::string describe(uint32_t cause, uint32_t value) {
+  switch (static_cast<Cause>(cause)) {
+    case Cause::FetchMisaligned: return std::format("exception {} (jump to misaligned 0x{:08x})", cause, value);
+    case Cause::FetchFault: return std::format("exception {} (no code at 0x{:08x})", cause, value);
+    case Cause::IllegalInstruction: {
+      constexpr uint32_t kSystem = 0x73;
+      const bool csr = (value & 0x7F) == kSystem && (value >> 12 & 3) != 0;
+      return std::format("exception {} (illegal instruction 0x{:08x}{})", cause, value,
+                         csr ? std::format(", CSR 0x{:03x}", value >> 20) : "");
+    }
+    case Cause::Breakpoint: return std::format("exception {} (EBREAK)", cause);
+    case Cause::LoadMisaligned: return std::format("exception {} (misaligned load from 0x{:08x})", cause, value);
+    case Cause::LoadFault: return std::format("exception {} (load from 0x{:08x})", cause, value);
+    case Cause::StoreMisaligned: return std::format("exception {} (misaligned store to 0x{:08x})", cause, value);
+    case Cause::StoreFault: return std::format("exception {} (store to 0x{:08x})", cause, value);
+    case Cause::EcallFromUser:
+    case Cause::EcallFromMachine: return std::format("exception {} (ECALL)", cause);
+  }
+  return std::format("exception {}", cause);
+}
+
 }  // namespace
 
 // ── Construction and reset ────────────────────────────────────────────
@@ -55,6 +77,7 @@ Hart::Hart(Chip& chip, Bus& bus, const CoreSpec& spec, std::string_view default_
   ParamReader params(spec.params, "core " + spec.type);
   for (const char* read_above : {"isa", "user_mode", "pmp_regions", "pmp_granule"}) params.known(read_above);
   misaligned_allowed_ = params.get<bool>("misaligned", false);
+  legacy_delegation_ = params.get<bool>("legacy_delegation", false);
   time_csr_ = params.get<bool>("time_csr", true);
   semihosting_enabled_ = params.get<bool>("semihosting", true);
   mvendorid_ = params.number("mvendorid", 0);
@@ -62,6 +85,9 @@ Hart::Hart(Chip& chip, Bus& bus, const CoreSpec& spec, std::string_view default_
   mimpid_ = params.number("mimpid", 0);
   mhartid_ = params.number("mhartid", 0);
   const uint32_t own_interrupts = params.number("xh3irq", 0), priority_bits = params.number("xh3irq_priority_bits", 4);
+  if (own_interrupts != 0 && isa_.xvexriscv) {
+    throw std::invalid_argument("core " + spec.type + ": xh3irq and xvexriscv belong to different cores");
+  }
   if (own_interrupts != 0) hazard3_irqs_.emplace(own_interrupts, priority_bits);
   params.finish();
 
@@ -97,8 +123,11 @@ void Hart::reset(uint32_t entry) {
   mie_ = mtvec_ = mscratch_ = mepc_ = mcause_ = mtval_ = mcounteren_ = menvcfg_ = 0;
   clic_state_ = {};
   if (hazard3_irqs_) hazard3_irqs_->reset();
+  vex_interrupts_.mask = 0;
+  andes_ = {};
   mcycle_ = minstret_ = {};
   interrupted_ = {};
+  repeated_ = {};
   pmp_.reset();
   semihosting_.reset();
   set_privilege(Privilege::Machine);
@@ -533,7 +562,7 @@ bool Hart::claim(uint32_t address, unsigned width, int more, bool write) {
 }
 
 Next Hart::load_slowly(uint32_t address, unsigned width, uint32_t& value, int more) {
-  if (address % width != 0 && !misaligned_allowed_) return raise(Cause::LoadMisaligned, address);
+  if (address % width != 0 && !misaligned_allowed()) return raise(Cause::LoadMisaligned, address);
   const uint32_t aligned_page = address & (Tlb::kPageMask | (width - 1));
   const bool at_device = data_tlb_->at(address).device_read == aligned_page;
   if (!at_device) {
@@ -560,7 +589,7 @@ Next Hart::load_for_atomic(uint32_t address, uint32_t& value) {
 }
 
 Next Hart::store_slowly(uint32_t address, unsigned width, uint32_t value, int more) {
-  if (address % width != 0 && !misaligned_allowed_) return raise(Cause::StoreMisaligned, address);
+  if (address % width != 0 && !misaligned_allowed()) return raise(Cause::StoreMisaligned, address);
   const uint32_t aligned_page = address & (Tlb::kPageMask | (width - 1));
   const bool at_device = data_tlb_->at(address).device_write == aligned_page;
   if (!at_device) {
@@ -731,6 +760,9 @@ Next Hart::raise(Cause cause, uint32_t value) {
   return Next::Trap;
 }
 
+// So many exceptions in a row at one instruction may be a loop.
+constexpr uint32_t kTrapLoop = 256;
+
 void Hart::take_exception(uint32_t pc) {
   if (bus_.held() != Bus::Held::No) {  // none: the instruction has to wait for another core
     --cycles_;
@@ -741,15 +773,83 @@ void Hart::take_exception(uint32_t pc) {
   ++not_retired_;
   state_.pc = pc;
   const auto cause = static_cast<uint32_t>(exception_.cause);
+  note_exception(pc);
   const bool in_handler_entry = pc == (mtvec_ & ~3u) && privilege_ == Privilege::Machine;
   if (in_handler_entry && mepc_ == pc && mcause_ == cause) {
     // The same trap from the same state, for ever.
-    chip_.unsupported(std::format("trap loop: the first instruction of the trap handler at 0x{:08x} raises exception {}",
-                                  pc, cause));
+    chip_.unsupported(trap_loop(pc));
+  } else if (repeated_.count >= kTrapLoop && repeated_.count % kTrapLoop == 0 &&
+             (repeated_.falls >= kTrapLoop - 1 || handler_always_reaches(pc))) {
+    chip_.unsupported(trap_loop(pc));
   }
   enter_trap(cause, exception_.value, pc);
   if (hazard3_irqs_) hazard3_irqs_->enter(false);
   if (exceptions_ != nullptr) report_entry();
+}
+
+// Counts exceptions that may be the trap handler's own.  A handler that retries
+// or skips an instruction ends with MRET, which starts again.
+void Hart::note_exception(uint32_t pc) {
+  const auto cause = static_cast<uint32_t>(exception_.cause);
+  const uint32_t stack = state_.x[2];
+  Repeated& r = repeated_;
+  if (r.count == 0 || r.pc != pc || r.cause != cause) {
+    const bool nested = r.count != 0;
+    r = {.pc = pc, .cause = cause, .stack = stack, .count = 1,
+         .first_pc = r.pc, .first_cause = r.cause, .first_value = r.value, .nested = nested, .value = exception_.value};
+    return;
+  }
+  const uint32_t step = r.stack - stack;
+  const bool fell = static_cast<int32_t>(step) > 0;
+  r.falls = !fell ? 0 : step == r.step ? r.falls + 1 : 1;
+  r.step = step;
+  r.stack = stack;
+  r.value = exception_.value;
+  ++r.count;
+}
+
+// Whether nothing between the handler's first instruction and `pc` decides where
+// to go.  Without that, repeated exceptions may belong to a program whose handler
+// leaves with a jump, like longjmp(), and which goes on to do the same again.
+bool Hart::handler_always_reaches(uint32_t pc) const {
+  constexpr unsigned kFarthest = 256;  // instructions
+  uint32_t at = mtvec_ & ~3u;
+  for (unsigned i = 0; i < kFarthest; ++i) {
+    if (at == pc) return true;
+    const std::optional<uint32_t> low = bus_.peek(at, 2), high = bus_.peek(at + 2, 2);
+    if (!low) return false;
+    const Insn insn = decode(*low | high.value_or(0) << 16, isa_);
+    switch (insn.op) {
+      case Op::Jal: at += static_cast<uint32_t>(insn.imm); break;
+      case Op::Jalr:
+      case Op::Beq:
+      case Op::Bne:
+      case Op::Blt:
+      case Op::Bge:
+      case Op::Bltu:
+      case Op::Bgeu:
+      case Op::Mret:
+      case Op::Ecall:
+      case Op::Ebreak:
+      case Op::Illegal:
+      case Op::CmPopret:
+      case Op::CmPopretz: return false;
+      default: at += insn.length;
+    }
+  }
+  return false;
+}
+
+std::string Hart::trap_loop(uint32_t pc) const {
+  const uint32_t handler = mtvec_ & ~3u;
+  std::string text = pc == handler ? std::format("trap loop: the first instruction of the trap handler at 0x{:08x}", handler)
+                                   : std::format("trap loop: the trap handler at 0x{:08x}, at 0x{:08x},", handler, pc);
+  text += " raises " + describe(repeated_.cause, exception_.value) + " again and again";
+  if (repeated_.nested) {
+    text += std::format("; before that, 0x{:08x} raised {}", repeated_.first_pc,
+                        describe(repeated_.first_cause, repeated_.first_value));
+  }
+  return text;
 }
 
 // Without what a CLIC adds to the cause.
@@ -758,6 +858,7 @@ void Hart::report_entry() { exceptions_->entered(mcause_ & (ExceptionObserver::k
 void Hart::take_interrupt() {
   constexpr uint32_t kInterrupt = 1u << 31;
   passed_breakpoint_.reset();
+  repeated_ = {};
   if (clic_mode()) {
     const Clic::Choice chosen = clic_->choice();
     enter_trap(kInterrupt | chosen.interrupt, 0, state_.pc);
@@ -832,6 +933,7 @@ Next Hart::return_from_trap() {
   if (!to_machine) status &= ~mstatus::kMprv;
   state_.pc = mepc_ & (isa_.zca ? ~1u : ~3u);
   interrupted_ = {};
+  repeated_ = {};
   set_privilege(to_machine ? Privilege::Machine : Privilege::User);
   if (clic_mode()) {
     clic_state_.level = clic_state_.previous_level;
@@ -892,6 +994,10 @@ void Hart::set_irq(unsigned line, bool level) {
     hazard3_irqs_->set_line(line, level);
     return interrupts_changed();
   }
+  if (line < 32 && vex_interrupts_used()) {
+    vex_interrupts_.lines = (vex_interrupts_.lines & ~(1u << line)) | uint32_t{level} << line;
+    return interrupts_changed();
+  }
   const unsigned bit = line < kHartLines ? kFirstLocalInterrupt + line : line - kHartLines;
   if (bit >= 32) return chip_.unsupported(std::format("interrupt line {}: this hart has no interrupt controller for it", line));
   const bool newly = level && (lines_ >> bit & 1) == 0;
@@ -902,15 +1008,19 @@ void Hart::set_irq(unsigned line, bool level) {
 }
 
 void Hart::interrupts_changed() {
-  if (hazard3_irqs_) {
-    constexpr uint32_t kExternalPending = 1u << kExternalInterrupt;
-    const uint32_t external = hazard3_irqs_->pending() ? kExternalPending : 0;
-    const bool newly = (external & ~lines_) != 0;
-    lines_ = (lines_ & ~kExternalPending) | external;
-    if (newly && exceptions_ != nullptr) exceptions_->pended(ExceptionObserver::kRiscvInterrupt | kExternalInterrupt);
-  }
+  if (hazard3_irqs_) set_external_pending(hazard3_irqs_->pending());
+  if (vex_interrupts_used()) set_external_pending(vex_interrupts_.pending() != 0);
   if (interrupt_wanted()) asleep_ = false;
   if (interrupt_ready()) leave_ = true;
+}
+
+// mip.MEIP, from a controller inside the core.
+void Hart::set_external_pending(bool pending) {
+  constexpr uint32_t kExternalPending = 1u << kExternalInterrupt;
+  const uint32_t external = pending ? kExternalPending : 0;
+  const bool newly = (external & ~lines_) != 0;
+  lines_ = (lines_ & ~kExternalPending) | external;
+  if (newly && exceptions_ != nullptr) exceptions_->pended(ExceptionObserver::kRiscvInterrupt | kExternalInterrupt);
 }
 
 // ── Debugging ─────────────────────────────────────────────────────────
@@ -967,10 +1077,14 @@ void Hart::state(StateIo& io) {
   io(state_.x, state_.pc, state_.mstatus, state_.reservation, state_.f, state_.fflags, state_.frm);
   io(privilege_, asleep_, cycles_, not_retired_, lines_, interrupted_.link, interrupted_.stack, interrupted_.now);
   io(mie_, mtvec_, mscratch_, mepc_, mcause_, mtval_, mcounteren_, menvcfg_);
+  io(repeated_.pc, repeated_.cause, repeated_.stack, repeated_.count, repeated_.step, repeated_.falls, repeated_.first_pc,
+     repeated_.first_cause, repeated_.first_value, repeated_.nested, repeated_.value);
   io(mcycle_.value, mcycle_.stopped, minstret_.value, minstret_.stopped);
   io(clic_state_.mtvt, clic_state_.miselect, clic_state_.level, clic_state_.previous_level, clic_state_.threshold,
      clic_state_.table_fault);
   if (hazard3_irqs_) hazard3_irqs_->state(io);
+  if (isa_.xvexriscv) io(vex_interrupts_.lines, vex_interrupts_.mask);
+  if (isa_.xandes) io(andes_.cache, andes_.miscellaneous);
   pmp_.state(io);
   semihosting_.state(io);
   if (!io.restoring()) return;

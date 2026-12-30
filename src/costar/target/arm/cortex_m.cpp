@@ -217,6 +217,7 @@ void CortexM::reset(uint32_t) {
   aircr_ = nsacr_ = actlr_ = demcr_ = cache_select_ = 0;
   peripheral_port_control_ = 0x9;  // enabled, 512 MB
   cache_control_ = 0;
+  itcm_control_ = 1;
   bus_slave_control_ = 0x800;
   if (cache_check_) cache_check_->reset();
   sau_control_ = sau_region_ = 0;
@@ -243,7 +244,20 @@ void CortexM::reset(uint32_t) {
     lockup(std::format("the reset vector at 0x{:08x} can't be read", bank_[secure_].vtor));
   } else if (stack == UINT32_MAX && start == UINT32_MAX) {  // it would fault, and find no handler either
     lockup(std::format("the vector table at 0x{:08x} is blank: is there an image (a bootloader's?) missing", bank_[secure_].vtor));
+  } else {
+    check_initial_stack();
   }
+}
+
+// The word below the initial stack pointer is the first to be used.  0 says
+// that the image leaves the stack to its code, or that there is no image.
+void CortexM::check_initial_stack() {
+  const uint32_t stack = s.r[13];
+  if (stack == 0 || stack == stack_told_ || bus_.stores_reach(stack - 4)) return;
+  if (!bus_.is_memory(stack - 4, 4) && bus_.peek(stack - 4, 4)) return;  // a peripheral's memory, perhaps
+  stack_told_ = stack;
+  report(stack, std::format("the initial stack pointer, 0x{:08x}, isn't in or at the end of RAM (vector table at 0x{:08x}): "
+                            "is this image for a chip with other memory?", stack, bank_[secure_].vtor));
 }
 
 // ── Running ───────────────────────────────────────────────────────────
@@ -320,11 +334,13 @@ void CortexM::skip(uint64_t count) {
   if (cycles() >= tick_due_) run_ticks();
 }
 
+std::string CortexM::mode_name() const {
+  return ipsr_ == 0 ? "Thread mode" : std::format("the handler of exception {}", ipsr_);
+}
+
 void CortexM::lockup(const std::string& why) {
   flush_console();
-  const std::string where =
-      ipsr_ == 0 ? "Thread mode" : std::format("the handler of exception {}", ipsr_);
-  std::string text = std::format("lockup: {} (pc 0x{:08x}, in {}, HFSR 0x{:08x}, CFSR 0x{:08x})", why, s.r[15], where,
+  std::string text = std::format("lockup: {} (pc 0x{:08x}, in {}, HFSR 0x{:08x}, CFSR 0x{:08x})", why, s.r[15], mode_name(),
                                  hard_fault_status_, read_system(0xD28, secure_));
   chip_.trace("lockup", s.r[15], std::move(text));
   chip_.stop(1);
@@ -733,7 +749,7 @@ bool CortexM::observe(InstructionObserver* observer) {
 uint32_t CortexM::next_instruction() const {
   if (!raised_ || raised_.lockup) return s.r[15];
   const uint32_t vector = bank_[raised_.secure].vtor + 4 * raised_.number;
-  return bus_.peek(vector, 4).value_or(0) & ~1u;
+  return in_disabled_tcm(vector) ? 0 : bus_.peek(vector, 4).value_or(0) & ~1u;
 }
 
 // ── Snapshots ─────────────────────────────────────────────────────────
@@ -747,9 +763,10 @@ void CortexM::state(StateIo& io) {
   io(irq_pending_, irq_enabled_, irq_active_, irq_level_, irq_non_secure_, irq_priority_);
   io(cycle_counter_enabled_, cycle_counter_, itm_control_, itm_enabled_, itm_privileged_, console_);
   if (config_.has_caches) {
-    io(peripheral_port_control_, cache_control_, bus_slave_control_, trace_unlocked_, said_trace_locked_);
+    io(peripheral_port_control_, cache_control_, bus_slave_control_, itcm_control_, trace_unlocked_, said_trace_locked_);
   }
   if (cache_check_) cache_check_->state(io);
+  io(faults_told_, told_count_, stack_told_);
   if (!io.restoring()) return;
   left_ = 0;
   at_breakpoint_ = false;

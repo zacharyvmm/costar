@@ -24,6 +24,7 @@ constexpr uint64_t kHsiHz = 8'000'000;
 
 // CR
 constexpr uint32_t kHsiOn = bit(0), kHseOn = bit(16), kPllOn = bit(24);
+constexpr uint32_t kHsiTrim = 0x1Fu << 3, kHseBypass = bit(18), kCssOn = bit(19);
 constexpr uint32_t kReadyFlags = bit(1) | bit(17) | bit(25);
 // CSR
 constexpr uint32_t kLsiOn = bit(0), kLsiReady = bit(1), kRemoveFlags = bit(24), kPinReset = bit(26), kPowerOnReset = bit(27),
@@ -183,7 +184,8 @@ class RccF1 final : public RccBase {
     const uint32_t needed = source == 0 ? kHsiOn : source == 1 ? kHseOn : source == 2 ? kPllOn | (pll_from() == Hse ? kHseOn : pll_from() == Hsi ? kHsiOn : 0) : 0;
     if ((needed & ~value) != 0) warn_once(CR | 2, "switches off the clock the system runs on: ignored");
     value |= needed;
-    reg_(CR) = (value & ~kReadyFlags & ~0xFF00u) | (reg_(CR) & 0xFF00);
+    constexpr uint32_t kWritable = kHsiOn | kHsiTrim | kHseOn | kHseBypass | kCssOn | kPllOn;
+    reg_(CR) = (value & kWritable) | (reg_(CR) & 0xFF00);  // keep HSICAL, leave reserved bits clear
     switch_on(Hsi, (value & kHsiOn) != 0);
     switch_hse((value & kHseOn) != 0);
     if ((value & kPllOn) != 0 && !is_on(Pll) && !ready(pll_from())) warn_once(CR | 1, "the PLL is switched on before its source is ready");

@@ -375,6 +375,7 @@ class CortexM final : public Core {
     bool lockup = false;
     bool terminal = false;       // reading the vector failed: the exception can't be entered
     bool while_entering = false; // in enter(), after the frame was stacked
+    uint32_t status = 0;         // the bits it set in the original fault's status register
     explicit operator bool() const { return number != kNone; }
   };
   Attributes attribute(uint32_t address, bool fetch, bool from_secure) const;
@@ -385,6 +386,12 @@ class CortexM final : public Core {
   Raised check_fetch(uint32_t address, uint32_t& first, uint32_t& last);
   bool data_access(bool write, uint32_t address, unsigned size, unsigned flags, uint32_t& value);
   bool bus_access(bool write, uint32_t address, unsigned size, uint32_t& value);
+  // Whether firmware has turned off the instruction TCM there.  The core's accesses go to its AXI port
+  // instead, where no chip has anything at these addresses.  The Bus still has the memory with its
+  // contents, for debuggers, DMA and when it is turned on again.
+  bool in_disabled_tcm(uint32_t address) const {
+    return (itcm_control_ & 1) == 0 && address < config_.itcm_kb << 10;
+  }
   // The second half of access(): it is allowed.
   Raised reach(Access kind, bool write, uint32_t address, unsigned size, bool is_privileged, bool secure,
                uint32_t& value);
@@ -415,9 +422,12 @@ class CortexM final : public Core {
   void priority_changed();  // the execution priority
   bool wakes() const;
 
-  Raised create(unsigned number, bool secure) const;
+  Raised create(unsigned number, bool secure, uint32_t status = 0) const;
   Raised more_urgent(const Raised& a, const Raised& b) const;
   void pend(const Raised& raised);
+  void report_fault(const Raised& raised);
+  std::string describe_fault(const Raised& raised) const;
+  std::string mode_name() const;  // for messages
   bool raise(const Raised& raised);  // for the current instruction; always false
   bool hold();                       // the same
   bool claim(uint32_t address, uint32_t size, bool write);
@@ -452,6 +462,7 @@ class CortexM final : public Core {
   Limit stack_limit(bool secure, bool process) const;
   Raised set_entry_sp(bool secure, bool process, uint32_t value);
   void lockup(const std::string& why);
+  void check_initial_stack();
 
   bool coprocessor_enabled(unsigned number, bool is_privileged, bool secure, bool& fault_secure) const;
   Raised check_fp_enabled(bool is_privileged, bool secure);
@@ -533,6 +544,7 @@ class CortexM final : public Core {
   uint32_t aircr_ = 0;  // PRIS, BFHFNMINS, SYSRESETREQS
   uint32_t nsacr_ = 0, actlr_ = 0, demcr_ = 0, cache_select_ = 0;
   uint32_t peripheral_port_control_ = 0, cache_control_ = 0, bus_slave_control_ = 0;  // Cortex-M7
+  uint32_t itcm_control_ = 1;  // ITCMCR without the size: EN, RMW, RETEN
   uint32_t sau_control_ = 0, sau_region_ = 0;
   std::array<uint32_t, 8> sau_base_{}, sau_limit_{};
 
@@ -556,6 +568,11 @@ class CortexM final : public Core {
   std::string console_;
 
   std::optional<CacheCheck> cache_check_;
+
+  // What was said since power-up: exception << 32 | pc, and an initial stack pointer (0: none).
+  std::array<uint64_t, 8> faults_told_{};
+  uint32_t told_count_ = 0;
+  uint32_t stack_told_ = 0;
 
   // Debugging, none of it state.  Watchpoints cost nothing elsewhere: memory
   // with one is never accessed directly, and access() looks for them.

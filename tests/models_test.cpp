@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -122,6 +123,24 @@ TEST_CASE("a model answers a frame that a later one hands it") {
   world.run();
   CHECK(world.now() == 100);
   CHECK(board.devices().get<costar::Registers>("count").values[0] == 1);
+}
+
+TEST_CASE("an explicit I2C bus needs no parts to refuse an address") {
+  const std::string model = R"(
+[[model]]
+type = "i2c-bus"
+bus = "board.i2c"
+)";
+  Bus empty(model);
+  for (uint16_t address : std::array<uint16_t, 4>{0, 0x48, 0x7f, COSTAR_I2C_ADDR_10_BITS | 0x155}) {
+    CHECK(empty.transfer(request(address, 7, {read(1)})) == reply(address, 7, COSTAR_I2C_NACK_ADDRESS));
+  }
+  Bus populated(model + kSensor);
+  CHECK(populated.transfer(request(0x48, 1, {write({0x00}, COSTAR_I2C_MSG_STOP)})) == reply(0x48, 1, 0));
+  Bus silent("");
+  silent.world.machine(0).send("i2c", request(0x48, 7, {read(1)}));
+  silent.world.run();
+  CHECK_FALSE(silent.world.machine(0).receive("i2c").has_value());
 }
 
 TEST_CASE("an I2C bus NACKs addresses no model answers") {
@@ -302,7 +321,7 @@ TEST_CASE("scenario models are checked when the scenario loads") {
   const auto rejects = [](const std::string& models, const std::string& message) {
     CHECK_THROWS_WITH(costar::parse_scenario(kBoard + models, "test.toml"), doctest::Contains(message));
   };
-  rejects("[[model]]\ntype = \"i2c-mux\"\nbus = \"board.i2c\"", "model 1: type must be i2c-registers, i2c-eeprom, spi-nor or part");
+  rejects("[[model]]\ntype = \"i2c-mux\"\nbus = \"board.i2c\"", "model 1: type must be i2c-bus, i2c-registers, i2c-eeprom, spi-nor or part");
   rejects("[[model]]\ntype = \"i2c-registers\"\nbus = \"board.sensor\"", "board.sensor is not a channel device");
   rejects("[[model]]\ntype = \"i2c-registers\"\nbus = \"board.i2c\"\nregisters = \"board.sensor\"",
           "model 1 needs its 7-bit I2C address");
