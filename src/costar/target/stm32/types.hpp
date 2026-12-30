@@ -54,6 +54,7 @@ std::unique_ptr<Peripheral> make_dbgmcu(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_device_info(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sdio(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_otg(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_usb_fs(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sdmmc_v2(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_eth(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_eth_v2(Chip& chip, const PeripheralSpec& spec);
