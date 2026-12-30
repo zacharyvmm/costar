@@ -6,17 +6,26 @@
 #include <istream>
 #include <memory>
 #include <stdexcept>
+#include <string>
 
 namespace costar::target {
 
 namespace {
 
+constexpr uint16_t kRelocatable = 1;    // ET_REL
 constexpr uint16_t kExecutable = 2;     // ET_EXEC
 constexpr uint32_t kLoad = 1;           // PT_LOAD
+constexpr uint32_t kContents = 1;       // SHT_PROGBITS
 constexpr uint32_t kSymbolTable = 2;    // SHT_SYMTAB
+constexpr uint32_t kStrings = 3;        // SHT_STRTAB
+constexpr uint32_t kRelocationsA = 4;   // SHT_RELA
+constexpr uint32_t kRelocations = 9;    // SHT_REL
 constexpr uint32_t kFlagExecute = 1;    // PF_X
+constexpr uint32_t kSectionLoaded = 2;  // SHF_ALLOC
 constexpr uint32_t kSectionCode = 4;    // SHF_EXECINSTR
 constexpr size_t kHeaderSize = 52;
+constexpr size_t kSegmentHeaderSize = 32;
+constexpr size_t kSectionHeaderSize = 40;
 constexpr size_t kSymbolSize = 16;
 
 // Bounds-checked little-endian reads from the file.
@@ -81,10 +90,87 @@ bool has_target_header(std::span<const uint8_t> b) {
   if (b.size() < kHeaderSize || std::memcmp(b.data(), kMagic, sizeof kMagic) != 0) return false;
   const int type = b[16] | b[17] << 8;
   const int machine = b[18] | b[19] << 8;
-  return type == kExecutable && (machine == ElfImage::kArm || machine == ElfImage::kRiscv);
+  // An object file has no program headers.  A flattened image does, and
+  // check_flattened() looks at the rest of it.
+  const int segments = b[44] | b[45] << 8;
+  return (type == kExecutable && (machine == ElfImage::kArm || machine == ElfImage::kRiscv)) ||
+         (type == kRelocatable && machine == ElfImage::kArm && segments != 0);
+}
+
+// Flattened Arm firmware such as Hubris can have the type of an object file
+// even though its bytes are at their final addresses. Require fixed load
+// addresses, no relocations or symbols, and agreement between the section
+// and program headers.
+void check_flattened(const Reader& file) {
+  const auto fail = [&](const std::string& why) {
+    file.fail("is a relocatable ELF, not an executable, and " + why);
+  };
+  const uint32_t segment_table = file.word(28), section_table = file.word(32), entry = file.word(24);
+  const uint16_t segment_count = file.half(44), section_count = file.half(48);
+  if (file.range(6, 1)[0] != 1 || file.word(20) != 1 || file.half(40) != kHeaderSize ||
+      segment_table < kHeaderSize || file.half(42) != kSegmentHeaderSize) fail("its header is malformed");
+  // Without sections, there is no telling whether it has relocations.
+  if (section_table == 0 || section_count == 0) fail("has no sections to say that it is linked");
+  if (section_table < kHeaderSize || file.half(46) != kSectionHeaderSize) fail("its header is malformed");
+  file.range(segment_table, uint64_t{segment_count} * kSegmentHeaderSize);
+  file.range(section_table, uint64_t{section_count} * kSectionHeaderSize);
+  if (file.word(uint64_t{section_table} + 4) != 0) fail("section zero must be null");
+
+  struct Loaded {
+    uint32_t address, offset, size;
+  };
+  std::vector<Loaded> segments;
+  for (uint16_t i = 0; i < segment_count; ++i) {
+    const uint64_t header = uint64_t{segment_table} + uint64_t{i} * kSegmentHeaderSize;
+    const Loaded segment{.address = file.word(header + 12), .offset = file.word(header + 4), .size = file.word(header + 16)};
+    if (file.word(header) != kLoad) fail("has a segment that is not to be loaded");
+    if (file.word(header + 8) != segment.address) fail("has a segment that runs elsewhere than where it is loaded");
+    if (file.word(header + 20) != segment.size) fail("has a segment that is not all in the file");
+    if (segment.size == 0) continue;
+    file.range(segment.offset, segment.size);
+    if (segment.size - 1 > UINT32_MAX - segment.address) fail("has a segment that goes beyond the last address");
+    segments.push_back(segment);
+  }
+  std::ranges::sort(segments, {}, &Loaded::address);
+  for (size_t i = 1; i < segments.size(); ++i) {
+    if (segments[i].address - segments[i - 1].address < segments[i - 1].size) fail("has segments that overlap");
+  }
+  // The segment that has all of `size` bytes at `address`, else nullptr.
+  const auto segment_with = [&](uint32_t address, uint32_t size) -> const Loaded* {
+    const auto after = std::ranges::upper_bound(segments, address, {}, &Loaded::address);
+    if (after == segments.begin()) return nullptr;
+    const Loaded& segment = *(after - 1);
+    const uint32_t offset = address - segment.address;
+    return offset < segment.size && size <= segment.size - offset ? &segment : nullptr;
+  };
+
+  bool any_loaded = false;
+  for (uint16_t i = 1; i < section_count; ++i) {  // section 0 is always null
+    const uint64_t header = uint64_t{section_table} + uint64_t{i} * kSectionHeaderSize;
+    const uint32_t type = file.word(header + 4), address = file.word(header + 12);
+    const uint32_t offset = file.word(header + 16), size = file.word(header + 20);
+    if (type == 0) continue;
+    if (type == kRelocations || type == kRelocationsA) fail("has relocations: it has yet to be linked");
+    if (type == kSymbolTable) fail("has symbols with section-relative values");
+    if (type != kContents && type != kStrings) {
+      fail("has a section of type " + std::to_string(type) + " unsupported in flattened images");
+    }
+    file.range(offset, size);
+    if ((file.word(header + 8) & kSectionLoaded) == 0 || size == 0) continue;
+    if (type != kContents) fail("has a loadable string table");
+    const Loaded* segment = segment_with(address, size);
+    if (segment == nullptr || offset < segment->offset || offset - segment->offset != address - segment->address) {
+      fail("has a section that no segment loads at its address: it has yet to be linked");
+    }
+    any_loaded = true;
+  }
+  if (!any_loaded) fail("has no section that is loaded");
+  if ((entry & 1) == 0 || segment_with(entry & ~1u, 2) == nullptr) fail("its entry point is not Thumb code that it loads");
 }
 
 void read_segments(const Reader& file, ElfImage& image) {
+  // Flattening loses which segments have code: as in a HEX file, any may.
+  const bool flattened = file.half(16) == kRelocatable;
   const uint32_t table = file.word(28);
   const uint16_t size = file.half(42), count = file.half(44);
   for (uint16_t i = 0; i < count; ++i) {
@@ -94,7 +180,7 @@ void read_segments(const Reader& file, ElfImage& image) {
     const auto data = file.range(file.word(header + 4), bytes);
     image.segments.push_back({.address = file.word(header + 12),
                               .bytes = {data.begin(), data.end()},
-                              .executable = (file.word(header + 24) & kFlagExecute) != 0});
+                              .executable = flattened || (file.word(header + 24) & kFlagExecute) != 0});
   }
 }
 
@@ -139,6 +225,7 @@ ElfImage parse(const Reader& file, uint64_t size) {
   if (size < kHeaderSize || !has_target_header(file.range(0, kHeaderSize))) {
     file.fail("is not a 32-bit little-endian Arm or RISC-V executable");
   }
+  if (file.half(16) == kRelocatable) check_flattened(file);
   ElfImage image;
   image.machine = file.half(18);
   image.entry = file.word(24);

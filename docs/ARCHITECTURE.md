@@ -2448,7 +2448,11 @@ firmware uses and a model doesn't have stops it with a message.
 What is in a machine's memories when the power comes on is one file (`image`) or
 several (`images`). `image_file.*` tells the format from the contents:
 
-- **ELF** for Arm or RISC-V, loaded at its physical addresses.
+- **ELF** for Arm or RISC-V, loaded at its physical addresses. Some flattened
+  Arm images, including Hubris, are marked `ET_REL` even after linking. They
+  can run if the load segments give fixed addresses, the sections agree, the
+  entry address points to Thumb code in the image and there are no symbols or
+  relocations. Ordinary object files still need a linker.
 - **Intel HEX** and **S-records**, with their checksums, record counts and end record.
 - **UF2.** Blocks that aren't for the main flash are left out, but count when the
   file says how many it has. If the file is for

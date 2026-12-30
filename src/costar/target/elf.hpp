@@ -53,7 +53,10 @@ struct ElfImage {
 };
 
 // Whether `file` starts as an ELF for a microcontroller: 32-bit, little-endian,
-// EM_ARM or EM_RISCV, and an executable (not a host shared object).
+// EM_ARM or EM_RISCV, and an executable (not a host shared object).  Also an Arm
+// ET_REL file with program headers, which object files don't have: load_elf()
+// takes it if it is a linked image that was flattened (Hubris's are), and says
+// why if not.
 bool is_target_elf(const std::filesystem::path& file);
 // Throws std::runtime_error naming the file if it isn't one or is malformed.
 ElfImage load_elf(const std::filesystem::path& file);
