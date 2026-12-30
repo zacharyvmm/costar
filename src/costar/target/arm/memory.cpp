@@ -181,15 +181,17 @@ CortexM::Raised CortexM::access(Access kind, bool write, uint32_t address, unsig
     }
     if (!protect(address, write, false, is_privileged, secure, bypass).allowed) {
       Bank& bank = bank_[secure];
+      uint32_t status;
       if (kind == Access::Stack) {
-        bank.mem_fault_status |= write ? mmfsr::kStacking : mmfsr::kUnstacking;
+        status = write ? mmfsr::kStacking : mmfsr::kUnstacking;
       } else if (kind == Access::LazyFp) {
-        bank.mem_fault_status |= mmfsr::kLazyFp;
+        status = mmfsr::kLazyFp;
       } else {
-        bank.mem_fault_status |= mmfsr::kData | mmfsr::kAddressValid;
+        status = mmfsr::kData | mmfsr::kAddressValid;
         bank.mem_fault_address = address;
       }
-      return create(kMemManage, secure);
+      bank.mem_fault_status |= status;
+      return create(kMemManage, secure, status);
     }
   }
   return reach(kind, write, address, size, is_privileged, secure, value);
@@ -212,17 +214,19 @@ CortexM::Raised CortexM::reach(Access kind, bool write, uint32_t address, unsign
   if (bus_.held() != Bus::Held::No) return {.number = kHeld};
   if (!write) value = 0;
   bool negative = negative_priority_requested(secure);
+  uint32_t status = 0;
   if (kind == Access::Normal) {
-    bus_fault_status_ |= bfsr::kData | bfsr::kAddressValid;
+    status = bfsr::kData | bfsr::kAddressValid;
     bus_fault_address_ = address;
   } else if (kind == Access::Stack) {
-    bus_fault_status_ |= write ? bfsr::kStacking : bfsr::kUnstacking;
+    status = write ? bfsr::kStacking : bfsr::kUnstacking;
   } else if (kind == Access::LazyFp) {
-    bus_fault_status_ |= bfsr::kLazyFp;
+    status = bfsr::kLazyFp;
     negative = (bank_[isa_.security].fpccr & 0x10) == 0;
   }
+  bus_fault_status_ |= status;
   const bool ignored = negative && kind != Access::Vector && (bank_[isa_.security].ccr & 0x100) != 0;  // BFHFNMIGN
-  return ignored ? Raised{} : create(kBusFault, secure);
+  return ignored ? Raised{} : create(kBusFault, secure, status);
 }
 
 // The bus, and what the core puts before it: the bit-band aliases, where a

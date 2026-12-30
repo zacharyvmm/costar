@@ -222,6 +222,10 @@ TraceOutputs::TraceOutputs(const Scenario& scenario, TraceFilter filter, TraceFo
 void TraceOutputs::record(const TraceRecord& r) {
   if (capture_) pcap_file_->append(capture_->packet(r));
   if (!filter_.keeps(r)) return;
+  // A console may stay silent when the firmware is stuck in a fault handler.
+  if ((!trace_ || format_ == TraceFormat::Console) && r.label == "fault" && r.text) {
+    say(kStandardError, std::format("costar: {} at {} ns: {}\n", names_.at(r.machine), r.at, *r.text));
+  }
   if (trace_) {
     switch (format_) {
       case TraceFormat::Text: trace_->append_with([&](std::string& out) { lines_.add(r, out); }); break;
