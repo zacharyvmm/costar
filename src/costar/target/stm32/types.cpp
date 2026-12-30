@@ -99,6 +99,7 @@ void add_types(PeripheralTypes& types) {
   add("stm32-crc-v2", make_crc_v2, {"idr_bits"});
   add("stm32-crs", make_crs, {"trim_bits"});
   add("stm32-lptim", make_lptim, {"reset_counter", "options"});
+  add("stm32-ipcc", make_ipcc);
   add("stm32-hsem", make_hsem, {"core_id"});
   add("stm32-sdio", make_sdio, {"card_mb", "card_access_us", "card_program_us"});
   add("stm32-sdmmc-v2", make_sdmmc_v2, {"card_mb", "card_access_us", "card_program_us"});

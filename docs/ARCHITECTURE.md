@@ -3308,7 +3308,7 @@ called: a chip file says which model a part has, and how it is laid out.
 | H7 | `nucleo_h743zi`, `nucleo_h753zi` | M7 | Three PLLs and three domains, two flash banks of 256-bit words, DMA behind DMAMUX, BDMA, MDMA, SPI with transfers of a set length, 16-bit ADCs, FDCAN, SDMMC and Ethernet with their own DMA, QUADSPI, semaphores |
 | L0 | `nucleo_l073rz` | M0+ | MSI, flash that erases to 0, data EEPROM, `CSELR` |
 | L4 | `nucleo_l476rg`, `nucleo_l432kc` | M4F | MSI, two PLLSAI, `CSELR`, stop 0 to 2, standby, shutdown, QUADSPI, bxCAN |
-| WB | `nucleo_wb55rg` | M4F | The L4's clocks and power, DMAMUX, semaphores. The second core, with the radio, isn't there: the first access to IPCC stops the machine |
+| WB | `nucleo_wb55rg` | M4F | The L4's clocks and power, DMAMUX, semaphores. Six IPCC channels each way, with receive and send interrupts for the first core. The second core is absent, so sent messages stay pending |
 
 The STM32H743 and H753 keep the two issue override bits in the AXI
 interconnect's `TARG7_FN_MOD` at `0x51008108`. This lets startup code apply
