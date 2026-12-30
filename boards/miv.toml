@@ -1,5 +1,7 @@
 # Mi-V as configured for the FreeRTOS SoftConsole Renode demo. One hart,
-# CoreUARTapb (polled) and two CoreTimers. No CoreGPIO or flash controller.
+# CoreUARTapb (polled), two CoreTimers and two CoreGPIOs. No flash controller.
+# User switches 0 to 2 are gpio_in pins 0 to 2, low while pressed. The LEDs are
+# on gpio_out.
 name = "miv"
 
 [core]
@@ -46,6 +48,13 @@ base = 0x70001000
 size = 0x1000
 clock_hz = 66_000_000
 
+[peripheral.gpio_in]
+type = "coregpio"
+base = 0x70002000
+size = 0x1000
+irqs = [29]
+pulled_up = 0x7  # the switches
+
 [peripheral.timer0]
 type = "miv-coretimer"
 base = 0x70003000
@@ -59,3 +68,8 @@ base = 0x70004000
 size = 0x1000
 irqs = [31]
 clock_hz = 66_000_000
+
+[peripheral.gpio_out]
+type = "coregpio"
+base = 0x70005000
+size = 0x1000
