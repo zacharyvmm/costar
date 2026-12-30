@@ -376,15 +376,12 @@ size = 0x400
 clock = "apb1:24"
 irqs = [42]
 
-[peripheral.usb]
-type = "stm32-not-modelled"
+[peripheral.usb]  # and its packet memory, from 0x40006C00
+type = "stm32-usb-fs"
 base = 0x40006800
-size = 0x400
-
-[peripheral.usbram]
-type = "stm32-not-modelled"
-base = 0x40006C00
-size = 0x400
+size = 0x800
+irqs = [20, 19]
+clock = "apb1:26"
 
 [peripheral.vrefbuf]
 type = "stm32-not-modelled"

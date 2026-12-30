@@ -54,6 +54,7 @@ add_executable(costar_target_tests ../main.cpp
   stm32_newer_parts_test.cpp
   stm32_storage_net_test.cpp
   stm32_timer_test.cpp
+  stm32_usb_fs_test.cpp
   stm32_v2_test.cpp
   stm32_world_test.cpp
   system_test.cpp

@@ -203,6 +203,7 @@ add_library(costar
   src/costar/target/stm32/tim.cpp
   src/costar/target/stm32/types.cpp
   src/costar/target/stm32/otg.cpp
+  src/costar/target/stm32/usb_fs.cpp
   src/costar/target/stm32/usart.cpp
   src/costar/target/stm32/usart_v2.cpp
   src/costar/target/stm32/watchdog.cpp
