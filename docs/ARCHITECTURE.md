@@ -833,6 +833,9 @@ Nothing in Zephyr or in twister is patched. Upstream suites pass:
   answers; the SPI bus model clocks each frame's bytes through the part on
   its chip select, opening and closing transactions as the frame's flags
   say.
+  - `i2c-bus` takes only `bus`. Use it to model an empty bus with pull-ups.
+    It NACKs every address until you add parts. An unconnected channel
+    still gives no reply, so a controller can time out.
   - `i2c-registers`: a part whose registers are a registers device
     (register *n* at register address *n*). A write sets the register
     address (1 or 2 bytes), then writes registers (1–4 bytes each, MSB
@@ -1087,7 +1090,7 @@ csv = "drive.csv"
 columns = { accel = "board.imu[0]" }
 
 [[model]]                             # a part on a bus that answers the firmware
-type = "i2c-registers"                # i2c-registers | i2c-eeprom | spi-nor | part
+type = "i2c-registers"                # i2c-bus | i2c-registers | i2c-eeprom | spi-nor | part
 bus = "board.i2c"                     # a channel of a passive machine
 address = 0x48                        # 7-bit I2C address
 registers = "board.tmp112"            # i2c-registers: its registers device;

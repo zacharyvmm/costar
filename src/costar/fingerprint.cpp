@@ -162,6 +162,7 @@ class Print {
     const auto& [from, until] = window;
     all(from, until);
   }
+  void put(const I2cBusSpec&) {}  // the variant tag identifies the bus
   void put(const I2cRegistersSpec& part) {
     const auto& [address, registers, address_bytes, register_bytes, little_endian, auto_increment, nacks] = part;
     all(address, registers, address_bytes, register_bytes, little_endian, auto_increment, nacks);

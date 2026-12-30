@@ -900,7 +900,10 @@ class Parser {
       if (!address) fail(what + " needs its 7-bit I2C address");
       return static_cast<uint8_t>(*address);
     };
-    if (type == "i2c-registers") {
+    if (type == "i2c-bus") {
+      allow_keys(t, what, {"type", "bus"});
+      spec.part = I2cBusSpec{};
+    } else if (type == "i2c-registers") {
       allow_keys(t, what, {"type", "bus", "address", "registers", "address_bytes", "register_bytes", "little_endian",
                            "auto_increment", "faults"});
       spec.part = I2cRegistersSpec{
@@ -945,7 +948,7 @@ class Parser {
     } else if (type == "part") {
       spec.part = part(t, bus, what);
     } else {
-      fail(what + ": type must be i2c-registers, i2c-eeprom, spi-nor or part");
+      fail(what + ": type must be i2c-bus, i2c-registers, i2c-eeprom, spi-nor or part");
     }
     // The other models on its bus are of its kind, and answer other
     // addresses or chip selects.
@@ -965,6 +968,7 @@ class Parser {
   // The I2C addresses (or SPI chip selects) a model answers: the first, and
   // how many.
   std::pair<uint32_t, uint32_t> addresses(const ModelSpec& spec) const {
+    if (std::holds_alternative<I2cBusSpec>(spec.part)) return {0, 0};
     if (const auto* part = std::get_if<I2cEepromSpec>(&spec.part)) {
       return {part->address, i2c_eeprom_address_count(*part, device_of(part->memory).size)};
     }
