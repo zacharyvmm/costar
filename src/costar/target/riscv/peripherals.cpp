@@ -53,6 +53,13 @@ void add_types(Catalog& types) {
   }
   types.peripherals["riscv-clint"] = make_clint;
   types.peripherals["riscv-plic"] = make_plic;
+  types.peripherals["andes-nceplic100"] = make_andes_plic;
+  types.peripherals["andes-plic-sw"] = make_andes_plic_sw;
+  types.peripherals["andes-plmt100"] = make_andes_plmt;
+  types.peripherals["andes-atcpit100"] = make_andes_pit;
+  types.peripherals["andes-atcwdt200"] = make_andes_wdt;
+  types.peripherals["andes-atcgpio100"] = make_andes_gpio;
+  types.peripherals["egis-et171-aosmu"] = make_egis_aosmu;
   types.peripherals["riscv-clic"] = make_clic;
   types.peripherals["ns16550"] = make_ns16550;
   types.peripherals["sifive-uart"] = make_sifive_uart;

@@ -2519,6 +2519,8 @@ from bit 16. The PLIC and the CLINT drive bits of `mip` by lines above 1024.
 | Peripheral type | |
 |---|---|
 | `riscv-clint`, `riscv-plic` | As in QEMU's `virt` and SiFive's chips. |
+| `andes-nceplic100`, `andes-plic-sw`, `andes-plmt100` | Andes external interrupts, software interrupts and machine timer. |
+| `andes-atcpit100`, `andes-atcwdt200`, `andes-atcgpio100`, `egis-et171-aosmu` | Interval timer, watchdog, GPIO and the ET171 system controller. |
 | `riscv-clic` | Draft 0.9, machine mode: levels, selective hardware vectoring, `mnxti`, `mscratchcsw`, registers in memory or by `miselect`. |
 | `ns16550`, `sifive-uart` | A costar channel each, with the bit times that their divisors set. |
 | `sifive-prci`, `-gpio`, `-aon`, `-pwm`, `sifive-test` | The FE310's clocks, pins, watchdog, RTC and PWM; QEMU's exit device. |
