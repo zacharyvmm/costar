@@ -31,6 +31,7 @@ add_executable(costar_target_tests ../main.cpp
   riscv_interrupts_test.cpp
   riscv_peripherals_test.cpp
   riscv_replay_test.cpp
+  riscv_vendor_test.cpp
   rp2040_test.cpp
   rp2040_world_test.cpp
   serial_world_test.cpp

@@ -55,6 +55,7 @@ Hart::Hart(Chip& chip, Bus& bus, const CoreSpec& spec, std::string_view default_
   ParamReader params(spec.params, "core " + spec.type);
   for (const char* read_above : {"isa", "user_mode", "pmp_regions", "pmp_granule"}) params.known(read_above);
   misaligned_allowed_ = params.get<bool>("misaligned", false);
+  legacy_delegation_ = params.get<bool>("legacy_delegation", false);
   time_csr_ = params.get<bool>("time_csr", true);
   semihosting_enabled_ = params.get<bool>("semihosting", true);
   mvendorid_ = params.number("mvendorid", 0);
@@ -62,6 +63,9 @@ Hart::Hart(Chip& chip, Bus& bus, const CoreSpec& spec, std::string_view default_
   mimpid_ = params.number("mimpid", 0);
   mhartid_ = params.number("mhartid", 0);
   const uint32_t own_interrupts = params.number("xh3irq", 0), priority_bits = params.number("xh3irq_priority_bits", 4);
+  if (own_interrupts != 0 && isa_.xvexriscv) {
+    throw std::invalid_argument("core " + spec.type + ": xh3irq and xvexriscv belong to different cores");
+  }
   if (own_interrupts != 0) hazard3_irqs_.emplace(own_interrupts, priority_bits);
   params.finish();
 
@@ -97,6 +101,8 @@ void Hart::reset(uint32_t entry) {
   mie_ = mtvec_ = mscratch_ = mepc_ = mcause_ = mtval_ = mcounteren_ = menvcfg_ = 0;
   clic_state_ = {};
   if (hazard3_irqs_) hazard3_irqs_->reset();
+  vex_interrupts_.mask = 0;
+  andes_ = {};
   mcycle_ = minstret_ = {};
   interrupted_ = {};
   pmp_.reset();
@@ -533,7 +539,7 @@ bool Hart::claim(uint32_t address, unsigned width, int more, bool write) {
 }
 
 Next Hart::load_slowly(uint32_t address, unsigned width, uint32_t& value, int more) {
-  if (address % width != 0 && !misaligned_allowed_) return raise(Cause::LoadMisaligned, address);
+  if (address % width != 0 && !misaligned_allowed()) return raise(Cause::LoadMisaligned, address);
   const uint32_t aligned_page = address & (Tlb::kPageMask | (width - 1));
   const bool at_device = data_tlb_->at(address).device_read == aligned_page;
   if (!at_device) {
@@ -560,7 +566,7 @@ Next Hart::load_for_atomic(uint32_t address, uint32_t& value) {
 }
 
 Next Hart::store_slowly(uint32_t address, unsigned width, uint32_t value, int more) {
-  if (address % width != 0 && !misaligned_allowed_) return raise(Cause::StoreMisaligned, address);
+  if (address % width != 0 && !misaligned_allowed()) return raise(Cause::StoreMisaligned, address);
   const uint32_t aligned_page = address & (Tlb::kPageMask | (width - 1));
   const bool at_device = data_tlb_->at(address).device_write == aligned_page;
   if (!at_device) {
@@ -892,6 +898,10 @@ void Hart::set_irq(unsigned line, bool level) {
     hazard3_irqs_->set_line(line, level);
     return interrupts_changed();
   }
+  if (line < 32 && vex_interrupts_used()) {
+    vex_interrupts_.lines = (vex_interrupts_.lines & ~(1u << line)) | uint32_t{level} << line;
+    return interrupts_changed();
+  }
   const unsigned bit = line < kHartLines ? kFirstLocalInterrupt + line : line - kHartLines;
   if (bit >= 32) return chip_.unsupported(std::format("interrupt line {}: this hart has no interrupt controller for it", line));
   const bool newly = level && (lines_ >> bit & 1) == 0;
@@ -902,15 +912,19 @@ void Hart::set_irq(unsigned line, bool level) {
 }
 
 void Hart::interrupts_changed() {
-  if (hazard3_irqs_) {
-    constexpr uint32_t kExternalPending = 1u << kExternalInterrupt;
-    const uint32_t external = hazard3_irqs_->pending() ? kExternalPending : 0;
-    const bool newly = (external & ~lines_) != 0;
-    lines_ = (lines_ & ~kExternalPending) | external;
-    if (newly && exceptions_ != nullptr) exceptions_->pended(ExceptionObserver::kRiscvInterrupt | kExternalInterrupt);
-  }
+  if (hazard3_irqs_) set_external_pending(hazard3_irqs_->pending());
+  if (vex_interrupts_used()) set_external_pending(vex_interrupts_.pending() != 0);
   if (interrupt_wanted()) asleep_ = false;
   if (interrupt_ready()) leave_ = true;
+}
+
+// mip.MEIP, from a controller inside the core.
+void Hart::set_external_pending(bool pending) {
+  constexpr uint32_t kExternalPending = 1u << kExternalInterrupt;
+  const uint32_t external = pending ? kExternalPending : 0;
+  const bool newly = (external & ~lines_) != 0;
+  lines_ = (lines_ & ~kExternalPending) | external;
+  if (newly && exceptions_ != nullptr) exceptions_->pended(ExceptionObserver::kRiscvInterrupt | kExternalInterrupt);
 }
 
 // ── Debugging ─────────────────────────────────────────────────────────
@@ -971,6 +985,8 @@ void Hart::state(StateIo& io) {
   io(clic_state_.mtvt, clic_state_.miselect, clic_state_.level, clic_state_.previous_level, clic_state_.threshold,
      clic_state_.table_fault);
   if (hazard3_irqs_) hazard3_irqs_->state(io);
+  if (isa_.xvexriscv) io(vex_interrupts_.lines, vex_interrupts_.mask);
+  if (isa_.xandes) io(andes_.cache, andes_.miscellaneous);
   pmp_.state(io);
   semihosting_.state(io);
   if (!io.restoring()) return;
