@@ -44,6 +44,7 @@ add_executable(costar_target_tests ../main.cpp
   stm32_comp_test.cpp
   stm32_core_test.cpp
   stm32_f1_test.cpp
+  stm32_f746_test.cpp
   stm32_f7_h7_test.cpp
   stm32_h7_flow_test.cpp
   stm32_events_test.cpp
