@@ -2496,6 +2496,15 @@ PMP. The core type's name in the board says which of them it has
 There is no supervisor mode, no vector unit and no debug triggers: `tselect`
 reads as a core without any.
 
+On `rv32`, append `_xvexriscv` or `_xandes` to the board's `isa` to select
+vendor registers. VexRiscv has an array of 32 interrupt lines, a mask at
+0xBC0 and the masked pending bits at 0xFC0. Andes V5 has `mcache_ctl`,
+`mmisc_ctl` and `mxstatus`, including the switch for misaligned accesses.
+Other cores still trap on these register numbers.
+For older cores without supervisor mode, `legacy_delegation = true` in
+`[core]` makes `medeleg` and `mideleg` read as zero and ignore writes as
+in privileged ISA 1.9.1. Both registers are absent by default.
+
 ```
 bytes ─decode.hpp→ Insn ─code_cache→ CodePage ─Hart::interpret()→ ops.hpp on HartState
 ```

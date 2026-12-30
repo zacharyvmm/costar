@@ -26,6 +26,10 @@ struct Isa {
   bool zbc = false;
   bool zbs = false;
   bool zbkb = false;
+  // Not ratified extensions but what a vendor's cores add: CSRs, for the most
+  // part (hart.hpp says which).
+  bool xvexriscv = false;
+  bool xandes = false;
   bool user = true;  // user mode, and with it PMP's use; not part of the ISA string
 
   // What misa reads.
