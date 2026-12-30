@@ -310,6 +310,18 @@ TEST_CASE("nrf rng and ficr: machines of one board differ, runs don't") {
   CHECK(board.read(0x1000'0100) == 0x52840);
 }
 
+TEST_CASE("nrf ficr: a board may choose just the Bluetooth address") {
+  const auto with_address = [](int64_t address) {
+    return [address](BoardSpec& b) { part_of(b, "ficr").params["device_address"] = address; };
+  };
+  NrfBoard board(with_address(0xC000'AABB'CCDD));
+  CHECK(board.read(0x1000'00A4) == 0xAABB'CCDD);
+  CHECK(board.read(0x1000'00A8) == 0xC000);
+  CHECK(board.read(0x1000'0060) == NrfBoard().read(0x1000'0060));
+  CHECK_THROWS_AS(NrfBoard{with_address(-1)}, std::invalid_argument);
+  CHECK_THROWS_AS(NrfBoard{with_address(1LL << 48)}, std::invalid_argument);
+}
+
 TEST_CASE("nrf temp: quarters of a degree") {
   NrfBoard board;
   board.input("temp", 0, static_cast<uint32_t>(-10'250));
