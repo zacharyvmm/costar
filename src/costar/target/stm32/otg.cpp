@@ -1,6 +1,7 @@
 // The USB controllers OTG_FS and OTG_HS as a device at full speed (RM0090 ch. 34
 // and 35, RM0390 ch. 31), on a costar channel device of the same name: its end of
-// a cable ([[usb]] in a scenario, usb_packets.hpp).
+// a cable ([[usb]] in a scenario, usb_packets.hpp).  What the F7 and H7 say about
+// themselves is from TinyUSB's dwc2_info.md, which has it from the chips.
 //
 // Firmware moves the data itself, through the FIFOs.  Host mode, the DMA of OTG_HS
 // and an external PHY for high speed are unsupported.  The registers of the host
@@ -44,7 +45,7 @@ enum : uint32_t {
 };
 // Of an endpoint, in steps of 0x20
 enum : uint32_t { kControl = 0x00, kInterrupt = 0x08, kSize = 0x10, kDma = 0x14, kFifoRoom = 0x18 };
-constexpr uint32_t kMostEndpoints = 16;
+constexpr uint32_t kMostEndpoints = 16, kMostChannels = 16;
 constexpr uint32_t kFifos = 0x1000, kFifoWindow = 0x1000;
 
 // GOTGCTL
@@ -83,7 +84,7 @@ Registers table(unsigned endpoints, const PeripheralSpec& spec) {
   Registers all = {{GOTGCTL, "GOTGCTL", kIdIsB},
                    {GOTGINT, "GOTGINT", 0, ~0u},
                    {GAHBCFG, "GAHBCFG"},
-                   {GUSBCFG, "GUSBCFG", 0x1440},
+                   {GUSBCFG, "GUSBCFG", flag_param(spec, "high_speed", false) ? 0x1400u : 0x1440u},
                    {GRSTCTL, "GRSTCTL", kBusIdle},
                    {GINTSTS, "GINTSTS", 0x0400'0020, kStatusFlags},
                    {GINTMSK, "GINTMSK"},
@@ -139,7 +140,7 @@ Registers table(unsigned endpoints, const PeripheralSpec& spec) {
     all.push_back({out + kSize, std::format("DOEPTSIZ{}", n)});
     all.push_back({out + kDma, std::format("DOEPDMA{}", n)});
   }
-  for (uint32_t channel = 0; channel < 2 * endpoints; ++channel) {
+  for (uint32_t channel = 0; channel < std::min(2 * endpoints, kMostChannels); ++channel) {
     static constexpr std::pair<uint32_t, const char*> kChannel[] = {{0, "HCCHAR"}, {8, "HCINT"}, {12, "HCINTMSK"}, {16, "HCTSIZ"}};
     for (const auto& [offset, name] : kChannel) all.push_back({HCCHAR0 + 0x20 * channel + offset, name + std::to_string(channel)});
   }
