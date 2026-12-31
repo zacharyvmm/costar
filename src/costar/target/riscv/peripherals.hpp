@@ -10,13 +10,13 @@
 
 namespace costar::target::riscv {
 
-// A peripheral whose registers are 32 bits wide and only accessed whole.
+// A peripheral whose registers are 32 bits wide and accessed whole by default.
 class WordPeripheral : public Peripheral {
  public:
   using Peripheral::Peripheral;
 
   uint32_t read(uint32_t offset, unsigned width) final;
-  void write(uint32_t offset, uint32_t value, unsigned width) final;
+  void write(uint32_t offset, uint32_t value, unsigned width) override;
   std::optional<uint32_t> peek(uint32_t offset, unsigned width) const final;
   std::optional<Steady> steady(uint32_t offset, unsigned width) const final;
 

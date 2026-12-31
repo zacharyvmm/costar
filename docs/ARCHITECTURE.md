@@ -2547,6 +2547,10 @@ source goes to the peripheral named `plic` or `clic`. Without either, it goes
 to the core's own Hazard3 controller (parameter `xh3irq`), or else to `mip`
 from bit 16. The PLIC and the CLINT drive bits of `mip` by lines above 1024.
 
+On the FE310, SiFive SPI accepts byte writes to `txdata`. The PWM supports
+sticky and deglitched interrupts. Reported pulses describe the comparators
+before the interrupt bits are held.
+
 | Peripheral type | |
 |---|---|
 | `riscv-clint`, `riscv-plic` | As in QEMU's `virt` and SiFive's chips. |

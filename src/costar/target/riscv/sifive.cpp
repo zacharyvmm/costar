@@ -423,6 +423,8 @@ class SifiveAon final : public WordPeripheral {
 
 // Shown as a registers device of the same name: 3n is output n's period and
 // 3n + 1 its pulse, in nanoseconds (0: not running), written when they change.
+// They are the comparators' own: on the chip an output also stays high while
+// pwmsticky or pwmdeglitch holds its pending bit.
 //
 // `irqs`: one per comparator.  Parameters: compare_width (16), the comparators'
 // bits; clock_hz (16000000), until the PRCI says otherwise.
@@ -449,14 +451,15 @@ class SifivePwm final : public WordPeripheral {
 
   void reset() override {
     counter_.reset();
-    config_ = 0;
+    config_ = held_ = 0;
+    held_since_ = 0;
     compare_.fill(compare_mask());
     update();
   }
 
   void state(StateIo& io) override {
     counter_.state(io);
-    io(hz_, config_, compare_, shown_);
+    io(hz_, config_, compare_, shown_, held_, held_since_);
   }
 
   void on_time() override { update(); }
@@ -472,8 +475,10 @@ class SifivePwm final : public WordPeripheral {
   // The counter's length: until comparator 0 clears it, or until it wraps.
   uint64_t period() const {
     const bool cleared = (config_ & kClearsAtCompare) != 0;
-    return cleared ? (uint64_t{compare_[0]} << scale()) + 1 : uint64_t{1} << (width_ + 15);
+    return cleared ? length_until(0) + 1 : uint64_t{1} << (width_ + scale());
   }
+  // From the counter's start until comparator `n` is high.
+  uint64_t length_until(unsigned n) const { return uint64_t{compare_[n]} << scale(); }
   uint64_t count() const { return counter_.count(chip_.now()) % period(); }
   uint32_t scaled() const { return static_cast<uint32_t>(count() >> scale()) & compare_mask(); }
 
@@ -489,28 +494,59 @@ class SifivePwm final : public WordPeripheral {
     const Time now = chip_.now();
     if (offset == kConfig) {
       if ((value & kCenterOrGang) != 0) return unsupported("centred or ganged comparators (pwmcfg)");
-      if ((value & (kSticky | kDeglitch)) != 0) return unsupported("sticky or deglitched interrupts (pwmcfg)");
       if ((value & kOneShot) != 0) return unsupported("one-shot mode (pwmcfg.pwmenoneshot)");
       const uint64_t kept = count();
       config_ = value & 0x0FFF'FFFF;
-      counter_.set(now, kept);
       counter_.run(now, hz_, (value & kRuns) != 0);
+      go_on_from(kept, value >> kPendingShift);  // firmware clears the pending bits here, or sets them
     } else if (offset == kCount) {
-      counter_.set(now, value & (bit(width_ + 15) - 1));
+      go_on_from(value & (bit(width_ + 15) - 1), pending());
     } else if (offset >= kCompare0) {
       const uint64_t kept = count();
+      const uint32_t held = pending();
       compare_[(offset - kCompare0) / 4] = value & compare_mask();
-      counter_.set(now, kept);
+      go_on_from(kept, held);
     }
     update();
   }
 
+  // A count that is past a new end starts over, which is the end of a period too.
+  void go_on_from(uint64_t count, uint32_t held) {
+    const bool sticky = (config_ & kSticky) != 0;
+    if (count >= period()) {
+      const uint64_t scaled = count >> scale() & compare_mask();
+      for (unsigned n = 0; n < compare_.size(); ++n) held |= uint32_t{scaled >= compare_[n]} << n;
+      if (!sticky) held = 0;
+      count = (config_ & kClearsAtCompare) != 0 ? 0 : count % period();
+    }
+    counter_.set(chip_.now(), count);
+    held_ = held;
+    held_since_ = count;
+  }
+
   // An output, and its interrupt, is high while the scaled count is at least
-  // its comparator.
+  // its comparator.  With pwmdeglitch it then stays high until the counter
+  // starts over, with pwmsticky until firmware clears it in pwmcfg.
   uint32_t pending() const {
+    const uint64_t total = counter_.count(chip_.now()), begun = total - total % period();
+    uint64_t since = total;
     uint32_t high = 0;
-    for (unsigned n = 0; n < compare_.size(); ++n) high |= uint32_t{scaled() >= compare_[n]} << n;
+    const bool sticky = (config_ & kSticky) != 0, deglitch = (config_ & kDeglitch) != 0;
+    if (sticky || (deglitch && held_since_ >= begun)) {
+      since = held_since_;
+      high = held_;
+    } else if (deglitch) {
+      since = begun;
+    }
+    for (unsigned n = 0; n < compare_.size(); ++n) high |= uint32_t{next_high(n, since) <= total} << n;
     return high;
+  }
+  // The first count from `since` on at which comparator `n` is high.
+  uint64_t next_high(unsigned n, uint64_t since) const {
+    const uint64_t length = period(), before = length_until(n);
+    if (before >= length) return kNever;
+    const uint64_t phase = since % length;
+    return phase >= before ? since : since - phase + before;
   }
 
   void update() {
@@ -525,19 +561,21 @@ class SifivePwm final : public WordPeripheral {
   Time next_change() const {
     if (!counter_.running()) return kNever;
     const uint64_t total = counter_.count(chip_.now()), length = period();
-    const uint64_t begun = total - total % length;
-    uint64_t next = begun + length;
-    for (const uint32_t compare : compare_) {
-      const uint64_t at = begun + (uint64_t{compare} << scale());
-      if (at > total) next = std::min(next, at);
+    const bool sticky = (config_ & kSticky) != 0;
+    const uint32_t high = pending();
+    // Sticky bits only ever rise; others also fall when the counter starts over.
+    uint64_t next = sticky ? kNever : total - total % length + length;
+    for (unsigned n = 0; n < compare_.size(); ++n) {
+      if ((high >> n & 1) == 0) next = std::min(next, next_high(n, total));
     }
+    if (next == kNever) return kNever;
     return std::max(counter_.reaches(next), chip_.now() + 1);
   }
 
   void show_outputs() {
     const uint64_t cycles = counter_.running() ? period() : 0;
     for (unsigned n = 0; n < compare_.size(); ++n) {
-      const uint64_t before_high = std::min(uint64_t{compare_[n]} << scale(), cycles);
+      const uint64_t before_high = std::min(length_until(n), cycles);
       show(3 * n, static_cast<uint32_t>(time_of_tick(cycles, hz_)));
       show(3 * n + 1, static_cast<uint32_t>(time_of_tick(cycles - before_high, hz_)));
     }
@@ -555,6 +593,8 @@ class SifivePwm final : public WordPeripheral {
   ScaledCounter counter_;
   uint32_t config_ = 0;
   std::array<uint32_t, 4> compare_{};
+  uint32_t held_ = 0;        // the pending bits at count held_since_, for the modes that keep them
+  uint64_t held_since_ = 0;
   std::array<uint32_t, 8> shown_{};  // the device's registers: period and pulse of each output
 };
 
