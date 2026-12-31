@@ -58,5 +58,8 @@ std::unique_ptr<Peripheral> make_sifive_aon(Chip& chip, const PeripheralSpec& sp
 std::unique_ptr<Peripheral> make_sifive_pwm(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_sifive_spi(Chip& chip, const PeripheralSpec& spec);
 std::unique_ptr<Peripheral> make_opencores_i2c(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_miv_coretimer(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_miv_coreuart(Chip& chip, const PeripheralSpec& spec);
+std::unique_ptr<Peripheral> make_coregpio(Chip& chip, const PeripheralSpec& spec);
 
 }  // namespace costar::target::riscv

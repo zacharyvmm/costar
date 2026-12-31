@@ -45,9 +45,56 @@ struct Bench : Machine {
   }
 };
 
+constexpr uint32_t kCoreTimer = 0x7000'3000, kTimerLoad = kCoreTimer, kTimerValue = kCoreTimer + 0x04,
+                   kTimerControl = kCoreTimer + 0x08, kTimerPrescale = kCoreTimer + 0x0C, kTimerClear = kCoreTimer + 0x10,
+                   kTimerRaw = kCoreTimer + 0x14, kTimerMasked = kCoreTimer + 0x18;
+constexpr unsigned kCoreTimerIrq = 30;
+
+// `virt` with a CoreTimer; at 1 GHz one of its clocks is a nanosecond.
+BoardSpec with_coretimer(int64_t hz = 1'000'000'000) {
+  BoardSpec spec = board();
+  spec.peripherals.push_back({.type = "miv-coretimer", .name = "timer0", .base = kCoreTimer, .size = 0x1000,
+                              .irqs = {kCoreTimerIrq}, .params = {{"clock_hz", hz}}});
+  return spec;
+}
+
+struct CoreTimerBench : Bench {
+  explicit CoreTimerBench(int64_t hz = 1'000'000'000) : Bench(with_coretimer(hz)) {
+    write(kPlic + 4 * kCoreTimerIrq, 1);
+    write(kPlic + 0x2000, 1u << kCoreTimerIrq);
+  }
+  // Takes the interrupt at the PLIC and completes it: 0 if there is none, and
+  // it is there again at once while the timer's line is high.
+  uint32_t take() {
+    const uint32_t source = read(kPlic + 0x20'0004);
+    write(kPlic + 0x20'0004, source);
+    return source;
+  }
+  uint32_t count() { return read(kTimerValue); }
+};
+
 constexpr uint32_t kGpio = 0x1001'2000, kUart0 = 0x1001'3000, kPwm0 = 0x1001'5000, kPrci = 0x1000'8000, kAon = 0x1000'0000;
 
 }  // namespace
+
+TEST_CASE("Mi-V: both CoreTimers interrupt at fixed priority, timer0 wins a tie") {
+  Bench bench(load_board(COSTAR_BOARDS_DIR "/miv.toml"));
+  constexpr uint32_t plic = 0x4000'0000, claim = plic + 0x20'0004;
+  bench.write(plic + 0x2000, 3u << 30);
+  bench.write(plic + 30 * 4, 0);  // neither write changes a priority
+  bench.write(plic + 31 * 4, 7);
+  CHECK(bench.read(plic) == 0);
+  CHECK(bench.read(plic + 30 * 4) == 1);
+  CHECK(bench.read(plic + 31 * 4) == 1);
+  for (const uint32_t base : {0x7000'3000u, 0x7000'4000u}) {
+    bench.write(base, 33);
+    bench.write(base + 8, 7);  // one shot, interrupt enabled
+  }
+  bench.run(2000);
+  CHECK(bench.read(claim) == 30);
+  CHECK(bench.read(claim) == 31);
+  CHECK(bench.read(claim) == 0);
+}
 
 TEST_CASE("NS16550: bytes go out a byte time apart, and the line status says so") {
   Bench bench;
@@ -339,6 +386,219 @@ TEST_CASE("OpenCores I2C: a register read, command by command") {
   bench.system.receive("i2c0", {0, 0x20, 6, 1});
   bench.run(bench.system.now() + 11 * 10'070);
   CHECK((bench.read(kI2c0 + kI2cCommand, 1) & 0x80) != 0);
+}
+
+TEST_CASE("CoreTimer: a period is load + 1 counts, and the interrupt stays until it is cleared") {
+  CoreTimerBench bench;
+  CHECK(bench.read(kTimerLoad) == 0);
+  CHECK(bench.count() == 0xFFFF'FFFF);
+  CHECK(bench.read(kTimerControl) == 0);
+  bench.write(kTimerPrescale, 4);  // 32 clocks
+  bench.write(kTimerLoad, 9);
+  bench.write(kTimerControl, 3);
+  const Time start = bench.system.now();
+  CHECK(bench.count() == 9);
+  bench.run(start + 31);
+  CHECK(bench.count() == 9);
+  bench.run(start + 32);
+  CHECK(bench.count() == 8);
+  bench.run(start + 9 * 32 - 1);
+  CHECK(bench.count() == 1);
+  CHECK(bench.take() == 0);
+  bench.run(start + 9 * 32);
+  CHECK(bench.count() == 0);
+  CHECK(bench.read(kTimerRaw) == 1);
+  CHECK(bench.read(kTimerMasked) == 1);
+  CHECK(bench.take() == kCoreTimerIrq);
+  CHECK(bench.take() == kCoreTimerIrq);  // the line is still high
+  bench.write(kTimerClear, 0);           // any value does
+  CHECK(bench.read(kTimerRaw) == 0);
+  CHECK(bench.take() == kCoreTimerIrq);  // was pending
+  CHECK(bench.take() == 0);
+
+  bench.run(start + 10 * 32);
+  CHECK(bench.count() == 9);
+  bench.run(start + 19 * 32 - 1);
+  CHECK(bench.take() == 0);
+  bench.run(start + 19 * 32);
+  CHECK(bench.take() == kCoreTimerIrq);
+  // Nobody clears it for several periods: the count goes on.
+  bench.run(start + 53 * 32);
+  CHECK(bench.count() == 6);
+  bench.write(kTimerClear, 1);
+  while (bench.take() != 0) {
+  }
+  bench.run(start + 59 * 32 - 1);
+  CHECK(bench.take() == 0);
+  bench.run(start + 59 * 32);
+  CHECK(bench.take() == kCoreTimerIrq);
+}
+
+TEST_CASE("CoreTimer: one-shot stops at 0 until a load, or until it isn't one-shot any more") {
+  CoreTimerBench bench;
+  bench.write(kTimerLoad, 5);  // 2 clocks per count
+  bench.write(kTimerControl, 7);
+  Time start = bench.system.now();
+  bench.run(start + 10);
+  CHECK(bench.take() == kCoreTimerIrq);
+  bench.write(kTimerClear, 1);
+  bench.take();
+  bench.run(start + 1000);
+  CHECK(bench.count() == 0);
+  CHECK(bench.read(kTimerControl) == 7);  // still enabled
+  CHECK(bench.take() == 0);
+
+  bench.write(kTimerLoad, 3);
+  start = bench.system.now();
+  bench.run(start + 5);
+  CHECK(bench.count() == 1);
+  CHECK(bench.take() == 0);
+  bench.run(start + 6);
+  CHECK(bench.take() == kCoreTimerIrq);
+  bench.write(kTimerClear, 1);
+  bench.take();
+
+  bench.write(kTimerControl, 3);
+  CHECK(bench.count() == 3);
+  bench.run(bench.system.now() + 6);
+  CHECK(bench.take() == kCoreTimerIrq);
+}
+
+TEST_CASE("CoreTimer: stopping keeps the count, and the prescaler runs on") {
+  CoreTimerBench bench;
+  bench.write(kTimerPrescale, 5);  // 64 clocks
+  bench.write(kTimerLoad, 100);
+  const Time start = bench.system.now();
+  bench.run(start + 1000);
+  CHECK(bench.count() == 100);
+  bench.write(kTimerControl, 1);
+  bench.run(start + 1023);
+  CHECK(bench.count() == 100);
+  bench.run(start + 1024);  // 16 * 64
+  CHECK(bench.count() == 99);
+  bench.write(kTimerControl, 0);
+  bench.run(start + 5000);
+  CHECK(bench.count() == 99);
+  bench.write(kTimerControl, 1);
+  bench.run(start + 5056);  // 79 * 64
+  CHECK(bench.count() == 98);
+  // Another prescaler goes on from there.
+  bench.write(kTimerPrescale, 0);
+  bench.run(start + 5066);
+  CHECK(bench.count() == 93);
+  // A load while it runs starts both over.
+  bench.write(kTimerPrescale, 5);
+  bench.write(kTimerLoad, 50);
+  CHECK(bench.count() == 50);
+  bench.run(start + 5066 + 63);
+  CHECK(bench.count() == 50);
+  bench.run(start + 5066 + 64);
+  CHECK(bench.count() == 49);
+}
+
+TEST_CASE("CoreTimer: the interrupt is remembered while it is disabled") {
+  CoreTimerBench bench;
+  bench.write(kTimerLoad, 5);
+  bench.write(kTimerControl, 1);
+  bench.run(bench.system.now() + 10);
+  CHECK(bench.read(kTimerRaw) == 1);
+  CHECK(bench.read(kTimerMasked) == 0);
+  CHECK(bench.take() == 0);
+  bench.write(kTimerControl, 2);  // off, but its interrupt is on
+  CHECK(bench.read(kTimerMasked) == 1);
+  CHECK(bench.take() == kCoreTimerIrq);
+  bench.write(kTimerControl, 0);
+  CHECK(bench.read(kTimerRaw) == 1);
+  bench.take();
+  CHECK(bench.take() == 0);
+}
+
+TEST_CASE("CoreTimer: a load of 0 interrupts once") {
+  CoreTimerBench bench;
+  bench.write(kTimerControl, 3);
+  bench.write(kTimerLoad, 0);
+  CHECK(bench.take() == kCoreTimerIrq);
+  bench.write(kTimerClear, 1);
+  bench.take();
+  bench.run(bench.system.now() + 10'000);
+  bench.write(kTimerLoad, 0);
+  CHECK(bench.count() == 0);
+  CHECK(bench.read(kTimerRaw) == 0);
+  CHECK(bench.take() == 0);
+}
+
+TEST_CASE("CoreTimer: prescalers from 9 on divide by 1024, and read-only registers stay") {
+  CoreTimerBench bench;
+  bench.write(kTimerPrescale, 0xFFFF'FFFF);
+  CHECK(bench.read(kTimerPrescale) == 15);
+  bench.write(kTimerLoad, 7);
+  bench.write(kTimerControl, 0xFFFF'FFF9);
+  CHECK(bench.read(kTimerControl) == 1);
+  const Time start = bench.system.now();
+  for (const uint32_t offset : {kTimerValue, kTimerRaw, kTimerMasked}) bench.write(offset, 1);
+  bench.run(start + 1023);
+  CHECK(bench.count() == 7);
+  bench.run(start + 1024);
+  CHECK(bench.count() == 6);
+  CHECK(bench.read(kTimerRaw) == 0);
+  CHECK(bench.read(kTimerClear) == 0);
+  bench.write(kCoreTimer + 0x20, 0);
+  CHECK(bench.system.stopped());
+}
+
+TEST_CASE("CoreTimer: the FreeRTOS demo's timer, at the Mi-V's 66 MHz") {
+  CoreTimerBench bench(66'000'000);
+  bench.write(kTimerPrescale, 8);  // 512 clocks
+  bench.write(kTimerLoad, 42'000);
+  bench.write(kTimerControl, 3);
+  const Time start = bench.system.now();
+  constexpr Time kFirst = 325'818'181, kPeriod = 325'825'939;  // 42000 and 42001 counts
+  bench.run(start + kFirst - 100);
+  CHECK(bench.take() == 0);
+  bench.run(start + kFirst + 100);
+  CHECK(bench.take() == kCoreTimerIrq);
+  bench.write(kTimerClear, 1);
+  bench.take();
+  bench.run(start + kFirst + kPeriod - 100);
+  CHECK(bench.take() == 0);
+  bench.run(start + kFirst + kPeriod + 100);
+  CHECK(bench.take() == kCoreTimerIrq);
+}
+
+TEST_CASE("CoreTimer: slices of time and a snapshot change nothing") {
+  const auto begin = [](CoreTimerBench& bench) {
+    bench.write(kTimerPrescale, 2);
+    bench.write(kTimerLoad, 99);
+    bench.write(kTimerControl, 3);
+  };
+  constexpr Time kEnd = 2'000;
+  CoreTimerBench whole, sliced, first, second;
+  for (CoreTimerBench* bench : {&whole, &sliced, &first}) begin(*bench);
+  whole.run(kEnd);
+  for (Time at = 100; at < kEnd; at += 7) {
+    sliced.run(at);
+    sliced.count();
+  }
+  sliced.run(kEnd);
+  CHECK(sliced.system.save() == whole.system.save());
+
+  first.run(500);
+  second.system.restore(first.system.save());
+  CHECK(second.count() == first.count());
+  second.run(kEnd);
+  CHECK(second.system.save() == whole.system.save());
+  CHECK(second.count() == whole.count());
+  CHECK(second.take() == kCoreTimerIrq);
+}
+
+TEST_CASE("CoreTimer: a board file's mistakes") {
+  CHECK_THROWS_AS(Bench{with_coretimer(0)}, std::invalid_argument);
+  BoardSpec two = with_coretimer();
+  two.peripherals.back().irqs = {30, 31};
+  CHECK_THROWS_AS(Bench{two}, std::invalid_argument);
+  BoardSpec misspelt = with_coretimer();
+  misspelt.peripherals.back().params = {{"hz", int64_t{1}}};
+  CHECK_THROWS_AS(Bench{misspelt}, std::invalid_argument);
 }
 
 TEST_CASE("the shipped file of QEMU's virt machine is the one that tests change") {

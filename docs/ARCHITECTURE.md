@@ -2556,13 +2556,24 @@ from bit 16. The PLIC and the CLINT drive bits of `mip` by lines above 1024.
 | `ns16550`, `sifive-uart` | A costar channel each, with the bit times that their divisors set. |
 | `litex-uart`, `litex-timer` | A UART channel and a countdown timer. Set `events` to match the gateware, and the timer's `csr_data_width` to 8 or 32. |
 | `sifive-prci`, `-gpio`, `-aon`, `-pwm`, `sifive-test` | The FE310's clocks, pins, watchdog, RTC and PWM; QEMU's exit device. |
-
 | `sifive-spi`, `opencores-i2c` | A costar channel each, with the requests of `costar_spi.h` and `costar_i2c.h`. The SPI flash that the FE310 runs from is memory, not a part on its bus. |
+| `miv-coreuart` | CoreUARTapb, polled, without FIFOs. A channel with timing from the programmed divisor and frame format. |
+| `miv-coretimer` | CoreTimer, a prescaled 32-bit down counter with one-shot and periodic operation and one interrupt. |
+| `coregpio` | CoreGPIO on a 32-bit bus. Set `pins` (default 32) and the `pulled_up` mask. Connect one interrupt per port or per pin. Register 0 drives the inputs, 1 reads the outputs and 32 + n drives pin n. |
 
-The boards are [`qemu_virt_riscv32`](../boards/qemu_virt_riscv32.toml), QEMU's `virt`
-without flash, PCI and virtio, and [`hifive1`](../boards/hifive1.toml), SiFive's
+[`qemu_virt_riscv32`](../boards/qemu_virt_riscv32.toml) is QEMU's `virt`
+without flash, PCI and virtio, and [`hifive1`](../boards/hifive1.toml) is SiFive's
 HiFive1 Rev B with an FE310-G002. Tests that need another core or more memory make
 the former with `riscv::qemu_virt()`; one compares the two.
+
+[`miv`](../boards/miv.toml) follows the FreeRTOS SoftConsole demo for Renode.
+The UART and both timers have a 66 MHz bus clock (`clock_hz`). Timers 0 and 1
+drive PLIC sources 30 and 31. With `priority_bits = 0`, each source has fixed
+priority 1 and the lowest source number wins a tie. The CoreGPIO input
+port drives source 29. Switches 0 to 2 pull the corresponding inputs low
+when pressed. The LEDs use the output port. There is no flash controller.
+For older images that write `medeleg` or `mideleg` at startup, set
+`legacy_delegation = true` in the board's `[core]` table.
 
 ### The Cortex-M cores
 

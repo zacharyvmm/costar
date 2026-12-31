@@ -98,6 +98,9 @@ add_library(costar
   src/costar/target/riscv/andes.cpp
   src/costar/target/riscv/clic.cpp
   src/costar/target/riscv/code_cache.cpp
+  src/costar/target/riscv/coregpio.cpp
+  src/costar/target/riscv/coretimer.cpp
+  src/costar/target/riscv/coreuart.cpp
   src/costar/target/riscv/csrs.cpp
   src/costar/target/riscv/decode.cpp
   src/costar/target/riscv/follower.cpp
